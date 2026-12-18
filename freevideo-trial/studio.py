@@ -2,7 +2,7 @@ from studio_attachments import DOCUMENTS as TEXT_FORMATS
 """Small loopback-only creation UI; uses the existing managed engine without ComfyUI."""
 import traceback
 from studio_diagnostics import LOG
-import json, os, secrets, subprocess, threading, time, uuid, sys, shutil, re
+import json, os, secrets, subprocess, threading, time, uuid, sys, shutil, re, ipaddress, math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from contextvars import ContextVar
@@ -20,6 +20,59 @@ UPLOADS = DATA / 'uploads'
 JOBS = DATA / 'jobs'
 PORT = 57846
 TOKEN = secrets.token_urlsafe(32)
+# --- Opt-in Tailscale remote access (off unless STUDIO_REMOTE_ENABLE=1) ---
+# The remote listener binds only to the PC's Tailscale address, requires a
+# bearer token, and serves a route allowlist. Localhost behavior is unchanged.
+# Fail-closed means NO REMOTE LISTENER on misconfiguration or bind failure;
+# it never locks Eli out of his own local Studio (see __main__).
+REMOTE_ENABLE=os.environ.get('STUDIO_REMOTE_ENABLE')=='1'
+REMOTE_BIND=os.environ.get('STUDIO_REMOTE_BIND','').strip()
+REMOTE_TOKEN=os.environ.get('STUDIO_REMOTE_TOKEN','').strip()
+REMOTE_HOST=os.environ.get('STUDIO_REMOTE_HOST','').strip().lower().rstrip('.')
+REMOTE_ALLOW_IPS={x.strip() for x in os.environ.get('STUDIO_REMOTE_ALLOW_IPS','').split(',') if x.strip()}
+REMOTE_ALLOW_CANCEL=os.environ.get('STUDIO_REMOTE_ALLOW_CANCEL','1')!='0'  # Eli opted in; set =0 to disable
+REMOTE_ALLOW_JOIN_FRAME=os.environ.get('STUDIO_REMOTE_ALLOW_JOIN_FRAME')=='1'
+REMOTE_STRICT=os.environ.get('STUDIO_REMOTE_STRICT')=='1'
+REMOTE_WORKSPACES={x.strip() for x in os.environ.get('STUDIO_REMOTE_WORKSPACES','free-work').split(',') if x.strip()} or {'free-work'}
+TAILNET=ipaddress.ip_network('100.64.0.0/10')
+REMOTE_CONFIG_ERROR=None
+def _remote_token_ok(token):
+    # Length alone accepts 'aaaa...'. Require distinctness + Shannon entropy;
+    # a generated base64/hex token (48 random bytes recommended) passes easily.
+    if len(token)<32 or any(c.isspace() for c in token):return False
+    counts={}
+    for c in token:counts[c]=counts.get(c,0)+1
+    if len(counts)<10 or max(counts.values())>len(token)*0.4:return False
+    if -sum((n/len(token))*math.log2(n/len(token)) for n in counts.values())<3.0:return False
+    return not any(len(token)%p==0 and token==token[:p]*(len(token)//p) for p in range(1,17))
+if REMOTE_ENABLE:
+    _remote_errors=[]
+    try:
+        if ipaddress.ip_address(REMOTE_BIND) not in TAILNET:_remote_errors.append('STUDIO_REMOTE_BIND must be a Tailscale 100.64.0.0/10 address')
+    except ValueError:_remote_errors.append('STUDIO_REMOTE_BIND must be a Tailscale 100.64.0.0/10 address')
+    for _ip in REMOTE_ALLOW_IPS:
+        try:
+            if ipaddress.ip_address(_ip) not in TAILNET:_remote_errors.append('STUDIO_REMOTE_ALLOW_IPS must contain only Tailscale addresses');break
+        except ValueError:_remote_errors.append('STUDIO_REMOTE_ALLOW_IPS must contain only Tailscale addresses');break
+    if REMOTE_HOST and not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+',REMOTE_HOST):
+        _remote_errors.append('STUDIO_REMOTE_HOST must be a bare MagicDNS hostname (no scheme, port, path, or trailing junk)')
+    if not _remote_token_ok(REMOTE_TOKEN):
+        _remote_errors.append('STUDIO_REMOTE_TOKEN must be 32+ chars of high-entropy random text (generate 48 random bytes as base64/hex; repeated or low-variety tokens are rejected)')
+    if any(not re.fullmatch(r'[0-9a-f]{32}|free-work',w) for w in REMOTE_WORKSPACES):
+        _remote_errors.append('STUDIO_REMOTE_WORKSPACES entries must be free-work or 32-hex project IDs')
+    if _remote_errors:
+        REMOTE_CONFIG_ERROR='; '.join(_remote_errors);REMOTE_ENABLE=False
+REMOTE_GET_PATHS={'/api/state','/api/job/status','/api/queue','/api/characters'}
+REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/')
+# Destructive-adjacent routes need explicit opt-in, default off: cancels stop
+# whatever job is running in the workspace (including Eli's own local job);
+# join/frame mutate/derive media. Core routes are generate/upload/voice only.
+REMOTE_POST_PATHS={'/api/upload','/api/generate','/api/image/generate','/api/voice/start'}
+if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
+if REMOTE_ALLOW_JOIN_FRAME:REMOTE_POST_PATHS|={'/api/join','/api/frame'}
+_remote_failures={}
+_remote_failures_lock=threading.Lock()
+REMOTE_FAILURE_LIMIT=10;REMOTE_FAILURE_WINDOW=300;REMOTE_FAILURE_MAX_SOURCES=1024
 IMAGE = {'.png', '.jpg', '.jpeg', '.webp'}
 VIDEO = {'.mp4', '.mov', '.webm', '.mkv'}
 QUALITY = {'light': ['--two-pass', '--base-steps', '8', '--refine-steps', '3'],
@@ -546,8 +599,120 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
+    def remote_request(self):
+        return getattr(self.server,'remote',False)
+
+    def remote_hosts(self):
+        hosts={f'{REMOTE_BIND}:{PORT}'}
+        if REMOTE_HOST:hosts.add(f'{REMOTE_HOST}:{PORT}')
+        return hosts
+
     def valid_host(self):
+        if self.remote_request():
+            # Hostnames are case-insensitive; tolerate a trailing root dot.
+            host=(self.headers.get('Host') or '').strip().lower()
+            suffix=f':{PORT}'
+            if host.endswith('.'+suffix):host=host[:-len(suffix)-1]+suffix
+            return host in self.remote_hosts()
         return self.headers.get('Host')==f'127.0.0.1:{PORT}'
+
+    def _record_remote_failure(self,source,now):
+        # Bounded: expired entries pruned, source count capped. Eviction only
+        # removes non-locked entries (oldest activity first), so flooding with
+        # fresh source IPs cannot evict a locked-out attacker's entry.
+        with _remote_failures_lock:
+            failures=[t for t in _remote_failures.get(source,[]) if now-t<REMOTE_FAILURE_WINDOW]
+            if len(failures)>=REMOTE_FAILURE_LIMIT:
+                _remote_failures[source]=failures;return
+            if source not in _remote_failures and len(_remote_failures)>=REMOTE_FAILURE_MAX_SOURCES:
+                for key in list(_remote_failures):
+                    kept=[t for t in _remote_failures[key] if now-t<REMOTE_FAILURE_WINDOW]
+                    if kept:_remote_failures[key]=kept
+                    else:del _remote_failures[key]
+                if len(_remote_failures)>=REMOTE_FAILURE_MAX_SOURCES:
+                    evictable=[k for k,v in _remote_failures.items() if len(v)<REMOTE_FAILURE_LIMIT]
+                    if not evictable:return
+                    del _remote_failures[min(evictable,key=lambda k:max(_remote_failures[k]))]
+            failures.append(now);_remote_failures[source]=failures
+
+    def authorize_remote(self):
+        # Returns 0 when authorized, else an HTTP status. Never logs the token.
+        source=self.client_address[0]
+        now=time.time()
+        with _remote_failures_lock:
+            failures=[t for t in _remote_failures.get(source,[]) if now-t<REMOTE_FAILURE_WINDOW]
+            if failures:_remote_failures[source]=failures
+            else:_remote_failures.pop(source,None)
+            locked=len(failures)>=REMOTE_FAILURE_LIMIT
+        if locked:return 429
+        try:
+            network_ok=ipaddress.ip_address(source) in TAILNET
+        except ValueError:
+            network_ok=False
+        if network_ok and REMOTE_ALLOW_IPS and source not in REMOTE_ALLOW_IPS:network_ok=False
+        parts=self.headers.get('Authorization','').split(None,1)
+        presented=parts[1].strip() if len(parts)==2 and parts[0].lower()=='bearer' else ''
+        # Compare encoded bytes: compare_digest on str raises TypeError for
+        # non-ASCII input, which would surface as an unhandled 500.
+        token_ok=bool(presented) and secrets.compare_digest(presented.encode('utf-8','surrogateescape'),REMOTE_TOKEN.encode('utf-8'))
+        # Handler.studio selects a workspace from this header/query, so a
+        # remote caller could otherwise reach ANY project. Pin remote
+        # requests to REMOTE_WORKSPACES (default: free-work only).
+        workspace=self.headers.get('X-Studio-Workspace') or parse_qs(urlparse(self.path).query).get('workspace',['free-work'])[0]
+        origin=self.headers.get('Origin')
+        origin_ok=origin is None or origin.lower() in {f'http://{h}' for h in self.remote_hosts()}
+        if network_ok and token_ok and self.valid_host() and origin_ok:
+            if workspace not in REMOTE_WORKSPACES:
+                LOG.record('warning','remote-auth',f'Rejected remote request from {source}: workspace not available remotely')
+                return 403
+            with _remote_failures_lock:_remote_failures.pop(source,None)
+            return 0
+        # Only bad-token failures from network-allowed sources count toward
+        # lockout: non-allowlisted sources are rejected regardless and must
+        # not fill the table, and a caller presenting the correct token
+        # (e.g. wrong Host) must not be able to lock Nyxie's IP out.
+        if network_ok and not token_ok:self._record_remote_failure(source,now)
+        safe_path=re.sub(r'[^A-Za-z0-9/._~%+-]','?',urlparse(self.path).path)[:200]
+        LOG.record('warning','remote-auth',f'Rejected remote request from {source} for {safe_path}')
+        return 401
+
+    def remote_route_allowed(self,method):
+        path=urlparse(self.path).path
+        if method=='GET':
+            return path in REMOTE_GET_PATHS or path.startswith(REMOTE_GET_PREFIXES)
+        return path in REMOTE_POST_PATHS
+
+    def reject_request(self,status,message):
+        # Drain only small rejected bodies so Windows sends the JSON error
+        # instead of resetting the socket. Large/chunked/invalid bodies are
+        # NOT drained (that would be a drain-based DoS): respond, then close.
+        close=False
+        try:
+            length=int(self.headers.get('Content-Length','0'))
+        except ValueError:
+            length=-1
+        if self.headers.get('Transfer-Encoding') or length<0 or length>20000:
+            close=True
+        elif length:
+            try:
+                self.connection.settimeout(5);self.rfile.read(length)
+            except (OSError,TimeoutError):
+                close=True
+            finally:
+                try:self.connection.settimeout(120)
+                except OSError:close=True
+        workspace='free-work' if self.remote_request() else self.headers.get('X-Studio-Workspace','free-work')
+        body={'error':message,'error_id':LOG.record('error','http',message,workspace)}
+        data=json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(data)))
+        self.send_header('Cache-Control','no-store')
+        if close:
+            self.send_header('Connection','close');self.close_connection=True
+        self.end_headers()
+        self.wfile.write(data)
+
 
     def json(self,value,status=200):
         if status>=400 and isinstance(value,dict) and value.get('error'):
@@ -566,6 +731,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.remote_request():
+            denied=self.authorize_remote()
+            if denied:return self.reject_request(denied,'Too many failed attempts' if denied==429 else 'Workspace not available remotely' if denied==403 else 'Unauthorized')
+            if not self.remote_route_allowed('GET'):
+                return self.reject_request(403,'Not available remotely')
         try:
             with workspace_scope(self.studio.directory):return self.workspace_GET()
         except (ValueError,OSError) as exc:return self.json({'error':str(exc)},400)
@@ -712,6 +882,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk);remaining-=len(chunk)
 
     def do_POST(self):
+        if self.remote_request():
+            # Authorize BEFORE hub.admission()/self.studio touch workspace
+            # state, so unauthenticated requests have no side effects.
+            denied=self.authorize_remote()
+            if denied:return self.reject_request(denied,'Too many failed attempts' if denied==429 else 'Workspace not available remotely' if denied==403 else 'Unauthorized')
+            if not self.remote_route_allowed('POST'):
+                return self.reject_request(403,'Not available remotely')
+            if self.headers.get('Transfer-Encoding'):
+                return self.reject_request(400,'Chunked request bodies are not supported remotely; send Content-Length')
+            self._remote_authorized=True
         try:
             hub=getattr(self.server,'hub',None)
             if hub:
@@ -721,15 +901,17 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,OSError) as exc:return self.json({'error':str(exc)},400)
         except Exception:return self.json({'error':'Unexpected application error. Open Settings → Activity & logs.'},500)
     def workspace_POST(self):
-        if not self.valid_host() or self.headers.get('X-Studio-Token')!=TOKEN or self.headers.get('Origin')!=f'http://127.0.0.1:{PORT}':
-            # Drain small rejected requests so Windows sends the JSON error
-            # instead of resetting the socket with an unread request body.
-            try:
-                rejected_length=int(self.headers.get('Content-Length','0'))
-                if 0<rejected_length<=20000:self.rfile.read(rejected_length)
-            except ValueError:
-                pass
-            return self.json({'error':'Invalid local request'},403)
+        if self.remote_request():
+            # Bearer auth + route allowlist already enforced in do_POST.
+            local_ok=getattr(self,'_remote_authorized',False)
+        else:
+            # Encoded-bytes compare: a non-ASCII header must not raise
+            # TypeError out of compare_digest (unhandled 500).
+            local_ok=(self.valid_host()
+                and secrets.compare_digest((self.headers.get('X-Studio-Token') or '').encode('utf-8','surrogateescape'),TOKEN.encode('utf-8'))
+                and self.headers.get('Origin')==f'http://127.0.0.1:{PORT}')
+        if not local_ok:
+            return self.reject_request(403,'Invalid local request')
         try:
             path=urlparse(self.path).path
             length=int(self.headers.get('Content-Length','0'))
@@ -969,9 +1151,29 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
+    server.remote=False
     from studio_workspaces import StudioHub
     server.hub=StudioHub()
     server.studio=server.hub.studio('free-work')
     server.hub.queue.start()
+    if REMOTE_CONFIG_ERROR:
+        # Misconfiguration: fail closed for remote only, local Studio runs.
+        print(f'REMOTE ACCESS DISABLED (misconfiguration): {REMOTE_CONFIG_ERROR}',file=sys.stderr,flush=True)
+        LOG.record('error','remote-auth',f'Remote access disabled, misconfiguration: {REMOTE_CONFIG_ERROR}')
+        if REMOTE_STRICT:raise RuntimeError(f'STUDIO_REMOTE_STRICT: {REMOTE_CONFIG_ERROR}')
+    elif REMOTE_ENABLE:
+        try:
+            remote=ThreadingHTTPServer((REMOTE_BIND,PORT),Handler)
+        except OSError as exc:
+            # e.g. Tailscale down at startup: remote off, local Studio runs.
+            print(f'REMOTE ACCESS DISABLED (bind failed on {REMOTE_BIND}:{PORT}, is Tailscale up?): {exc}',file=sys.stderr,flush=True)
+            LOG.record('error','remote-auth',f'Remote listener bind failed on {REMOTE_BIND}:{PORT}: {exc}')
+            if REMOTE_STRICT:raise
+        else:
+            remote.remote=True
+            remote.hub=server.hub
+            remote.studio=server.studio
+            threading.Thread(target=remote.serve_forever,daemon=True,name='studio-remote').start()
+            print(f'FreeVideo Studio remote (Tailscale only): http://{REMOTE_BIND}:{PORT}',flush=True)
     print(f'FreeVideo Studio: http://127.0.0.1:{PORT}',flush=True)
     server.serve_forever()
