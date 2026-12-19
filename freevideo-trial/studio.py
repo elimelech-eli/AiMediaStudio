@@ -76,12 +76,16 @@ if REMOTE_ENABLE:
         _remote_errors.append('STUDIO_REMOTE_WORKSPACES entries must be free-work or 32-hex project IDs')
     if _remote_errors:
         REMOTE_CONFIG_ERROR='; '.join(_remote_errors);REMOTE_ENABLE=False
-REMOTE_GET_PATHS={'/api/state','/api/job/status','/api/queue','/api/characters'}
+# Model-manager status/control is remote by Eli's explicit opt-in
+# (2026-12-19): narrow optional-components status only, never the full
+# /api/settings payload (it carries local storage paths). Bearer token,
+# tailnet IP allowlist and workspace pinning still apply unchanged.
+REMOTE_GET_PATHS={'/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional'}
 REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/')
 # Destructive-adjacent routes need explicit opt-in, default off: cancels stop
 # whatever job is running in the workspace (including Eli's own local job);
 # join/frame mutate/derive media. Core routes are generate/upload/voice only.
-REMOTE_POST_PATHS={'/api/upload','/api/generate','/api/image/generate','/api/voice/start'}
+REMOTE_POST_PATHS={'/api/upload','/api/generate','/api/image/generate','/api/voice/start','/api/settings/models/optional-download','/api/settings/image-te'}
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
 if REMOTE_ALLOW_JOIN_FRAME:REMOTE_POST_PATHS|={'/api/join','/api/frame'}
 _remote_failures={}
@@ -804,6 +808,9 @@ class Handler(BaseHTTPRequestHandler):
             hub=self.server.hub;id=self.headers.get('X-Studio-Chat')
             return self.json({'chat':hub.conversations.instance(self.studio.workspace_id,id).state() if id else {'messages':[],'busy':False},'active':hub.active()})
         if path=='/api/settings':return self.json(self.server.hub.models.info())
+        if path=='/api/settings/models/optional':
+            models=self.server.hub.models
+            return self.json({'image_optional':models.image_optional(),'image_te':models.image_te(),'download':dict(models.download) if models.download else None})
         if path.startswith('/project-export/'):
             hub=getattr(self.server,'hub',None);name=path.split('/')[-1]
             from workspace_store import identifier
@@ -1046,9 +1053,15 @@ class Handler(BaseHTTPRequestHandler):
             if hub and path=='/api/settings/models/clear-partial':return self.json(hub.models.clear_partial())
             if hub and path=='/api/settings/models/cancel':return self.json(hub.models.cancel_download())
             # Model manager: optional image-pack components + encoder toggle.
-            # LOCAL ONLY: deliberately absent from REMOTE_GET_PATHS/REMOTE_POST_PATHS.
+            # Remote by Eli's opt-in (2026-12-19); ids/mode are validated
+            # against the catalog in download_optional()/set_image_te(),
+            # downloads are SHA256-pinned, and the remote response omits
+            # the full settings payload with its local storage paths.
+            # Every other /api/settings/* admin route stays local-only.
             if hub and path=='/api/settings/models/optional-download':return self.json(hub.models.download_optional(value.get('id')),202)
-            if hub and path=='/api/settings/image-te':return self.json(hub.models.set_image_te(value.get('mode')))
+            if hub and path=='/api/settings/image-te':
+                info=hub.models.set_image_te(value.get('mode'))
+                return self.json({'image_te':hub.models.image_te()} if self.remote_request() else info)
             if hub and path in ('/api/generate','/api/image/generate','/api/voice/start','/api/chat/send'):
                 engine={'/api/generate':'video','/api/image/generate':'image','/api/voice/start':'voice','/api/chat/send':'chat'}[path]
                 value=hub.capture(self.studio.workspace_id,engine,value)

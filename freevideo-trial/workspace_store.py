@@ -24,12 +24,22 @@ def identifier(value):
  return value
 
 def contained(root,path):
- root=Path(root).resolve();path=Path(path)
+ root=Path(root).resolve();path=Path(path).absolute()
  if not path.resolve().is_relative_to(root):raise ValueError('Path leaves its workspace')
+ # The installer bridges clone -> data root with directory junctions
+ # (e.g. clone/freevideo-trial/runtime -> data/freevideo-trial/runtime),
+ # so a lexical path may cross a junction above the resolved root.
+ # Allow a link only when it lands on/inside the root, or when it sits
+ # outside the root and lands on an ancestor of it (that bridge).
+ # A link inside the root pointing out, or any link landing elsewhere,
+ # is still traversal and stays blocked; the resolve() check above
+ # already rejects every final destination outside the root.
  cursor=path
- while cursor!=root:
-  if cursor.is_symlink() or cursor.is_junction():raise ValueError('Filesystem links are not supported')
-  if cursor.parent==cursor:raise ValueError('Invalid path')
+ while True:
+  if cursor.is_symlink() or cursor.is_junction():
+   target=cursor.resolve()
+   if not (target.is_relative_to(root) or (root.is_relative_to(target) and not cursor.is_relative_to(root))):raise ValueError('Filesystem links are not supported')
+  if cursor==root or cursor.resolve()==root or cursor.parent==cursor:break
   cursor=cursor.parent
  return path
 
