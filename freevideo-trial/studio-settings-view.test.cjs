@@ -46,3 +46,12 @@ test('downloadProgress: complete/failed/cancelled states, other rows untouched',
 test('formatBytes/formatEta',()=>{
  assert.equal(formatBytes(1536),'1.50 KiB');assert.equal(formatEta(65),'1m 5s');assert.equal(formatEta(3700),'1h 1m');
 });
+
+const {thermalText}=require('./studio-settings-view.js');
+test('thermalText: cooling, hot, off, unavailable',()=>{
+ assert.match(thermalText({sensor_available:true,temp_c:86,power_w:199,cooling:true,resume_c:74,enabled:true}),/cooling to 74/);
+ assert.match(thermalText({sensor_available:true,temp_c:79,enabled:true,warning:true,pause_c:83,resume_c:74}),/hot/);
+ assert.match(thermalText({sensor_available:true,temp_c:60,enabled:false}),/protection off/);
+ assert.match(thermalText({sensor_available:false}),/unavailable/);
+ assert.match(thermalText(null),/unavailable/);
+});

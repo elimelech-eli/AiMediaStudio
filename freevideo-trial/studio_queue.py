@@ -1,12 +1,16 @@
 """Durable global media scheduling. Engine job IDs remain stable from submission."""
 import json,threading,time,uuid,subprocess
 from workspace_store import atomic
+from studio_thermal import Governor
 
 PATHS={'video':'jobs','image':'image-jobs','voice':'voices/jobs'}
 TERMINAL={'paused','completed','failed','cancelled','canceled','interrupted'}
 class JobQueue:
  def __init__(self,hub):
   self.hub=hub;self.lock=threading.RLock();self.path=hub.store.root/'queue.json';self.stopped=threading.Event()
+  from studio_diagnostics import LOG
+  self.thermal=Governor(hub.store.root/'thermal.json',log=lambda level,component,message:LOG.record(level,component,message))
+  self.thermal_job=None;self.thermal_since=None;self.thermal_pause_failed=None
   self.doc=json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {'revision':0,'jobs':[]}
   for row in self.doc['jobs']:
    if row['status'] in ('running','cancelling','pausing'):
@@ -46,7 +50,7 @@ class JobQueue:
    self.doc['jobs'].append(row);self.hub.store.pins.add(w);self.write_job(row);self.save();return json.loads(self.file(row).read_text(encoding='utf-8'))
  def state(self):
   with self.lock:
-   return dict(checkpoint_support=True,paused=self.doc.get('paused',False),revision=self.doc['revision'],jobs=[{k:v for k,v in j.items() if k!='settings'}|{'name':str(j['settings'].get('text') or j['settings'].get('prompt'))[:100],'model':(j['settings'].get('model_spec') or {}).get('name')} for j in self.doc['jobs']])
+   return dict(checkpoint_support=True,paused=self.doc.get('paused',False),revision=self.doc['revision'],thermal=self.thermal.state(),jobs=[{k:v for k,v in j.items() if k!='settings'}|{'name':str(j['settings'].get('text') or j['settings'].get('prompt'))[:100],'model':(j['settings'].get('model_spec') or {}).get('name')} for j in self.doc['jobs']])
  def action(self,value):
   with self.hub.gate,self.lock:
    action=value.get('action')
@@ -70,6 +74,7 @@ class JobQueue:
     actual.update(status='pausing',phase=row['phase']);atomic(self.file(row),actual);self.save();return self.state()
    if action=='resume':
     if row['status']!='paused':raise ValueError('Only a paused generation can continue')
+    if self.thermal_job==row['id']:self.thermal_job=None;self.thermal_since=None
     from freevideo_engine.studio_checkpoint import ready
     if not ready(self.file(row).parent/'checkpoint'):raise ValueError('Saved checkpoint is missing or invalid; cannot resume')
     self.doc['paused']=False
@@ -84,6 +89,8 @@ class JobQueue:
     if row['status'] not in TERMINAL-{'completed','paused'}:raise ValueError('Only failed, cancelled or interrupted jobs can retry')
     return self.enqueue(row['workspace'],row['engine'],row['settings'])
    if action!='cancel':raise ValueError('Unknown queue action')
+   was_thermal=self.thermal_job==row['id']
+   if was_thermal:self.thermal_job=None;self.thermal_since=None;self.doc['paused']=False
    if row['status'] in ('queued','paused'):row.update(status='cancelled',finished=time.time());self.write_job(row);self.save()
    elif row['status'] in ('running','pausing'):
     st=self.hub.studio(row['workspace']);{'video':st.cancel,'image':st.cancel_image,'voice':st.voice.cancel}[row['engine']]();row['status']='cancelling';self.save()
@@ -93,23 +100,81 @@ class JobQueue:
   result=subprocess.run(['nvidia-smi','--query-gpu=memory.total,memory.used,utilization.gpu','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
   total,used,util=map(float,result.stdout.strip().splitlines()[0].split(','));needed=max((row['settings'].get('model_spec') or {}).get('gpu_mib') or 1500,(row['settings'].get('sound_model_spec') or {}).get('gpu_mib',0) or 0)
   return util<=30 and total-used>=needed
+ def _cooling_phase(self,thermal):
+  temp=thermal['temp_c']
+  return "Cooling GPU %.0f°C → %s°C"%(temp,thermal["resume_c"]) if temp is not None else 'Cooling GPU'
+ def _thermal_resume(self,row):
+  from freevideo_engine.studio_checkpoint import ready
+  if not ready(self.file(row).parent/'checkpoint'):
+   from studio_diagnostics import LOG
+   LOG.record('error','thermal','Thermal cooldown finished but checkpoint is missing; job left paused for manual review',workspace=row['workspace'],job=row['id'])
+   self.thermal_job=None;self.thermal_since=None;return
+  cooled=round(time.time()-self.thermal_since) if self.thermal_since else 0
+  row.update(status='queued',phase='Resuming after GPU cooldown',message=f'GPU cooled; resuming saved progress after {cooled}s',elapsed_base=row.get('elapsed',0)+cooled)
+  row['settings']['_resume']=True;row.pop('finished',None);row.pop('progress',None)
+  self.doc['paused']=False;self.thermal_job=None;self.thermal_since=None
+  actual=json.loads(self.file(row).read_text(encoding='utf-8'));actual.update(status='queued',phase=row['phase'],message=row['message']);atomic(self.file(row),actual);self.save()
+ def _thermal_tick(self,thermal):
+  """Checkpoint-pause a hot running job; auto-resume it once cool.
+
+  Returns True when dispatch must wait this tick. Cooling never fails a
+  job, preserves queue order, and cancel stays available throughout.
+  """
+  if self.thermal_job:
+   row=next((j for j in self.doc['jobs'] if j['id']==self.thermal_job),None)
+   if not row or row['status'] in TERMINAL-{'paused'}:
+    self.thermal_job=None;self.thermal_since=None;self.doc['paused']=False
+   elif row['status']=='paused':
+    if not thermal['cooling']:self._thermal_resume(row)
+    else:
+     phase=self._cooling_phase(thermal)
+     if row.get('phase')!=phase:
+      row.update(phase=phase,message='Checkpoint saved; GPU released while cooling')
+      actual=json.loads(self.file(row).read_text(encoding='utf-8'));actual.update(phase=phase,message=row['message']);atomic(self.file(row),actual);self.save()
+     return True
+   elif row['status'] in ('running','pausing'):
+    return False  # pause already requested; normal tick shows progress
+  if not thermal['cooling']:return False
+  running=next((j for j in self.doc['jobs'] if j['status']=='running'),None)
+  if running and self.thermal_pause_failed!=running['id']:
+   try:
+    self.action(dict(action='pause',id=running['id']))
+    self.thermal_job=running['id'];self.thermal_since=time.time()
+    from studio_diagnostics import LOG
+    LOG.record('warning','thermal',"GPU at %.0f C; checkpoint-pausing job to cool to %s C"%(thermal["temp_c"],thermal["resume_c"]),workspace=running['workspace'],job=running['id'])
+   except Exception as exc:
+    # Legacy/non-checkpoint worker: never kill the job for heat; log once.
+    self.thermal_pause_failed=running['id']
+    from studio_diagnostics import LOG
+    LOG.record('warning','thermal',f"GPU hot but job cannot checkpoint-pause ({exc}); letting it finish",workspace=running['workspace'],job=running['id'])
+  return False
  def tick(self):
   with self.hub.gate,self.lock:
+   thermal=self.thermal.refresh()
+   if self._thermal_tick(thermal):return
    running=next((j for j in self.doc['jobs'] if j['status'] in ('running','cancelling','pausing')),None)
    if running:
     actual=json.loads(self.file(running).read_text(encoding='utf-8'))
     if actual['status'] in TERMINAL:
-     running.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0));self.save()
+     running.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0))
+     if self.thermal_job==running['id'] and actual['status']=='paused':running.update(phase=self._cooling_phase(thermal),message='Checkpoint saved; GPU released while cooling')
+     self.save()
     else:
      stage,progress=actual.get('phase'),actual.get('progress')
      if running['engine']=='video' and not stage:
       from studio import phase
       stage,progress=phase(self.file(running).parent)
-     running.update(phase=('Pausing at next safe checkpoint · '+(stage or 'Generating')) if running['status']=='pausing' else stage or 'Generating',progress=progress,elapsed=running.get('elapsed_base',0)+max(0,round(time.time()-running['started'])))
+     phase=('Pausing at next safe checkpoint · '+(stage or 'Generating')) if running['status']=='pausing' else stage or 'Generating'
+     if self.thermal_job==running['id']:phase=self._cooling_phase(thermal)+' · '+phase
+     running.update(phase=phase,progress=progress,elapsed=running.get('elapsed_base',0)+max(0,round(time.time()-running['started'])))
     return
    if self.doc.get('paused'):return
    if self.hub.reserved or self.hub.busy(include_queue=False) or not self.pending():return
    row=self.pending()[0]
+   if thermal['cooling']:
+    phase=self._cooling_phase(thermal)
+    if row.get('message')!=phase:row.update(phase=phase,message=phase);self.save()
+    return
    if row['workspace'] in self.hub.store.operation_pins:return
    try:
     st=self.hub.studio(row['workspace'])
