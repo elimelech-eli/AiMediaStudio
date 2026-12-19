@@ -36,6 +36,10 @@ REMOTE_STRICT=os.environ.get('STUDIO_REMOTE_STRICT')=='1'
 REMOTE_SERVE_PORT=os.environ.get('STUDIO_REMOTE_SERVE_PORT','8443').strip()  # tailscale serve https port
 REMOTE_WORKSPACES={x.strip() for x in os.environ.get('STUDIO_REMOTE_WORKSPACES','free-work').split(',') if x.strip()} or {'free-work'}
 TAILNET=ipaddress.ip_network('100.64.0.0/10')
+TAILNET6=ipaddress.ip_network('fd7a:115c:a1e0::/48')
+def _in_tailnet(ip):
+    try:return ipaddress.ip_address(ip) in TAILNET or ipaddress.ip_address(ip) in TAILNET6
+    except ValueError:return False
 REMOTE_CONFIG_ERROR=None
 def _remote_token_ok(token):
     # Length alone accepts 'aaaa...'. Require distinctness + Shannon entropy;
@@ -52,9 +56,7 @@ if REMOTE_ENABLE:
         if ipaddress.ip_address(REMOTE_BIND) not in TAILNET:_remote_errors.append('STUDIO_REMOTE_BIND must be a Tailscale 100.64.0.0/10 address')
     except ValueError:_remote_errors.append('STUDIO_REMOTE_BIND must be a Tailscale 100.64.0.0/10 address')
     for _ip in REMOTE_ALLOW_IPS:
-        try:
-            if ipaddress.ip_address(_ip) not in TAILNET:_remote_errors.append('STUDIO_REMOTE_ALLOW_IPS must contain only Tailscale addresses');break
-        except ValueError:_remote_errors.append('STUDIO_REMOTE_ALLOW_IPS must contain only Tailscale addresses');break
+        if not _in_tailnet(_ip):_remote_errors.append('STUDIO_REMOTE_ALLOW_IPS must contain only Tailscale addresses');break
     if REMOTE_HOST and not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+',REMOTE_HOST):
         _remote_errors.append('STUDIO_REMOTE_HOST must be a bare MagicDNS hostname (no scheme, port, path, or trailing junk)')
     if not _remote_token_ok(REMOTE_TOKEN):
@@ -660,10 +662,7 @@ class Handler(BaseHTTPRequestHandler):
             else:_remote_failures.pop(source,None)
             locked=len(failures)>=REMOTE_FAILURE_LIMIT
         if locked:return 429
-        try:
-            network_ok=ipaddress.ip_address(source) in TAILNET
-        except ValueError:
-            network_ok=False
+        network_ok=_in_tailnet(source)
         if network_ok and REMOTE_ALLOW_IPS and source not in REMOTE_ALLOW_IPS:network_ok=False
         parts=self.headers.get('Authorization','').split(None,1)
         presented=parts[1].strip() if len(parts)==2 and parts[0].lower()=='bearer' else ''
