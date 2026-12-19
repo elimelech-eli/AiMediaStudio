@@ -1020,6 +1020,10 @@ class Handler(BaseHTTPRequestHandler):
             if hub and path=='/api/settings/models/remove':return self.json(hub.models.remove(value.get('id')))
             if hub and path=='/api/settings/models/clear-partial':return self.json(hub.models.clear_partial())
             if hub and path=='/api/settings/models/cancel':return self.json(hub.models.cancel_download())
+            # Model manager: optional image-pack components + encoder toggle.
+            # LOCAL ONLY: deliberately absent from REMOTE_GET_PATHS/REMOTE_POST_PATHS.
+            if hub and path=='/api/settings/models/optional-download':return self.json(hub.models.download_optional(value.get('id')),202)
+            if hub and path=='/api/settings/image-te':return self.json(hub.models.set_image_te(value.get('mode')))
             if hub and path in ('/api/generate','/api/image/generate','/api/voice/start','/api/chat/send'):
                 engine={'/api/generate':'video','/api/image/generate':'image','/api/voice/start':'voice','/api/chat/send':'chat'}[path]
                 value=hub.capture(self.studio.workspace_id,engine,value)

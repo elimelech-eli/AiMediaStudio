@@ -16,7 +16,7 @@
       {"file": "processor/tokenizer_config.json", "component": "processor", "bytes": 705, "sha256": "fd42a0b35a8d13cd473e88e310b50cbf1bccaa9eb60ed0fd873af5f8f0c59307", "sources": [{"id": "official", "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer_config.json"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer_config.json"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/tokenizer_config.json"}]}
     ],
     "optional": [
-      {"file": "text_encoders/qwen3vl_8b_int8_convrot_heretic.safetensors", "component": "text_encoder", "bytes": 9350828392, "sha256": "f15ce4275428e04f42cdb59e3a253cb290cae5de99259527f01d3d2e51153653", "community": true, "sources": [{"id": "community", "url": "https://huggingface.co/pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-int8-convrot/resolve/main/qwen3vl_8b_int8_convrot_heretic.safetensors"}]}
+      {"id": "image-te-heretic", "name": "Heretic text encoder · Qwen3-VL 8B int8 (unrestricted prompts)", "license": "Apache 2.0 (encoder); Qwen Research License for Qwen-Image-2.1 outputs", "description": "Refusal-ablated replacement for the stock Qwen3-VL text encoder. Same format and size; prompts are followed without refusal weakening.", "file": "text_encoders/qwen3vl_8b_int8_convrot_heretic.safetensors", "component": "text_encoder", "bytes": 9350828392, "sha256": "f15ce4275428e04f42cdb59e3a253cb290cae5de99259527f01d3d2e51153653", "community": true, "sources": [{"id": "community", "url": "https://huggingface.co/pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-int8-convrot/resolve/main/qwen3vl_8b_int8_convrot_heretic.safetensors"}]}
     ]
   }
 }
