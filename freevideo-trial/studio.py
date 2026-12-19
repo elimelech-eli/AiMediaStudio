@@ -11,8 +11,19 @@ from functools import wraps
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent
-PROJECT = ROOT.parent
-DATA = ROOT / 'studio-data'
+# Path relocation (studio_config): env > studio.local.json beside the app
+# > legacy in-tree layout > fresh-install defaults. With no config/env an
+# existing install (media-workspaces/ in the app tree, e.g. D:\LEXI_App)
+# resolves exactly as before; a fresh clone gets data under
+# %USERPROFILE%\AiMediaStudio-data and runtime under <app>/media-runtime.
+# Resolution only: no data is moved or copied here. Workspace-scoped
+# roots below (ContextVar) are unchanged and still override DATA.
+from studio_config import resolve_paths
+PATHS = resolve_paths(app_hint=ROOT.parent)
+PROJECT = PATHS.app_root
+DATA = PATHS.studio_data_root
+WORKSPACES = PATHS.workspaces_root
+RUNTIME = PATHS.runtime_root
 sys.path.insert(0,str(ROOT/'FreeVideo'))
 IMAGE_JOBS = DATA / 'image-jobs'
 VOICE_DATA = DATA / 'voices'
@@ -81,7 +92,7 @@ VIDEO = {'.mp4', '.mov', '.webm', '.mkv'}
 QUALITY = {'light': ['--two-pass', '--base-steps', '8', '--refine-steps', '3'],
            'high': ['--no-two-pass', '--base-steps', '16']}
 SIZES = {'source': (640,576), 'portrait': (512,768), 'landscape': (768,512)}
-FFMPEG = PROJECT/'media-runtime/ffmpeg/ffmpeg.exe'
+FFMPEG = RUNTIME/'ffmpeg/ffmpeg.exe'
 
 _workspace_directory=ContextVar('workspace_directory',default=None)
 @contextmanager
@@ -1000,7 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
                     if hub.reserved or hub.busy():return self.json(dict(status='deferred',message='Waiting for active Studio work to finish'))
                     mode=value.get('mode')
                     if mode is None:
-                        try:mode=json.loads((ROOT/'studio-data/chat-runtime/settings.json').read_text(encoding='utf-8')).get('mode','cpu')
+                        try:mode=json.loads((DATA/'chat-runtime/settings.json').read_text(encoding='utf-8')).get('mode','cpu')
                         except (OSError,ValueError):mode='cpu'
                     def prepare():
                         for instance in list(hub.instances.values()):
@@ -1171,7 +1182,7 @@ if __name__=='__main__':
     server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
     server.remote=False
     from studio_workspaces import StudioHub
-    server.hub=StudioHub()
+    server.hub=StudioHub(root=WORKSPACES)  # was implicit <app>/media-workspaces
     server.studio=server.hub.studio('free-work')
     server.hub.queue.start()
     if REMOTE_CONFIG_ERROR:
