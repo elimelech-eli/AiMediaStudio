@@ -199,8 +199,10 @@ class QwenImageGenerator:
             processor_dir = self.pack_dir / "processor"
             if not processor_dir.exists():
                 processor_dir = config_dir
+            from .te_choice import text_encoder_path
+
             model = load_text_encoder(
-                self._weight_path("text_encoders", "qwen3vl_8b_int8_convrot.safetensors"),
+                text_encoder_path(self.pack_dir),
                 config_path=config_dir, device="cpu",
             )
             processor = Qwen3VLProcessor.from_pretrained(str(processor_dir), local_files_only=True)
