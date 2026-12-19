@@ -23,8 +23,14 @@ else{
   win.webContents.session.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
   win.webContents.session.on('will-download',(_event,item)=>item.setSaveDialogOptions({defaultPath:path.join(data,'exports',path.basename(item.getFilename()))}));
   win.loadURL('data:text/html;charset=utf-8,'+encodeURIComponent('<body style="background:#100f17;color:#f3edf7;font:18px Segoe UI;padding:48px"><h1>FreeVideo Studio</h1><p>Starting your local studio…</p><p>Existing renders continue when this window closes.</p></body>')).catch(()=>{});
-  let ready=false;
-  function probe(){return new Promise(resolve=>{let ended=false;const finish=value=>{if(!ended){ended=true;clearTimeout(timer);resolve(value);}};const request=http.get(base+'/api/state',response=>{response.resume();finish(response.statusCode===200);});const timer=setTimeout(()=>{request.destroy();finish(false);},2000);request.on('error',()=>finish(false));});}
+  let ready=false,lastProbe='no probe yet';
+  // Probe /api/health (lightweight liveness), NOT /api/state: state
+  // aggregates image/voice/workspace and can 400/500 on fresh-install
+  // gaps while the server is perfectly alive -- which made this shell
+  // declare a running server dead, spawn duplicates, and show a generic
+  // error. Fall back to /api/state only for older servers without health.
+  function probePath(urlPath){return new Promise(resolve=>{let ended=false;const finish=value=>{if(!ended){ended=true;clearTimeout(timer);resolve(value);}};const request=http.get(base+urlPath,response=>{let body='';response.on('data',chunk=>{if(body.length<500)body+=chunk;});response.on('end',()=>finish({status:response.statusCode,body:body.slice(0,500)}));});const timer=setTimeout(()=>{request.destroy();finish({status:0,body:'timeout'});},3000);request.on('error',error=>finish({status:0,body:error.code||error.message}));});}
+  async function probe(){let result=await probePath('/api/health');if(result.status===404)result=await probePath('/api/state');lastProbe=result.status?('HTTP '+result.status+' '+result.body):('unreachable: '+result.body);return result.status===200;}
   ready=await probe();
   if(!ready){
    const log=await fs.open(path.join(root,'logs','studio-startup.log'),'a');
@@ -34,10 +40,13 @@ else{
    const child=spawn(path.join(root,'runtime','envs','unified','Scripts','python.exe'),['-B','-u',path.join(root,'studio.py')],{cwd:root,env,windowsHide:true,detached:true,stdio:['ignore',log.fd,log.fd]});
    if(child.pid)await fs.writeFile(path.join(root,'studio.pid'),String(child.pid));
    await log.close();
-   let error;child.on('error',value=>{error=value;});child.unref();
-   const deadline=Date.now()+60000;while(Date.now()<deadline&&!ready){if(error)throw error;await new Promise(resolve=>setTimeout(resolve,500));ready=await probe();}
+   let error,exited=null;child.on('error',value=>{error=value;});child.on('exit',(code,signal)=>{exited='server exited code='+code+' signal='+signal;});child.unref();
+   const deadline=Date.now()+120000;while(Date.now()<deadline&&!ready){if(error)throw error;if(exited)break;await new Promise(resolve=>setTimeout(resolve,500));ready=await probe();}
+   if(!ready){
+    let tail='';try{const logText=await fs.readFile(path.join(root,'logs','studio-startup.log'),'utf8');tail=logText.slice(-2000);}catch{}
+    throw Error('Studio server did not become ready.\nLast probe: '+lastProbe+(exited?'\n'+exited:'')+'\n\nLast log lines (freevideo-trial/logs/studio-startup.log):\n'+(tail||'(empty)'));
+   }
   }
-  if(!ready)throw Error('Studio did not start. Check freevideo-trial/logs/studio.err.log, then reopen the launcher.');
   await win.loadURL(base+(process.argv.includes('--studio-app-check')?'/?no-chat-preload=1#video':'/#video'));win.show();win.focus();
   if(process.argv.includes('--studio-app-check')){
    const watchdog=setTimeout(async()=>{try{await fs.writeFile(path.join(data,'desktop-tree-timeout.png'),(await win.webContents.capturePage()).toPNG());console.error(await win.webContents.executeJavaScript('JSON.stringify({owner:currentWorkspace,active:window.studioTree?.active,title:document.getElementById("workTitle")?.textContent})'));}finally{app.quit();}},180000);
