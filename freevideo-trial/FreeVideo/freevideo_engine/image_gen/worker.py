@@ -104,6 +104,13 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                     if inbox.cancel.is_set():
                         raise InterruptedError('cancelled')
                     progress = lambda stage, fraction: send(phase='progress', stage=stage, fraction=fraction)
+                    # Reload when Settings toggles changed since load (DiT/TE
+                    # live side-by-side; persistent runner must not pin old).
+                    from .dit_choice import dit_mode
+                    from .te_choice import encoder_mode
+                    if runner is not None and (getattr(runner,'dit_mode','turbo')!=dit_mode(pack_dir)
+                                               or getattr(runner,'te_mode',None) not in (None,encoder_mode(pack_dir))):
+                        runner.close(); runner=None
                     if runner is None:
                         runner = factory(pack_dir, device, progress=progress)
                     references = []

@@ -46,6 +46,18 @@ from .qwen_text import QwenTextEncoder
 
 TURBO_SIGMAS = (1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.0)
 
+def _shifted_sigmas(steps, shift=3.0):
+    """Flow-match sigma grid: linear t in [1,0] warped by shift (Comfy simple)."""
+    grid = []
+    for i in range(steps + 1):
+        t = 1.0 - i / steps
+        grid.append(shift * t / (1.0 + (shift - 1.0) * t) if t else 0.0)
+    return tuple(grid)
+
+# Base (non-Turbo) official template: 25 steps, euler, CFG 1 (this pipeline
+# has no CFG branch; single prediction per step, same as Turbo path).
+BASE_SIGMAS = _shifted_sigmas(25)
+
 
 class ImagePlacement(Protocol):
     def enter(self, stage: str) -> None: ...
@@ -81,10 +93,10 @@ def _validated_sigmas(values):
     sigmas = tuple(float(value) for value in values)
     if len(sigmas) == 8:
         sigmas += (0.0,)
-    if (len(sigmas) != 9 or sigmas[0] != 1.0 or sigmas[-1] != 0.0
+    if (len(sigmas) < 3 or sigmas[0] != 1.0 or sigmas[-1] != 0.0
             or not all(math.isfinite(v) for v in sigmas)
             or not all(a > b >= 0 for a, b in zip(sigmas, sigmas[1:]))):
-        raise ValueError("Turbo requires eight strictly decreasing sigmas from 1, then terminal 0")
+        raise ValueError("Sigmas must strictly decrease from 1 to terminal 0")
     return sigmas
 
 
@@ -199,10 +211,8 @@ class QwenImageGenerator:
             processor_dir = self.pack_dir / "processor"
             if not processor_dir.exists():
                 processor_dir = config_dir
-            from .te_choice import text_encoder_path
-
             model = load_text_encoder(
-                text_encoder_path(self.pack_dir),
+                self._weight_path("text_encoders", "qwen3vl_8b_int8_convrot.safetensors"),
                 config_path=config_dir, device="cpu",
             )
             processor = Qwen3VLProcessor.from_pretrained(str(processor_dir), local_files_only=True)
@@ -258,14 +268,17 @@ class QwenImageGenerator:
         return pil_images or None, vae_images, sizes
 
     @torch.no_grad()
-    def generate(self, prompt: str, *, width: int, height: int, seed: int | None = None, steps: int = 8,
+    def generate(self, prompt: str, *, width: int, height: int, seed: int | None = None, steps: int | None = None,
                  reference_images=None, progress=None, cancel=None,checkpoint_directory=None) -> Image.Image:
         if self._closed:
             raise RuntimeError("Generator is closed")
         if not isinstance(prompt, str):
             raise ValueError("prompt must be a string")
-        if isinstance(steps, bool) or steps != 8:
-            raise ValueError("Qwen-Image Turbo supports the checkpoint's fixed eight-step profile")
+        if steps is None:
+            steps = len(self.sample_sigmas) - 1
+        if isinstance(steps, bool) or steps != len(self.sample_sigmas) - 1:
+            raise ValueError("steps must match the loaded DiT schedule "
+                             f"({len(self.sample_sigmas) - 1} for this checkpoint)")
         if reference_images is not None and not isinstance(reference_images, list):
             raise ValueError("reference_images must be a flat list of PIL images")
         width, height = normalize_dimensions(width, height)

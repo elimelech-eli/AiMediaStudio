@@ -14,7 +14,8 @@ import torch
 
 from . import image_policy
 from .image_stream import StreamedStack
-from .te_choice import text_encoder_path
+from .te_choice import text_encoder_path, encoder_mode
+from .dit_choice import dit_path
 
 GiB = 2**30
 _DIT_FILE = 'diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors'
@@ -89,7 +90,8 @@ class ImageRunner:
         progress = progress or (lambda stage, fraction: None)
         progress('load', 0.)
         started = time.monotonic()
-        self.transformer = load_dit(self.pack_dir / _DIT_FILE, device='cpu')
+        self.dit_file, self.dit_mode = dit_path(self.pack_dir)
+        self.transformer = load_dit(self.dit_file, device='cpu')
         self.load_seconds['dit'] = time.monotonic() - started
         progress('load', 1 / 3)
         started = time.monotonic()
@@ -101,6 +103,7 @@ class ImageRunner:
         processor_dir = self.pack_dir / 'processor'
         # STUDIO_IMAGE_TE=stock|heretic (default stock); heretic fails loud here,
         # at image-job start, never silently and never taking Studio down.
+        self.te_mode = encoder_mode(self.pack_dir)
         text = load_text_encoder(text_encoder_path(self.pack_dir), config_path=config_dir / 'config.json', device='cpu')
         from transformers import Qwen3VLProcessor
         processor = Qwen3VLProcessor.from_pretrained(str(processor_dir), local_files_only=True)
@@ -132,8 +135,10 @@ class ImageRunner:
         self.generator = QwenImageGenerator(
             None, placement=_Placement(self), device=self.device, transformer=self.transformer, vae=self.vae,
             text_encoder=text, processor=processor, sample_sigmas=None, vae_tile=True)
-        from .qwen_pipeline import load_sample_sigmas
-        self.generator.sample_sigmas = load_sample_sigmas(self.pack_dir / _DIT_FILE)
+        from .qwen_pipeline import BASE_SIGMAS, load_sample_sigmas
+        # Turbo: checkpoint metadata grid (8 steps). Base: 25-step grid;
+        # base checkpoint metadata must not silently reuse the Turbo grid.
+        self.generator.sample_sigmas = BASE_SIGMAS if self.dit_mode == 'base' else load_sample_sigmas(self.dit_file)
         self.last_plan = None
         progress('load', 1.)
 

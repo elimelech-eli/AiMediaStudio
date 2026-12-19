@@ -85,7 +85,7 @@ REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/',
 # Destructive-adjacent routes need explicit opt-in, default off: cancels stop
 # whatever job is running in the workspace (including Eli's own local job);
 # join/frame mutate/derive media. Core routes are generate/upload/voice only.
-REMOTE_POST_PATHS={'/api/upload','/api/generate','/api/image/generate','/api/voice/start','/api/settings/models/optional-download','/api/settings/image-te'}
+REMOTE_POST_PATHS={'/api/upload','/api/generate','/api/image/generate','/api/voice/start','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit'}
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
 if REMOTE_ALLOW_JOIN_FRAME:REMOTE_POST_PATHS|={'/api/join','/api/frame'}
 _remote_failures={}
@@ -810,7 +810,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/settings':return self.json(self.server.hub.models.info())
         if path=='/api/settings/models/optional':
             models=self.server.hub.models
-            return self.json({'image_optional':models.image_optional(),'image_te':models.image_te(),'download':dict(models.download) if models.download else None})
+            return self.json({'image_optional':models.image_optional(),'image_te':models.image_te(),'image_dit':models.image_dit(),'download':dict(models.download) if models.download else None})
         if path.startswith('/project-export/'):
             hub=getattr(self.server,'hub',None);name=path.split('/')[-1]
             from workspace_store import identifier
@@ -1062,6 +1062,9 @@ class Handler(BaseHTTPRequestHandler):
             if hub and path=='/api/settings/image-te':
                 info=hub.models.set_image_te(value.get('mode'))
                 return self.json({'image_te':hub.models.image_te()} if self.remote_request() else info)
+            if hub and path=='/api/settings/image-dit':
+                info=hub.models.set_image_dit(value.get('mode'))
+                return self.json({'image_dit':hub.models.image_dit()} if self.remote_request() else info)
             if hub and path in ('/api/generate','/api/image/generate','/api/voice/start','/api/chat/send'):
                 engine={'/api/generate':'video','/api/image/generate':'image','/api/voice/start':'voice','/api/chat/send':'chat'}[path]
                 value=hub.capture(self.studio.workspace_id,engine,value)

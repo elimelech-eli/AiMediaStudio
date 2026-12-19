@@ -49,7 +49,7 @@ class Models:
    self.download=json.loads(status.read_text(encoding='utf-8'))
    if self.download.get('state')=='downloading':self.download['state']='complete' if self.download.get('id') in self.state['installed'] else 'interrupted'
  def info(self):
-  return dict(image_optional=self.image_optional(),image_te=self.image_te(),catalog=[dict(id=id,**entry,installed=id in self.state['installed'],available=(id in self.state['installed'] and self.state['installed'][id].get('verified',False) and Path(self.state['installed'][id]['path']).exists() and (not entry.get('projector') or (Path(self.state['installed'][id]['path']).parent/entry['projector']).is_file())),selected=self.state['selected'].get(entry['engine'])==id) for id,entry in CATALOG.items()],selected=self.state['selected'],download=dict(self.download) if self.download else None,verification=self.verification,free_disk_bytes=shutil.disk_usage(self.root).free,storage=str(self.root))
+  return dict(image_optional=self.image_optional(),image_te=self.image_te(),image_dit=self.image_dit(),catalog=[dict(id=id,**entry,installed=id in self.state['installed'],available=(id in self.state['installed'] and self.state['installed'][id].get('verified',False) and Path(self.state['installed'][id]['path']).exists() and (not entry.get('projector') or (Path(self.state['installed'][id]['path']).parent/entry['projector']).is_file())),selected=self.state['selected'].get(entry['engine'])==id) for id,entry in CATALOG.items()],selected=self.state['selected'],download=dict(self.download) if self.download else None,verification=self.verification,free_disk_bytes=shutil.disk_usage(self.root).free,storage=str(self.root))
  def selected(self,engine):
   id=self.state['selected'][engine];record=self.state['installed'][id]
   return dict(projector=str(Path(record['path']).parent/CATALOG[id]['projector']) if CATALOG[id].get('projector') else None,id=id,path=record['path'],verified=record.get('verified',False),bytes=record.get('bytes'),sha256=record.get('sha256'),revision=record.get('revision'),gpu_mib=CATALOG[id].get('gpu_mib'),name=CATALOG[id]['name'],chat_template=CATALOG[id].get('chat_template','chatml'))
@@ -200,6 +200,20 @@ class Models:
     if not row['sha256']:raise ValueError('Heretic encoder has no pinned SHA256; refusing to enable unverified weights')
    self.state['image_te']=mode;atomic(self.path,self.state)
    pack=self._image_pack();pack.mkdir(parents=True,exist_ok=True);atomic(pack/'te-choice.json',dict(mode=mode))
+   return self.info()
+ def image_dit(self):
+  env=os.environ.get('STUDIO_IMAGE_DIT','').strip().lower()
+  return dict(mode=env or self.state.get('image_dit','turbo'),persisted=self.state.get('image_dit','turbo'),env_override=env or None)
+ def set_image_dit(self,mode):
+  with self.lock:
+   if mode not in ('turbo','base'):raise ValueError('DiT must be turbo or base')
+   if self.busy() or (self.worker and self.worker.is_alive()):raise ValueError('Wait for active jobs/downloads before switching the DiT')
+   if mode=='base':
+    row=next((r for r in self.image_optional() if r['id']=='image-dit-base'),None)
+    if not row or not row['installed']:raise ValueError('Download the base DiT first (Settings → Images)')
+    if not row['sha256']:raise ValueError('Base DiT has no pinned SHA256; refusing unverified weights')
+   self.state['image_dit']=mode;atomic(self.path,self.state)
+   pack=self._image_pack();pack.mkdir(parents=True,exist_ok=True);atomic(pack/'dit-choice.json',dict(mode=mode))
    return self.info()
  def download_optional(self,id):
   with self.lock:

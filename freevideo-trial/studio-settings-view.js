@@ -32,11 +32,12 @@ function optionalModelRows(data,now=Date.now()){
  });
 }
 function imageTeState(data){const te=data?.image_te||{};return {mode:te.mode||'stock',persisted:te.persisted||'stock',envOverride:te.env_override||null};}
+function imageDitState(data){const d=data?.image_dit||{};return {mode:d.mode||'turbo',persisted:d.persisted||'turbo',envOverride:d.env_override||null};}
 /* A separate, searchable Settings workspace; work DOM and drafts stay mounted. */
 let settingsModelData=null,settingsGroupSignature='';
 function renderGroupedModels(data){
  settingsModelData=data;if(!data||!document.getElementById('settingsModelsReady'))return;
- const signature=JSON.stringify([data.catalog,data.image_optional,data.image_te,data.download?.state,data.download?.id]);
+ const signature=JSON.stringify([data.catalog,data.image_optional,data.image_te,data.image_dit,data.download?.state,data.download?.id]);
  if(signature!==settingsGroupSignature){settingsGroupSignature=signature;
   for(const [engine,title,pane] of [['video','Video generation','video'],['image','Image generation','image'],['voice-design','Voice design','audio'],['voice-read','Speech / narration','audio'],['sound-effects','Action sounds & backgrounds','audio'],['writing','Conversation model','chat'],['vision','Image / video understanding','chat']]){
    const root=document.getElementById('settingsEngine-'+engine);root.replaceChildren();const heading=document.createElement('h3');heading.textContent=title;
@@ -119,6 +120,14 @@ function renderOptionalImageModels(data){
  const note=document.createElement('p');note.className='hint';
  note.textContent=te.envOverride?'STUDIO_IMAGE_TE='+te.envOverride+' overrides this setting.':'Applies to future image jobs. Heretic requires the downloaded encoder above; its SHA256 is verified before load.';
  field.onchange=async()=>{try{await request('/api/settings/image-te',{mode:field.value});$('settingsFeedback').textContent='Text encoder set to '+field.value+' for future image jobs.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;field.value=te.persisted;}};
- section.append(label,field,note);root.append(section);
+ section.append(label,field,note);
+ const dit=imageDitState(data);
+ const dlabel=document.createElement('label');dlabel.textContent='Diffusion model (DiT)';const dfield=document.createElement('select');dfield.id='settingsImageDit';dlabel.htmlFor=dfield.id;
+ for(const [value,text] of [['turbo','Turbo · 8 steps, fast'],['base','Base · 25 steps, photoreal, ~3x slower']]){const option=document.createElement('option');option.value=value;option.textContent=text;dfield.append(option);}
+ dfield.value=dit.persisted;dfield.disabled=!!dit.envOverride;
+ const dnote=document.createElement('p');dnote.className='hint';
+ dnote.textContent=dit.envOverride?'STUDIO_IMAGE_DIT='+dit.envOverride+' overrides this setting.':'Turbo and base live side-by-side; applies to future image jobs. Base requires the downloaded base DiT above; SHA256 verified before load.';
+ dfield.onchange=async()=>{try{await request('/api/settings/image-dit',{mode:dfield.value});$('settingsFeedback').textContent='DiT set to '+dfield.value+' for future image jobs.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;dfield.value=dit.persisted;}};
+ section.append(dlabel,dfield,dnote);root.append(section);
 }
-if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,downloadProgress,formatBytes,formatEta};
+if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,imageDitState,downloadProgress,formatBytes,formatEta};
