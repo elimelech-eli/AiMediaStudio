@@ -104,13 +104,6 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                     if inbox.cancel.is_set():
                         raise InterruptedError('cancelled')
                     progress = lambda stage, fraction: send(phase='progress', stage=stage, fraction=fraction)
-                    # Reload when Settings toggles changed since load (DiT/TE
-                    # live side-by-side; persistent runner must not pin old).
-                    from .dit_choice import dit_mode
-                    from .te_choice import encoder_mode
-                    if runner is not None and (getattr(runner,'dit_mode','turbo')!=dit_mode(pack_dir)
-                                               or getattr(runner,'te_mode',None) not in (None,encoder_mode(pack_dir))):
-                        runner.close(); runner=None
                     if runner is None:
                         runner = factory(pack_dir, device, progress=progress)
                     references = []
@@ -128,6 +121,14 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                         seed=value.get('seed'), reference_images=references, loras=loras,
                         progress=progress,
                         cancel=inbox.cancel.is_set,**({'checkpoint_directory':value['checkpoint_directory']} if value.get('checkpoint_directory') else {}))
+                    refine=value.get('refine')
+                    if refine:
+                        from .chroma_refine import refine as chroma_refine
+                        # Free Qwen VRAM before Chroma loads (8GB card).
+                        runner.close(); runner=None
+                        image=chroma_refine(pack_dir,image,value['prompt'],
+                            denoise=refine['denoise'],steps=refine['steps'],cfg=refine['cfg'],
+                            seed=value.get('seed'),progress=progress,cancel=inbox.cancel.is_set)
                     if inbox.cancel.is_set():
                         raise InterruptedError('cancelled')
                     # The parent chooses a fresh path under ComfyUI input.
