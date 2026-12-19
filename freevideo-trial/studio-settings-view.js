@@ -1,10 +1,33 @@
 /* Optional image-pack components (model manager): pure row shaping for tests. */
-function optionalModelRows(data){
+function formatBytes(bytes){if(!Number.isFinite(bytes))return '—';const units=['B','KiB','MiB','GiB'];let value=Math.max(0,bytes),unit=0;while(value>=1024&&unit<units.length-1){value/=1024;unit++;}return value.toFixed(unit?2:0)+' '+units[unit];}
+function formatEta(seconds){if(!Number.isFinite(seconds)||seconds<0)return '—';if(seconds<60)return Math.ceil(seconds)+'s';const minutes=Math.floor(seconds/60);if(minutes<60)return minutes+'m '+Math.ceil(seconds%60)+'s';return Math.floor(minutes/60)+'h '+(minutes%60)+'m';}
+/* Speed from consecutive samples (EMA), so resume/partial offsets don't skew it. */
+const downloadSamples={};
+function downloadProgress(data,row,now=Date.now()){
  const download=data?.download;
+ if(!download||download.id!=='image-optional:'+row.id)return null;
+ const total=download.total||row.bytes||0,done=Math.min(download.done||0,total||download.done||0);
+ const percent=total?Math.min(100,done/total*100):0;
+ let speed=null,eta=null;
+ if(download.state==='downloading'){
+  const prev=downloadSamples[row.id];
+  if(prev&&now>prev.at&&done>=prev.done){const instant=(done-prev.done)/((now-prev.at)/1000);speed=prev.speed==null?instant:prev.speed*0.7+instant*0.3;}
+  downloadSamples[row.id]={done,at:now,speed};
+  if(speed>0&&total>done)eta=(total-done)/speed;
+ }else delete downloadSamples[row.id];
+ return {state:download.state,done,total,percent,speed,eta,error:download.error||null,
+  text:download.state==='downloading'?formatBytes(done)+' / '+formatBytes(total)+' · '+percent.toFixed(1)+'%'+(speed?' · '+formatBytes(speed)+'/s':'')+(eta!=null?' · ETA '+formatEta(eta):'')
+   :download.state==='complete'?'Download complete · SHA256 verified'
+   :download.state==='failed'?'Download failed'+(download.error?': '+download.error:'')
+   :download.state==='cancelled'?'Download cancelled · resume available'
+   :download.state};
+}
+function optionalModelRows(data,now=Date.now()){
  return (data?.image_optional||[]).map(row=>{
-  const active=download?.id==='image-optional:'+row.id&&download.state==='downloading';
-  return {...row,active,progress:active&&download.total?Math.min(100,Math.round(download.done/download.total*100)):null,
-   statusText:row.verified?'Installed · SHA256 verified':row.installed?'Installed · verified on load':active?'Downloading…':row.status==='partial'?'Partial download · resume available':row.status==='size-mismatch'?'File present but wrong size · re-download':'Not installed',
+  const progressInfo=downloadProgress(data,row,now);
+  const active=progressInfo?.state==='downloading';
+  return {...row,active,progressInfo,progress:active?Math.round(progressInfo.percent):null,
+   statusText:row.verified?'Installed · SHA256 verified':row.installed?'Installed · verified on load':active?'Downloading…':progressInfo?.state==='failed'?progressInfo.text:progressInfo?.state==='cancelled'?progressInfo.text:row.status==='partial'?'Partial download · resume available':row.status==='size-mismatch'?'File present but wrong size · re-download':'Not installed',
    canDownload:!row.installed&&!active&&!!row.sha256};
  });
 }
@@ -31,6 +54,7 @@ function renderGroupedModels(data){
   }
   renderOptionalImageModels(data);
  }
+ updateOptionalProgress(data);pollOptionalDownload(data);
  const download=data.download;$('modelDownloadStatus').textContent=download?download.id+' · '+download.state+' · '+(download.done/1024**3).toFixed(2)+' / '+(download.total/1024**3).toFixed(2)+' GiB'+(download.error?' · '+download.error:''):'No active model download';$('modelDownloadCancel').disabled=download?.state!=='downloading';$('modelClearPartial').disabled=!download||download.state==='downloading';$('modelStorage').textContent='Available disk: '+(data.free_disk_bytes/1024**3).toFixed(1)+' GiB. Model storage: '+data.storage;
  window.StudioSettings?.filter();
 }
@@ -53,6 +77,22 @@ window.addEventListener('DOMContentLoaded',()=>{
  for(const [button,url] of [[cancel,'/api/settings/models/cancel'],[clear,'/api/settings/models/clear-partial']])button.onclick=async()=>{try{await request(url);await refresh();}catch(error){feedback.textContent=error.message;}};
 });
 
+const optionalProgressEls={};let optionalPollTimer=null,optionalPollBusy=false;
+function updateOptionalProgress(data){
+ for(const row of optionalModelRows(data)){
+  const els=optionalProgressEls[row.id];if(!els)continue;els.row=row;
+  const show=!!row.progressInfo&&!row.installed;
+  els.bar.hidden=!show;els.progressText.hidden=!show;
+  if(show){els.bar.value=row.progressInfo.percent;els.progressText.textContent=row.progressInfo.text;}
+  els.info.textContent=(row.bytes/1024**3).toFixed(2)+' GiB · '+row.license+' · '+row.statusText;
+  if(els.button){els.button.textContent=row.installed?'Installed':row.active?'Downloading…':row.status==='partial'||row.progressInfo?.state==='cancelled'?'Resume download':row.progressInfo?.state==='failed'?'Retry download':'Download';els.button.disabled=!row.canDownload;}
+ }
+}
+function pollOptionalDownload(data){
+ const active=data?.download?.state==='downloading';
+ if(active&&!optionalPollTimer){optionalPollTimer=setInterval(async()=>{if(optionalPollBusy||typeof refresh!=='function')return;optionalPollBusy=true;try{await refresh();}catch{}finally{optionalPollBusy=false;}},1000);}
+ if(!active&&optionalPollTimer){clearInterval(optionalPollTimer);optionalPollTimer=null;}
+}
 function renderOptionalImageModels(data){
  const root=document.getElementById('settingsEngine-image');if(!root)return;
  const section=document.createElement('div');section.className='settings-optional-models';
@@ -62,13 +102,16 @@ function renderOptionalImageModels(data){
   const box=document.createElement('div');box.className='settings-optional-model';
   const name=document.createElement('p');name.textContent=row.name;
   const info=document.createElement('p');info.className='hint';
-  info.textContent=(row.bytes/1024**3).toFixed(2)+' GiB · '+row.license+' · '+row.statusText+(row.active?' '+row.progress+'%':'');
+  info.textContent=(row.bytes/1024**3).toFixed(2)+' GiB · '+row.license+' · '+row.statusText;
   const desc=document.createElement('p');desc.className='hint';desc.textContent=row.description||'';
-  const button=document.createElement('button');button.type='button';button.className='primary';
+  const bar=document.createElement('progress');bar.className='settings-optional-progress';bar.max=100;bar.value=row.progressInfo?row.progressInfo.percent:0;bar.hidden=!row.progressInfo||row.installed;bar.setAttribute('aria-label','Download progress for '+row.name);
+  const progressText=document.createElement('p');progressText.className='hint settings-optional-progress-text';progressText.setAttribute('role','status');progressText.hidden=bar.hidden;progressText.textContent=row.progressInfo?row.progressInfo.text:'';
+  optionalProgressEls[row.id]={bar,progressText,info,button:null,row};
+  const button=document.createElement('button');button.type='button';button.className='primary';optionalProgressEls[row.id].button=button;
   button.textContent=row.installed?'Installed':row.active?'Downloading…':row.status==='partial'?'Resume download':'Download';
   button.disabled=!row.canDownload;button.setAttribute('aria-label','Download '+row.name);
   button.onclick=async()=>{button.disabled=true;try{if(!confirm('Download '+row.name+' ('+(row.bytes/1024**3).toFixed(2)+' GiB)? License: '+row.license))return;await request('/api/settings/models/optional-download',{id:row.id});$('settingsFeedback').textContent='Download started.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;}finally{button.disabled=!row.canDownload;}};
-  box.append(name,info,desc,button);section.append(box);
+  box.append(name,info,desc,bar,progressText,button);section.append(box);
  }
  const label=document.createElement('label');label.textContent='Text encoder';const field=document.createElement('select');field.id='settingsImageTe';label.htmlFor=field.id;
  for(const [value,text] of [['stock','Stock · official Qwen3-VL'],['heretic','Heretic · unrestricted prompts']]){const option=document.createElement('option');option.value=value;option.textContent=text;field.append(option);}
@@ -78,4 +121,4 @@ function renderOptionalImageModels(data){
  field.onchange=async()=>{try{await request('/api/settings/image-te',{mode:field.value});$('settingsFeedback').textContent='Text encoder set to '+field.value+' for future image jobs.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;field.value=te.persisted;}};
  section.append(label,field,note);root.append(section);
 }
-if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState};
+if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,downloadProgress,formatBytes,formatEta};
