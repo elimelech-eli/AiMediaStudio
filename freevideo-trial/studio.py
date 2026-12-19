@@ -461,7 +461,9 @@ class Studio:
                 machine=json.loads((ROOT/'runtime/machine.json').read_text(encoding='utf-8'))
                 upload_directory=uploads_root().resolve()
                 self.image_service=Service(lambda:(ROOT/'runtime',machine),lambda:str(upload_directory),video_busy=lambda:bool(self.current),idle_seconds=30)
-            value=dict(prompt=options.get('prompt'),width=options.get('width',768),height=options.get('height',768),images=references,seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647))
+            from freevideo_engine.image_gen.chroma_refine import validate_refine
+            refine=validate_refine(options.get('refine'))
+            value=dict(refine=refine,prompt=options.get('prompt'),width=options.get('width',768),height=options.get('height',768),images=references,seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647))
             identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=image_jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
             row=dict(id=identifier,status='running',checkpoint_capable=True,elapsed_base=previous.get('elapsed',0) if resuming else 0,started=time.time(),settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot')))

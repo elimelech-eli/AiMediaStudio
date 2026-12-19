@@ -237,6 +237,74 @@
             "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_int8_convrot.safetensors"
           }
         ]
+      },
+      {
+        "id": "image-chroma-dit",
+        "name": "Chroma1-HD Q4_K_M GGUF (photoreal refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma pipeline component. Qwen identity/composition -> Chroma img2img photoreal refine at low denoise. All four Chroma rows required.",
+        "file": "chroma/Chroma1-HD-Q4_K_M.gguf",
+        "component": "chroma_dit",
+        "bytes": 5566533792,
+        "sha256": "2c338c9809efacb89136d24e16426f8c9d981073bb494249c85d46708bfe99fd",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/silveroxides/Chroma1-HD-GGUF/resolve/main/Chroma1-HD-Q4_K_M.gguf"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-t5",
+        "name": "T5-XXL FP8 text encoder (Chroma)",
+        "license": "Apache 2.0",
+        "description": "Chroma pipeline component. Qwen identity/composition -> Chroma img2img photoreal refine at low denoise. All four Chroma rows required.",
+        "file": "chroma/t5xxl_fp8_e4m3fn.safetensors",
+        "component": "chroma_te",
+        "bytes": 4893934904,
+        "sha256": "ca49b49b9b4ef106396a18f76600a52b6a07cd1322408c83337483ce56b803ba",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/t5xxl_fp8_e4m3fn.safetensors"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-clip",
+        "name": "CLIP-L text encoder (Chroma)",
+        "license": "Apache 2.0",
+        "description": "Chroma pipeline component. Qwen identity/composition -> Chroma img2img photoreal refine at low denoise. All four Chroma rows required.",
+        "file": "chroma/clip_l.safetensors",
+        "component": "chroma_te",
+        "bytes": 246144152,
+        "sha256": "645ba23540a1ce97d9c44332759ded7c2b5b8449914b8890eefd73d88e6e0229",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-vae",
+        "name": "FLUX VAE ae (Chroma)",
+        "license": "Apache 2.0",
+        "description": "Chroma pipeline component. Qwen identity/composition -> Chroma img2img photoreal refine at low denoise. All four Chroma rows required.",
+        "file": "chroma/ae.safetensors",
+        "component": "chroma_vae",
+        "bytes": 335304388,
+        "sha256": "f73eecf7c469ff442523dc712cc161d631df071bf4d9d793494fbf00cdd80a82",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/lodestones/Chroma/resolve/main/ae.safetensors"
+          }
+        ]
       }
     ]
   }

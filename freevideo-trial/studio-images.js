@@ -10,7 +10,7 @@ $('imageRefs').onchange=()=>{
 };
 $('imageForm').onsubmit=async event=>{
  event.preventDefault();if(imageUploading)return;imageUploading=true;$('imageGenerate').disabled=true;$('imageError').textContent='';
- try{const files=[...$('imageRefs').files];if(files.length>4)throw Error('Choose at most four reference images.');$('imageStatus').textContent='Uploading local references…';const images=[];for(const file of files)images.push(await upload(file,'image'));const [width,height]=$('imageSize').value.split(',').map(Number);const seed=$('imageSeed').value.trim();const loras=[...document.querySelectorAll('.image-lora:checked')].map(box=>({id:box.value,strength:Number(document.getElementById('lora-strength-'+box.value).value)}));const job=await request('/api/image/generate',{prompt:$('imagePrompt').value,images,width,height,loras,seed:seed?Number(seed):null});imageSelected=job.id;window.studioTree?.trackImageJob(job.id);await refresh();}
+ try{const files=[...$('imageRefs').files];if(files.length>4)throw Error('Choose at most four reference images.');$('imageStatus').textContent='Uploading local references…';const images=[];for(const file of files)images.push(await upload(file,'image'));const [width,height]=$('imageSize').value.split(',').map(Number);const seed=$('imageSeed').value.trim();const loras=[...document.querySelectorAll('.image-lora:checked')].map(box=>({id:box.value,strength:Number(document.getElementById('lora-strength-'+box.value).value)}));const refineBox=document.getElementById('imageRefine');const refine=refineBox&&refineBox.checked?{denoise:Number(document.getElementById('refine-denoise').value)}:null;const job=await request('/api/image/generate',{prompt:$('imagePrompt').value,images,width,height,loras,refine,seed:seed?Number(seed):null});imageSelected=job.id;window.studioTree?.trackImageJob(job.id);await refresh();}
  catch(error){$('imageError').textContent=error.message;}finally{imageUploading=false;await refresh();}
 };
 $('imageCancel').onclick=async()=>{try{await request('/api/image/cancel');await refresh();}catch(error){$('imageError').textContent=error.message;}};
@@ -40,3 +40,6 @@ function renderImages(data){
  if(job.status==='failed'||job.status==='interrupted')$('imageError').textContent=job.message||'Image generation failed.';
 }
 if(location.hash==='#images')studioMode(true);
+
+// Chroma refine toggle (pipeline step 2)
+(function(){const form=document.getElementById('imageForm');if(!form||document.getElementById('imageRefine'))return;const row=document.createElement('label');row.style='display:flex;gap:8px;align-items:center;margin-top:6px';const box=document.createElement('input');box.type='checkbox';box.id='imageRefine';const text=document.createElement('span');text.textContent='Chroma photoreal refine (denoise)';const den=document.createElement('input');den.type='number';den.id='refine-denoise';den.min='0.05';den.max='0.8';den.step='0.05';den.value='0.35';den.style='width:64px';den.setAttribute('aria-label','Chroma refine denoise');row.append(box,text,den);form.append(row);})();
