@@ -22,7 +22,7 @@ Useful switches:
 
 | Switch | Effect |
 |---|---|
-| `-DataRoot E:\AiMediaStudio-data` | Put data/runtimes somewhere other than `%USERPROFILE%\AiMediaStudio-data` |
+| `-DataRoot E:\AiMediaStudio-data` | Put data/runtimes somewhere other than the default beside the clone |
 | `-LegacyLayout` | Reuse the existing `D:\LEXI_App` install's data/runtimes in place (see Migration) |
 | `-InstallPrereqs` | Install missing Git/Python 3.12/Node via winget (otherwise they're only reported, with the exact winget commands printed) |
 | `-AcceptModelLicenses` | Pass `--yes --accept-model-license` to FreeVideo setup instead of its interactive license review |
@@ -99,7 +99,7 @@ can't cover it.
 
 - **Clone** (git): source code, `studio.local.json`, generated `env.ps1`,
   junctions into the data root.
-- **Data root** (default `%USERPROFILE%\AiMediaStudio-data`):
+- **Data root** (default `AiMediaStudio-data` beside the clone, same drive — never your Windows profile drive):
   `media-workspaces\` (projects, Free work, assets, conversations, shared
   voices, model registry/downloads), `media-runtime\` (Electron, FFmpeg,
   Node, voice, PDF packages), `freevideo-trial\runtime\` (engine env +

@@ -8,7 +8,7 @@
   kept; a component that already exists in the clone is used in place.
 
   Layout: code stays in this clone; bulk data/runtimes live under -DataRoot
-  (default %USERPROFILE%\AiMediaStudio-data). Where current Studio code
+  (default: AiMediaStudio-data beside the clone, same drive). Where current Studio code
   expects in-tree paths (media-workspaces, media-runtime, ...), the installer
   creates directory junctions into the data root -- only when the in-tree
   path is absent -- and records the layout in studio.local.json.
@@ -194,7 +194,7 @@ if ($LegacyLayout) {
 } elseif (-not $DataRoot -and $ExistingConfig -and $ExistingConfig.PSObject.Properties['dataRoot']) {
     $DataRoot = [string]$ExistingConfig.dataRoot
 } elseif (-not $DataRoot) {
-    $DataRoot = Join-Many @($env:USERPROFILE, 'AiMediaStudio-data')
+    $DataRoot = Join-Many @((Split-Path $RepoRoot -Parent), 'AiMediaStudio-data')  # sibling of clone, same drive; never C: by default
 }
 $DataRoot = [IO.Path]::GetFullPath($DataRoot)
 $InPlace = ($DataRoot.TrimEnd('\') -ieq $RepoRoot.TrimEnd('\'))
