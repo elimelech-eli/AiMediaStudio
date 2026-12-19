@@ -6,7 +6,24 @@ A local Windows workspace for video, image, voice and writing tools, with projec
 
 This repository contains application source, tests, design concepts, implementation notes and the locally adapted FreeVideo engine. It excludes model weights, installed runtimes, private projects, uploads, generated media, saved voices and personal reference artwork. GitHub is source control, not a backup of those files.
 
-**This is currently a source snapshot of an installed development system, not a one-click installer for a clean machine.** The launcher expects dependencies already installed at the paths below. A fresh clone will need runtime/model provisioning; that is not automated for the complete app yet.
+## Installing from a fresh clone
+
+```powershell
+git clone <repo-url> AiMediaStudio
+cd AiMediaStudio
+.\Install-Studio.cmd
+```
+
+The installer provisions the FreeVideo engine and image/video model packs,
+pinned local runtimes (Electron, FFmpeg, Node, llama.cpp) and the default
+Hermes writing model, with SHA256 verification, into a data root
+(default `%USERPROFILE%\AiMediaStudio-data`; `-LegacyLayout` reuses an
+existing `D:\LEXI_App` install in place). It is idempotent and resumable,
+supports `-WhatIf`, and never deletes data. Budget ~75 GB free disk.
+See [INSTALL.md](INSTALL.md) for prerequisites, migration, backup and
+troubleshooting, and update later with `.\Update-Studio.ps1`. The one
+manual remainder is the Python 3.11 voice environment (no pinned
+requirements in the repo yet); the installer prints the exact step.
 
 ## Third-party engine
 
@@ -14,7 +31,7 @@ This repository contains application source, tests, design concepts, implementat
 
 ## Development checks
 
-On the current installed machine, run Python tests from `freevideo-trial` using `runtime\envs\unified\Scripts\python.exe -m unittest discover -p "test_*.py"`. Frontend tests run with Node’s built-in test runner against the `*.test.cjs` and `test_*.cjs` files. Tests do not replace live GPU quality/performance validation.
+On the current installed machine, run Python tests from `freevideo-trial` using `runtime\envs\unified\Scripts\python.exe -m unittest discover -p "test_*.py"`. Frontend tests run with Nodeï¿½s built-in test runner against the `*.test.cjs` and `test_*.cjs` files. Tests do not replace live GPU quality/performance validation.
 
 ## Current local installation
 
@@ -33,6 +50,6 @@ Use the project tree and right-click project/item actions. Characters define reu
 
 One media job runs at a time; Studio releases its own idle models as needed and never stops external workloads. Generation/reference processing is local. Additional supported model downloads are explicit network operations. The original approved Lexi sample 3 is preserved as a shared saved voice.
 
-Installed runtimes use absolute paths, so keep this application at D:\LEXI_App. Portable project ZIPs carry project data, not installed model/runtime weights. The writing worker currently uses Node at D:\nodejs\node.exe.
+The layout above describes the original `D:\LEXI_App` installation; fresh installs keep the same structure under the data root (see INSTALL.md), bridged into the clone with junctions and recorded in `studio.local.json`. Portable project ZIPs carry project data, not installed model/runtime weights.
 
 See freevideo-trial/STUDIO.md for workflows and limits. See plans/IMPLEMENTATION_STATUS.md for tests and the deferred live GPU validation gate.

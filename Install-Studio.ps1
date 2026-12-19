@@ -1,0 +1,728 @@
+<#
+.SYNOPSIS
+  AiMediaStudio fresh-clone installer (Windows x64, PowerShell 5.1 / 7).
+
+.DESCRIPTION
+  Idempotent and resumable: re-running reuses everything already provisioned
+  and only fills gaps. It NEVER deletes data. Existing files/directories are
+  kept; a component that already exists in the clone is used in place.
+
+  Layout: code stays in this clone; bulk data/runtimes live under -DataRoot
+  (default: AiMediaStudio-data beside the clone, same drive). Where current Studio code
+  expects in-tree paths (media-workspaces, media-runtime, ...), the installer
+  creates directory junctions into the data root -- only when the in-tree
+  path is absent -- and records the layout in studio.local.json.
+  -LegacyLayout points the data root at the existing D:\LEXI_App install so
+  its runtimes/models/projects are reused in place, with no move required.
+
+  System software (Git/Python/Node) is only reported, with winget commands
+  printed, unless -InstallPrereqs is given. Downloaded runtimes are pinned
+  versions from official sources and SHA256-verified before extraction.
+
+.EXAMPLE
+  .\Install-Studio.ps1 -WhatIf
+  .\Install-Studio.ps1
+  .\Install-Studio.ps1 -LegacyLayout
+  .\Install-Studio.ps1 -DataRoot E:\AiMediaStudio-data -AcceptModelLicenses
+#>
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [string]$DataRoot,
+    [switch]$LegacyLayout,
+    [switch]$InstallPrereqs,
+    [switch]$AcceptModelLicenses,
+    [switch]$LinkLegacyNode,
+    [switch]$SkipEngine,
+    [switch]$SkipImageModel,
+    [switch]$SkipRuntimes,
+    [switch]$SkipHermes,
+    [switch]$SkipPdf,
+    [switch]$NoShortcut
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$script:DryRun = [bool]$WhatIfPreference
+$script:Warnings = New-Object System.Collections.Generic.List[string]
+$script:Failures = New-Object System.Collections.Generic.List[string]
+$LASTEXITCODE = 0
+
+# --- Pinned downloads (official sources; SHA256 verified before use) -------
+# Electron 44.13.3: github.com/electron/electron release; hash cross-checked
+# against the release SHASUMS256.txt at install time (both must match).
+$script:ElectronVersion = '44.13.3'
+$script:ElectronSha256  = '0f3c0bc3c1b41eece303c88aa87755c7368b3394cba0d643079a45b4d5b23ced'
+# FFmpeg 9.1 essentials (gyan.dev build, linked from ffmpeg.org; GitHub mirror
+# GyanD/codexffmpeg release 9.1). Includes libx264/aac/lavfi.
+$script:FfmpegVersion = '9.1'
+$script:FfmpegUrl     = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+$script:FfmpegSha256  = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+# Node.js 24.21.0 LTS: nodejs.org dist; hash from official SHASUMS256.txt.
+$script:NodeVersion = '24.21.0'
+$script:NodeUrl     = 'https://nodejs.org/dist/v24.21.0/node-v24.21.0-win-x64.zip'
+$script:NodeSha256  = '158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541'
+# llama.cpp b11669: hashes are the ones recorded in
+# conversation-engine/installation.json for Eli's tested install. Assets are
+# located via the GitHub API and accepted only on exact digest match.
+$script:LlamaRelease = 'b11669'
+$script:LlamaHashes = @{
+    cpu    = '37b3efcf962847ca869745fd4ccf7f5e7e8dacfeff9fa3523b4ca8cdc66d632b'
+    cuda   = 'c2da1f73ed176ae093ac5aceb978a7b167a16113f6d74c6789eeaee2135cb8dc'
+    cudart = '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6'
+}
+# Hermes 3 8B Q4_K_M default writing model (pinned revision + hash from
+# conversation-engine/installation.json). Other catalog models download
+# in-app from Settings once Studio runs.
+$script:HermesUrl = 'https://huggingface.co/NousResearch/Hermes-3-Llama-3.1-8B-GGUF/resolve/307a5dfb59aa38d88b6cfd32f44b8ad7c1da9fb8/Hermes-3-Llama-3.1-8B.Q4_K_M.gguf'
+$script:HermesSha256 = 'd4403ce5a6e930f4c2509456388c20d633a15ff08dd52ef3b142ff1810ec3553'
+$script:HermesFile = 'Hermes-3-Llama-3.1-8B.Q4_K_M.gguf'
+
+# --- Small helpers ----------------------------------------------------------
+function Write-Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
+function Write-Info([string]$Text) { Write-Host "   $Text" }
+function Write-Warn([string]$Text) {
+    Write-Host "   WARNING: $Text" -ForegroundColor Yellow
+    $script:Warnings.Add($Text)
+}
+function Write-Fail([string]$Text) {
+    Write-Host "   FAILED: $Text" -ForegroundColor Red
+    $script:Failures.Add($Text)
+}
+function Join-Many([string[]]$Parts) { return [IO.Path]::Combine($Parts) }
+function Test-File([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Leaf) }
+function Test-Dir([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Container) }
+
+function New-Dir([string]$Path) {
+    if (Test-Dir $Path) { return }
+    if ($script:DryRun) { Write-Info "[WhatIf] Would create directory $Path"; return }
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+}
+
+function Get-ToolVersion([string]$Name, [string[]]$VersionArgs) {
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if (-not $cmd) { return $null }
+    try {
+        $out = & $cmd.Source @VersionArgs 2>&1 | Select-Object -First 1
+        if ($LASTEXITCODE -ne 0) { return $null }
+        if ($out) { return ([string]$out).Trim() }
+    } catch { return '(present, version probe failed)' }
+    return '(present)'
+}
+
+function Invoke-External([string]$File, [string[]]$Arguments, [string]$What) {
+    if ($script:DryRun) { Write-Info "[WhatIf] Would run: $File $($Arguments -join ' ')"; return 0 }
+    Write-Info "Running: $What"
+    & $File @Arguments | Out-Host
+    $code = $LASTEXITCODE
+    if ($null -eq $code) { $code = 0 }
+    return $code
+}
+
+# Download with curl.exe (built into Windows 10/11) so interrupted transfers
+# resume via -C -. The archive is only moved into place after its SHA256
+# matches the pinned value; a mismatched existing file is renamed aside,
+# never deleted.
+function Get-PinnedFile([string]$Url, [string]$Sha256, [string]$DestFile) {
+    if (Test-File $DestFile) {
+        $have = (Get-FileHash -LiteralPath $DestFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($have -eq $Sha256) { Write-Info "Already downloaded and verified: $DestFile"; return $true }
+        $aside = "$DestFile.mismatch-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        Write-Warn "Existing $DestFile has wrong SHA256; keeping it as $aside and re-downloading."
+        if (-not $script:DryRun) { Move-Item -LiteralPath $DestFile -Destination $aside }
+    }
+    if ($script:DryRun) { Write-Info "[WhatIf] Would download $Url -> $DestFile (SHA256 $Sha256)"; return $true }
+    New-Dir (Split-Path -Parent $DestFile)
+    $partial = "$DestFile.partial"
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & $curl.Source -L --fail --retry 3 -C - -o $partial $Url | Out-Host
+        if ($LASTEXITCODE -ne 0) { Write-Fail "Download failed (curl exit $LASTEXITCODE): $Url -- partial kept at $partial, re-run to resume."; return $false }
+    } else {
+        Write-Warn 'curl.exe not found; falling back to Invoke-WebRequest (no resume).'
+        Invoke-WebRequest -Uri $Url -OutFile $partial -UseBasicParsing
+    }
+    $got = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($got -ne $Sha256) {
+        Write-Fail "SHA256 mismatch for $Url`n     expected $Sha256`n     got      $got`n     File kept unextracted at $partial. Do not use it; investigate before re-running."
+        return $false
+    }
+    Move-Item -LiteralPath $partial -Destination $DestFile -Force
+    Write-Info "Downloaded and SHA256-verified: $DestFile"
+    return $true
+}
+
+# Extract a verified zip to a staging folder, then copy only files that do
+# not already exist at the target (robocopy /XC /XN /XO). Nothing existing
+# is overwritten or deleted.
+function Expand-PinnedZip([string]$ZipFile, [string]$StagingDir, [string]$SourceSubDir, [string]$TargetDir, [string]$MarkerFile) {
+    if ($MarkerFile -and (Test-File (Join-Many @($TargetDir, $MarkerFile)))) {
+        Write-Info "Already present: $(Join-Many @($TargetDir, $MarkerFile))"; return $true
+    }
+    if ($script:DryRun) { Write-Info "[WhatIf] Would extract $ZipFile and copy new files into $TargetDir"; return $true }
+    if (-not (Test-Dir $StagingDir)) {
+        New-Dir $StagingDir
+        Expand-Archive -LiteralPath $ZipFile -DestinationPath $StagingDir -Force
+    }
+    $source = if ($SourceSubDir) { Join-Many @($StagingDir, $SourceSubDir) } else { $StagingDir }
+    if ($MarkerFile -and -not (Test-File (Join-Many @($source, $MarkerFile)))) {
+        # Archive layout differs from expectation (e.g. nested top folder):
+        # find the marker's folder and copy from there.
+        $found = Get-ChildItem -LiteralPath $StagingDir -Recurse -Filter $MarkerFile -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $found) { Write-Fail "$MarkerFile not found inside $ZipFile (looked in $StagingDir). Extract manually into $TargetDir."; return $false }
+        $source = $found.DirectoryName
+    }
+    New-Dir $TargetDir
+    & robocopy.exe $source $TargetDir /E /XC /XN /XO /NFL /NDL /NJH /NJS | Out-Null
+    if ($LASTEXITCODE -ge 8) { Write-Fail "robocopy into $TargetDir failed (exit $LASTEXITCODE)."; return $false }
+    if ($MarkerFile -and -not (Test-File (Join-Many @($TargetDir, $MarkerFile)))) {
+        Write-Fail "$MarkerFile still missing in $TargetDir after extraction."; return $false
+    }
+    Write-Info "Installed into $TargetDir"
+    return $true
+}
+
+# --- Resolve roots ----------------------------------------------------------
+$RepoRoot = $PSScriptRoot
+$ConfigPath = Join-Many @($RepoRoot, 'studio.local.json')
+$ExistingConfig = $null
+if (Test-File $ConfigPath) {
+    try { $ExistingConfig = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+    catch { Write-Warn "studio.local.json exists but is not valid JSON; it will be backed up and rewritten." }
+}
+if ($LegacyLayout) {
+    $DataRoot = 'D:\LEXI_App'
+} elseif (-not $DataRoot -and $ExistingConfig -and $ExistingConfig.PSObject.Properties['dataRoot']) {
+    $DataRoot = [string]$ExistingConfig.dataRoot
+} elseif (-not $DataRoot) {
+    $DataRoot = Join-Many @((Split-Path $RepoRoot -Parent), 'AiMediaStudio-data')  # sibling of clone, same drive; never C: by default
+}
+$DataRoot = [IO.Path]::GetFullPath($DataRoot)
+$InPlace = ($DataRoot.TrimEnd('\') -ieq $RepoRoot.TrimEnd('\'))
+$DownloadDir = Join-Many @($DataRoot, 'downloads')
+$ExtractDir = Join-Many @($DownloadDir, 'extract')
+
+Write-Host 'AiMediaStudio installer' -ForegroundColor Green
+Write-Info "Clone (code):  $RepoRoot"
+Write-Info "Data root:     $DataRoot$(if ($LegacyLayout) { ' (legacy layout)' } elseif ($InPlace) { ' (in-place)' })"
+if ($script:DryRun) { Write-Info 'Dry run (-WhatIf): nothing will be changed.' }
+if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) {
+    throw 'AiMediaStudio requires native Windows x64.'
+}
+if (-not (Test-File (Join-Many @($RepoRoot, 'freevideo-trial', 'studio.py')))) {
+    throw "Run this from the AiMediaStudio clone root; freevideo-trial\studio.py not found under $RepoRoot."
+}
+
+# --- Prerequisites (report; install only with -InstallPrereqs) --------------
+Write-Step 'Checking prerequisites'
+$prereqs = @(
+    @{ Name = 'Git';        Cmd = 'git';    Args = @('--version');       Winget = 'Git.Git';             Needed = 'cloning/updating (Update-Studio.ps1)' },
+    @{ Name = 'Python 3.12'; Cmd = 'py';    Args = @('-3.12', '--version'); Winget = 'Python.Python.3.12'; Needed = 'optional: FreeVideo setup bootstraps its own pinned Python 3.12.3 if absent' },
+    @{ Name = 'Node.js';    Cmd = 'node';   Args = @('--version');       Winget = 'OpenJS.NodeJS.LTS';   Needed = 'writing/chat worker (a pinned local copy is also provisioned below)' }
+)
+foreach ($p in $prereqs) {
+    $version = Get-ToolVersion $p.Cmd $p.Args
+    if ($version) {
+        Write-Info "$($p.Name): $version"
+    } elseif ($InstallPrereqs) {
+        $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+        if (-not $winget) { Write-Fail "$($p.Name) is missing and winget.exe was not found. Install $($p.Name) manually, then re-run."; continue }
+        $code = Invoke-External $winget.Source @('install', '-e', '--id', $p.Winget, '--accept-source-agreements', '--accept-package-agreements') "winget install $($p.Winget)"
+        if ($code -ne 0) { Write-Fail "winget install $($p.Winget) exited $code. Install $($p.Name) manually, then re-run." }
+        else { Write-Warn "$($p.Name) installed via winget; open a new terminal so PATH refreshes before relying on it." }
+    } else {
+        Write-Warn "$($p.Name) not found ($($p.Needed)). Install it yourself with:  winget install -e --id $($p.Winget)   (or re-run with -InstallPrereqs)"
+    }
+}
+$nvidia = Get-ToolVersion 'nvidia-smi' @('--query-gpu=name,memory.total', '--format=csv,noheader')
+if ($nvidia) { Write-Info "GPU: $nvidia" }
+else { Write-Warn 'nvidia-smi not found. Video/image generation needs an NVIDIA GPU (~8 GB VRAM minimum) and current driver; install the driver from nvidia.com.' }
+
+# --- Disk budget ------------------------------------------------------------
+# Fresh full install, approximate: FreeVideo engine env + prepared video pack
+# ~35 GB, image pack 16.1 GiB, Hermes 4.9 GB, Electron/FFmpeg/Node/llama.cpp
+# ~1 GB, caches/temp headroom ~15 GB. Voice packs and optional catalog models
+# (downloaded in-app) are extra. See INSTALL.md for the table.
+Write-Step 'Checking disk space'
+$runtimeProbe = Join-Many @($DataRoot, 'freevideo-trial', 'runtime', 'envs', 'unified', 'Scripts', 'python.exe')
+$imageProbe = Join-Many @($DataRoot, 'freevideo-trial', 'runtime', 'models', 'vdn', 'image_gen')
+$neededGB = 15  # caches/temp/headroom
+if (-not $SkipEngine -and -not (Test-File $runtimeProbe)) { $neededGB += 35 }
+if (-not $SkipImageModel -and -not (Test-Dir $imageProbe)) { $neededGB += 17 }
+if (-not $SkipHermes) { $neededGB += 5 }
+if (-not $SkipRuntimes) { $neededGB += 2 }
+$driveRoot = [IO.Path]::GetPathRoot($DataRoot)
+$drive = New-Object IO.DriveInfo($driveRoot)
+$freeGB = [math]::Round($drive.AvailableFreeSpace / 1GB, 1)
+Write-Info "Data drive $driveRoot has $freeGB GB free; estimated additional need ~$neededGB GB (full fresh install budget ~75 GB; see INSTALL.md)."
+if ($freeGB -lt $neededGB) {
+    throw "Not enough free space on $driveRoot ($freeGB GB free, ~$neededGB GB estimated). Free space, pick another -DataRoot, or skip components (-SkipImageModel / -SkipEngine), then re-run. Nothing was changed."
+} elseif ($freeGB -lt ($neededGB + 20)) {
+    Write-Warn "Free space is workable but tight; model downloads in-app and generation output will need more."
+}
+
+# --- Data root + junctions into the clone -----------------------------------
+Write-Step 'Preparing data root and layout'
+New-Dir $DataRoot
+# Clone-relative path -> data-root-relative path. Current Studio code resolves
+# these in-tree; junctions bridge code and data without moving anything.
+$layout = [ordered]@{
+    'media-workspaces'           = 'media-workspaces'
+    'media-runtime'              = 'media-runtime'
+    'freevideo-trial\runtime'    = 'freevideo-trial\runtime'
+    'freevideo-trial\studio-data' = 'freevideo-trial\studio-data'
+    'conversation-engine\models' = 'conversation-engine\models'
+    'conversation-engine\runtime' = 'conversation-engine\runtime'
+}
+$effective = @{}
+foreach ($rel in $layout.Keys) {
+    $clonePath = Join-Many @($RepoRoot, $rel)
+    $dataPath = Join-Many @($DataRoot, $layout[$rel])
+    if ($InPlace) { New-Dir $clonePath; $effective[$rel] = $clonePath; continue }
+    New-Dir $dataPath
+    $item = Get-Item -LiteralPath $clonePath -Force -ErrorAction SilentlyContinue
+    if (-not $item) {
+        if ($script:DryRun) {
+            Write-Info "[WhatIf] Would create junction $clonePath -> $dataPath"
+        } else {
+            New-Item -ItemType Junction -Path $clonePath -Target $dataPath | Out-Null
+            Write-Info "Junction: $rel -> $dataPath"
+        }
+        $effective[$rel] = $dataPath
+    } elseif ($item.LinkType -eq 'Junction') {
+        $target = @($item.Target)[0]
+        if ($target -and ($target.TrimEnd('\') -ieq $dataPath.TrimEnd('\'))) {
+            Write-Info "Junction already correct: $rel"
+            $effective[$rel] = $dataPath
+        } else {
+            Write-Warn "$clonePath is a junction to '$target', not '$dataPath'. Leaving it untouched and using the existing target for this component. Remove the junction yourself if you want it repointed."
+            $effective[$rel] = $target
+        }
+    } else {
+        Write-Warn "$clonePath already exists as a real directory; using it in place (nothing moved or deleted). Its contents will not live under the data root."
+        $effective[$rel] = $clonePath
+    }
+}
+$RuntimeRoot   = $effective['freevideo-trial\runtime']
+$MediaRuntime  = $effective['media-runtime']
+$ConvModels    = $effective['conversation-engine\models']
+$ConvRuntime   = $effective['conversation-engine\runtime']
+$Workspaces    = $effective['media-workspaces']
+foreach ($sub in @('freevideo-trial\bootstrap', 'freevideo-trial\cache', 'freevideo-trial\tmp',
+                   'freevideo-trial\logs', 'freevideo-trial\config', 'downloads')) {
+    New-Dir (Join-Many @($DataRoot, $sub))
+}
+New-Dir (Join-Many @($RepoRoot, 'freevideo-trial', 'logs'))  # Start-Studio.ps1 redirects here
+
+# StudioHub refuses to start without media-workspaces\migration.json
+# state=complete. Seed it only for a genuinely fresh (empty) workspaces root;
+# existing data without it may have a real migration pending -- never fake it.
+$migrationFile = Join-Many @($Workspaces, 'migration.json')
+if (Test-File $migrationFile) {
+    Write-Info 'media-workspaces\migration.json already present.'
+} elseif ((Test-File (Join-Many @($Workspaces, 'catalog.sqlite'))) -or
+          (Test-File (Join-Many @($Workspaces, 'free-work', 'workspace.json')))) {
+    Write-Warn "Existing workspace data found but no migration.json. Not seeding it: run maintenance/migrate_workspaces.py while Studio is idle (see STUDIO.md), then start Studio."
+} elseif ($script:DryRun) {
+    Write-Info "[WhatIf] Would seed fresh-install $migrationFile ({state: complete})"
+} else {
+    [IO.File]::WriteAllText($migrationFile, '{"state":"complete"}' + "`n", (New-Object Text.UTF8Encoding($false)))
+    Write-Info 'Seeded fresh-install media-workspaces\migration.json.'
+}
+
+# --- studio.local.json -------------------------------------------------------
+# Read by freevideo-trial/studio_config.py (env > this file > legacy > fresh
+# default). The junctions above additionally keep not-yet-relocated code
+# (voice/pdf/conversation paths) working in the same layout.
+Write-Step 'Writing studio.local.json'
+$config = [ordered]@{}
+if ($ExistingConfig) {
+    foreach ($prop in $ExistingConfig.PSObject.Properties) { $config[$prop.Name] = $prop.Value }
+}
+$config['version'] = 1
+$config['dataRoot'] = $DataRoot
+$config['legacyLayout'] = [bool]$LegacyLayout
+$config['paths'] = [ordered]@{
+    workspaces       = $Workspaces
+    mediaRuntime     = $MediaRuntime
+    freevideoRuntime = $RuntimeRoot
+    studioData       = $effective['freevideo-trial\studio-data']
+    conversationModels  = $ConvModels
+    conversationRuntime = $ConvRuntime
+    electron = Join-Many @($MediaRuntime, 'electron', 'electron.exe')
+    ffmpeg   = Join-Many @($MediaRuntime, 'ffmpeg', 'ffmpeg.exe')
+    node     = Join-Many @($MediaRuntime, 'node', 'node.exe')
+    voicePython = Join-Many @($MediaRuntime, 'voice', '.venv', 'Scripts', 'python.exe')
+}
+# snake_case duplicates: freevideo-trial/studio_config.py accepts both.
+$config['data_root'] = $DataRoot
+$config['runtime_root'] = $MediaRuntime
+$config['workspaces_root'] = $Workspaces
+$config['studio_data_root'] = $effective['freevideo-trial\studio-data']
+# No timestamp: identical layout must produce identical file (idempotent).
+$configJson = $config | ConvertTo-Json -Depth 5
+if ($script:DryRun) {
+    Write-Info "[WhatIf] Would write $ConfigPath"
+} else {
+    $current = if (Test-File $ConfigPath) { Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 } else { '' }
+    if ($current.Trim() -ne $configJson.Trim()) {
+        if ($current) { Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
+        [IO.File]::WriteAllText($ConfigPath, $configJson + "`n", (New-Object Text.UTF8Encoding($false)))
+        Write-Info "Wrote $ConfigPath (previous version backed up alongside if it differed)."
+    } else { Write-Info 'studio.local.json already up to date.' }
+}
+
+# --- Generated freevideo-trial\env.ps1 ---------------------------------------
+# Every assignment is a single-quoted literal: the Electron launcher
+# (studio-app\main.cjs) regex-parses this file and silently drops
+# non-literal lines such as $env:TMP = $env:TEMP.
+Write-Step 'Generating freevideo-trial\env.ps1'
+$ftData = Join-Many @($DataRoot, 'freevideo-trial')
+function Env-Line([string]$Name, [string]$Value) {
+    return "`$env:$Name = '" + $Value.Replace("'", "''") + "'"
+}
+$envLines = @(
+    '# Generated by Install-Studio.ps1 -- re-run the installer instead of editing.'
+    (Env-Line 'FREEVIDEO_HOME' $RuntimeRoot)
+    (Env-Line 'FREEVIDEO_BOOTSTRAP_ROOT' (Join-Many @($ftData, 'bootstrap')))
+    (Env-Line 'FREEVIDEO_AGENT' '0')
+    (Env-Line 'PYTHONPATH' (Join-Many @($RepoRoot, 'freevideo-trial', 'FreeVideo')))
+    (Env-Line 'PYTHONUTF8' '1')
+    (Env-Line 'PYTHONIOENCODING' 'utf-8')
+    (Env-Line 'UV_SYSTEM_CERTS' 'true')
+    (Env-Line 'UV_CACHE_DIR' (Join-Many @($ftData, 'cache', 'uv')))
+    (Env-Line 'UV_PYTHON_INSTALL_DIR' (Join-Many @($ftData, 'python')))
+    (Env-Line 'UV_PYTHON_BIN_DIR' (Join-Many @($ftData, 'python-bin')))
+    (Env-Line 'PIP_CACHE_DIR' (Join-Many @($ftData, 'cache', 'pip')))
+    (Env-Line 'HF_HOME' (Join-Many @($ftData, 'cache', 'huggingface')))
+    (Env-Line 'HF_HUB_CACHE' (Join-Many @($ftData, 'cache', 'huggingface', 'hub')))
+    (Env-Line 'TORCH_HOME' (Join-Many @($ftData, 'cache', 'torch')))
+    (Env-Line 'XDG_CACHE_HOME' (Join-Many @($ftData, 'cache')))
+    (Env-Line 'TEMP' (Join-Many @($ftData, 'tmp')))
+    (Env-Line 'TMP' (Join-Many @($ftData, 'tmp')))
+    (Env-Line 'GRADIO_TEMP_DIR' (Join-Many @($ftData, 'tmp', 'gradio')))
+    (Env-Line 'PYTHONPYCACHEPREFIX' (Join-Many @($ftData, 'cache', 'pycache')))
+    (Env-Line 'TRITON_CACHE_DIR' (Join-Many @($ftData, 'cache', 'triton')))
+    (Env-Line 'TORCHINDUCTOR_CACHE_DIR' (Join-Many @($ftData, 'cache', 'inductor')))
+    (Env-Line 'CUDA_CACHE_PATH' (Join-Many @($ftData, 'cache', 'cuda')))
+    (Env-Line 'HF_HUB_DISABLE_TELEMETRY' '1')
+    (Env-Line 'DO_NOT_TRACK' '1')
+    (Env-Line 'GRADIO_ANALYTICS_ENABLED' 'False')
+    (Env-Line 'YOLO_CONFIG_DIR' (Join-Many @($ftData, 'config', 'ultralytics')))
+    (Env-Line 'MPLCONFIGDIR' (Join-Many @($ftData, 'cache', 'matplotlib')))
+    (Env-Line 'OPENBLAS_NUM_THREADS' '8')
+)
+$pem = Join-Many @($RepoRoot, 'freevideo-trial', 'windows-trusted-roots.pem')
+if (Test-File $pem) {
+    $envLines += (Env-Line 'SSL_CERT_FILE' $pem)
+    $envLines += (Env-Line 'REQUESTS_CA_BUNDLE' $pem)
+} else {
+    $envLines += '# windows-trusted-roots.pem not present; using system certificate store (UV_SYSTEM_CERTS).'
+}
+$envPath = Join-Many @($RepoRoot, 'freevideo-trial', 'env.ps1')
+$envText = ($envLines -join "`r`n") + "`r`n"
+if ($script:DryRun) {
+    Write-Info "[WhatIf] Would write $envPath"
+} else {
+    $current = if (Test-File $envPath) { Get-Content -LiteralPath $envPath -Raw -Encoding UTF8 } else { '' }
+    if ($current -ne $envText) {
+        if ($current) { Copy-Item -LiteralPath $envPath -Destination "$envPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
+        [IO.File]::WriteAllText($envPath, $envText, (New-Object Text.UTF8Encoding($false)))
+        Write-Info "Wrote $envPath (previous version backed up alongside if it differed)."
+        Write-Warn 'env.ps1 is currently tracked by git, so this shows as a local modification. TODO(repo): gitignore freevideo-trial/env.ps1 and studio.local.json. Update-Studio.ps1 already excludes both from its dirty-tree check.'
+    } else { Write-Info 'env.ps1 already up to date.' }
+}
+# Apply to this process so child provisioning sees the same environment.
+$env:FREEVIDEO_HOME = $RuntimeRoot
+$env:FREEVIDEO_BOOTSTRAP_ROOT = Join-Many @($ftData, 'bootstrap')
+$env:PYTHONPATH = Join-Many @($RepoRoot, 'freevideo-trial', 'FreeVideo')
+
+# --- FreeVideo engine provisioning -------------------------------------------
+$UnifiedPython = Join-Many @($RuntimeRoot, 'envs', 'unified', 'Scripts', 'python.exe')
+if ($SkipEngine) {
+    Write-Step 'FreeVideo engine setup skipped (-SkipEngine)'
+} else {
+    Write-Step 'Provisioning FreeVideo engine (Python env, torch/CUDA, video model)'
+    Write-Info 'This is the long step on a fresh machine (tens of GB). It is resumable: interrupt and re-run this installer.'
+    if (-not $AcceptModelLicenses) {
+        Write-Info 'Engine setup will review hardware/licenses interactively; answer its prompts. (-AcceptModelLicenses passes --yes --accept-model-license instead.)'
+    }
+    $setupArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                   (Join-Many @($RepoRoot, 'freevideo-trial', 'FreeVideo', 'freevideo.ps1')),
+                   'setup', '--root', $RuntimeRoot, '--environment', 'unified')
+    if ($AcceptModelLicenses) { $setupArgs += @('--yes', '--accept-model-license') }
+    # Child process: freevideo.ps1 ends with `exit`, which would kill us.
+    $code = Invoke-External 'powershell.exe' $setupArgs 'FreeVideo setup'
+    if ($code -ne 0) {
+        Write-Fail "FreeVideo setup exited $code. Fix the reported issue and re-run this installer; completed downloads are reused."
+    } elseif (-not $script:DryRun -and -not (Test-File $UnifiedPython)) {
+        Write-Fail "FreeVideo setup reported success but $UnifiedPython is missing."
+    } else {
+        Write-Info 'FreeVideo engine ready.'
+    }
+}
+
+# --- Image model pack (Qwen Image 2.1 Turbo, 16.1 GiB) -----------------------
+if ($SkipImageModel) {
+    Write-Step 'Image model pack skipped (-SkipImageModel)'
+} elseif (-not (Test-File $UnifiedPython)) {
+    Write-Step 'Image model pack'
+    Write-Warn 'Unified Python env not present (engine setup skipped/failed); image pack not downloaded. Re-run without -SkipEngine.'
+} else {
+    Write-Step 'Provisioning image model pack (16.1 GiB, resumable, hash-verified)'
+    $statusFile = Join-Many @($DownloadDir, 'image-pack-status.json')
+    $imgArgs = @('-B', '-m', 'freevideo_engine.image_gen.image_pack', 'download',
+                 '--root', (Join-Many @($RuntimeRoot, 'models', 'vdn')),
+                 '--engine-root', $RuntimeRoot, '--status-file', $statusFile)
+    $code = Invoke-External $UnifiedPython $imgArgs 'image pack download'
+    if ($code -ne 0) {
+        Write-Fail "Image pack download exited $code (status: $statusFile). Re-run this installer to resume; verified files are kept."
+    } else { Write-Info 'Image model pack ready.' }
+}
+Write-Info 'Other Studio catalog models (writing/vision/voice/SFX variants) download in-app: start Studio, open Settings > Models.'
+
+# --- Pinned local runtimes: Electron, FFmpeg, Node, llama.cpp -----------------
+function Install-Electron {
+    $target = Join-Many @($MediaRuntime, 'electron')
+    if (Test-File (Join-Many @($target, 'electron.exe'))) { Write-Info 'Electron already present.'; return }
+    $zipName = "electron-v$script:ElectronVersion-win32-x64.zip"
+    $base = "https://github.com/electron/electron/releases/download/v$script:ElectronVersion"
+    # Cross-check the pinned hash against Electron's own SHASUMS256.txt.
+    if (-not $script:DryRun) {
+        try {
+            $sums = (Invoke-WebRequest -Uri "$base/SHASUMS256.txt" -UseBasicParsing -TimeoutSec 60).Content
+            $line = ($sums -split "`n") | Where-Object { $_ -match [regex]::Escape($zipName) } | Select-Object -First 1
+            if (-not $line) { Write-Fail "Electron SHASUMS256.txt has no entry for $zipName; not downloading. Manual step: download $base/$zipName and extract into $target."; return }
+            $official = (($line -split '\s+')[0]).ToLowerInvariant()
+            if ($official -ne $script:ElectronSha256) {
+                Write-Fail "Pinned Electron SHA256 ($script:ElectronSha256) does not match official SHASUMS256.txt ($official). Refusing to download; update the pin in Install-Studio.ps1 after verifying the release, or extract $base/$zipName into $target manually."
+                return
+            }
+        } catch {
+            Write-Fail "Could not fetch Electron SHASUMS256.txt ($($_.Exception.Message)). Manual step: download $base/$zipName, verify SHA256 $script:ElectronSha256, extract into $target."
+            return
+        }
+    }
+    $zip = Join-Many @($DownloadDir, $zipName)
+    if (Get-PinnedFile "$base/$zipName" $script:ElectronSha256 $zip) {
+        [void](Expand-PinnedZip $zip (Join-Many @($ExtractDir, "electron-$script:ElectronVersion")) '' $target 'electron.exe')
+    }
+}
+
+function Install-Ffmpeg {
+    $target = Join-Many @($MediaRuntime, 'ffmpeg')
+    if (Test-File (Join-Many @($target, 'ffmpeg.exe'))) { Write-Info 'FFmpeg already present.'; return }
+    $zip = Join-Many @($DownloadDir, "ffmpeg-$script:FfmpegVersion-essentials_build.zip")
+    if (Get-PinnedFile $script:FfmpegUrl $script:FfmpegSha256 $zip) {
+        $staging = Join-Many @($ExtractDir, "ffmpeg-$script:FfmpegVersion")
+        [void](Expand-PinnedZip $zip $staging "ffmpeg-$script:FfmpegVersion-essentials_build\bin" $target 'ffmpeg.exe')
+    }
+}
+
+function Install-Node {
+    $target = Join-Many @($MediaRuntime, 'node')
+    if (Test-File (Join-Many @($target, 'node.exe'))) { Write-Info 'Local Node already present.' }
+    else {
+        $zip = Join-Many @($DownloadDir, "node-v$script:NodeVersion-win-x64.zip")
+        if (Get-PinnedFile $script:NodeUrl $script:NodeSha256 $zip) {
+            $staging = Join-Many @($ExtractDir, "node-$script:NodeVersion")
+            [void](Expand-PinnedZip $zip $staging "node-v$script:NodeVersion-win-x64" $target 'node.exe')
+        }
+    }
+    # Updated studio_chat.py resolves Node via studio_config (config ->
+    # media-runtime\node\node.exe -> PATH -> legacy D:/nodejs/node.exe).
+    # -LinkLegacyNode exists only for older checkouts that hardcode D:\nodejs.
+    if (Test-File 'D:\nodejs\node.exe') {
+        Write-Info 'Legacy Node found at D:\nodejs\node.exe (writing worker will use it).'
+    } elseif ($LinkLegacyNode) {
+        if (Test-Dir 'D:\nodejs') {
+            Write-Warn 'D:\nodejs exists but has no node.exe; leaving it untouched. Point studio_chat.py at the local Node (see INSTALL.md).'
+        } elseif (-not (Test-Dir 'D:\')) {
+            Write-Warn 'No D: drive; cannot create D:\nodejs junction for the writing worker.'
+        } elseif ($script:DryRun) {
+            Write-Info "[WhatIf] Would create junction D:\nodejs -> $target"
+        } else {
+            New-Item -ItemType Junction -Path 'D:\nodejs' -Target $target | Out-Null
+            Write-Info "Junction: D:\nodejs -> $target (writing worker legacy path)."
+        }
+    } else {
+        Write-Info 'Writing worker will use the provisioned local Node (studio_config). Older checkouts that hardcode D:\nodejs\node.exe can re-run with -LinkLegacyNode.'
+    }
+}
+
+function Install-LlamaCpp {
+    $cpuTarget = Join-Many @($ConvRuntime, 'cpu')
+    $cudaTarget = Join-Many @($ConvRuntime, 'cuda')
+    $need = @()
+    if (-not (Test-File (Join-Many @($cpuTarget, 'llama-server.exe')))) { $need += 'cpu' }
+    if (-not (Test-File (Join-Many @($cudaTarget, 'llama-server.exe')))) { $need += 'cuda'; $need += 'cudart' }
+    if ($need.Count -eq 0) { Write-Info 'llama.cpp CPU+CUDA already present.'; return }
+    # Locate the exact b11669 assets by digest via the GitHub API; the CUDA
+    # variant name (12.4/13.x) is whatever matches the recorded hash.
+    $assets = @{}
+    if (-not $script:DryRun) {
+        try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$script:LlamaRelease" `
+                -Headers @{ 'User-Agent' = 'AiMediaStudio-Installer' } -TimeoutSec 60
+            foreach ($asset in $rel.assets) {
+                if ($asset.PSObject.Properties['digest'] -and $asset.digest -match '^sha256:([0-9a-f]{64})$') {
+                    $assets[$Matches[1]] = $asset
+                }
+            }
+        } catch {
+            Write-Warn "GitHub API lookup for llama.cpp $script:LlamaRelease failed ($($_.Exception.Message)); falling back to known asset names, still hash-gated."
+        }
+    }
+    $fallback = @{
+        cpu    = "llama-$script:LlamaRelease-bin-win-cpu-x64.zip"
+        cuda   = "llama-$script:LlamaRelease-bin-win-cuda-12.4-x64.zip"
+        cudart = 'cudart-llama-bin-win-cuda-12.4-x64.zip'
+    }
+    foreach ($kind in $need) {
+        $hash = $script:LlamaHashes[$kind]
+        $url = $null; $fileName = $fallback[$kind]
+        if ($assets.ContainsKey($hash)) {
+            $url = $assets[$hash].browser_download_url
+            $fileName = $assets[$hash].name
+        } elseif (-not $script:DryRun -and $assets.Count -gt 0) {
+            Write-Fail "No llama.cpp $script:LlamaRelease asset matches the recorded $kind SHA256 ($hash). Manual step: download the win-$kind x64 zip from https://github.com/ggml-org/llama.cpp/releases/tag/$script:LlamaRelease, verify its SHA256, extract into $(if ($kind -eq 'cpu') { $cpuTarget } else { $cudaTarget })."
+            continue
+        } else {
+            $url = "https://github.com/ggml-org/llama.cpp/releases/download/$script:LlamaRelease/$fileName"
+        }
+        $zip = Join-Many @($DownloadDir, $fileName)
+        if (Get-PinnedFile $url $hash $zip) {
+            $target = if ($kind -eq 'cpu') { $cpuTarget } else { $cudaTarget }
+            $staging = Join-Many @($ExtractDir, "llama-$script:LlamaRelease-$kind")
+            # cudart zip is DLLs only (no marker exe); copy unconditionally.
+            $marker = if ($kind -eq 'cudart') { '' } else { 'llama-server.exe' }
+            [void](Expand-PinnedZip $zip $staging '' $target $marker)
+        }
+    }
+}
+
+if ($SkipRuntimes) {
+    Write-Step 'Local runtimes skipped (-SkipRuntimes)'
+} else {
+    Write-Step 'Provisioning pinned local runtimes (Electron, FFmpeg, Node, llama.cpp)'
+    Install-Electron
+    Install-Ffmpeg
+    Install-Node
+    Install-LlamaCpp
+}
+
+# --- Hermes default writing model ---------------------------------------------
+if ($SkipHermes) {
+    Write-Step 'Hermes model skipped (-SkipHermes)'
+} else {
+    Write-Step 'Provisioning Hermes 3 8B Q4_K_M (default writing model, 4.9 GB)'
+    $dest = Join-Many @($ConvModels, $script:HermesFile)
+    if (Test-File $dest) {
+        $have = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($have -eq $script:HermesSha256) { Write-Info 'Hermes already present and verified.' }
+        else { Write-Warn "Existing $dest has unexpected SHA256; leaving it untouched. Studio verifies size on load; replace it manually or download hermes-q4 in-app if writing fails." }
+    } else {
+        [void](Get-PinnedFile $script:HermesUrl $script:HermesSha256 $dest)
+    }
+}
+
+# --- PDF/OCR packages ----------------------------------------------------------
+if ($SkipPdf) {
+    Write-Step 'PDF packages skipped (-SkipPdf)'
+} elseif (-not (Test-File $UnifiedPython)) {
+    Write-Step 'PDF packages'
+    Write-Warn 'Unified Python env not present; PDF packages not installed. Re-run without -SkipEngine.'
+} elseif (Test-Dir (Join-Many @($MediaRuntime, 'pdf-python', 'rapidocr_onnxruntime'))) {
+    Write-Step 'PDF packages already present'
+} else {
+    Write-Step 'Installing PDF/OCR packages (pinned requirements-pdf.txt)'
+    # TODO(verify): OCR model weights are expected inside the rapidocr package;
+    # the old install also had media-runtime\pdf-runtime.json hashes, which are
+    # not in the repo. Verify PDF chat attachments on first run.
+    $pdfArgs = @('-m', 'pip', 'install', '--disable-pip-version-check',
+                 '--target', (Join-Many @($MediaRuntime, 'pdf-python')),
+                 '-r', (Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-pdf.txt')))
+    $code = Invoke-External $UnifiedPython $pdfArgs 'pip install PDF packages'
+    if ($code -ne 0) { Write-Fail "PDF package install exited $code. PDF attachments will not work until this succeeds; re-run to retry." }
+}
+
+# --- Voice runtime (honest gap) -------------------------------------------------
+Write-Step 'Checking voice runtime'
+$voicePython = Join-Many @($MediaRuntime, 'voice', '.venv', 'Scripts', 'python.exe')
+$voiceBase = Join-Many @($MediaRuntime, 'voice', 'models', 'Base')
+$voiceDesign = Join-Many @($MediaRuntime, 'voice', 'models', 'VoiceDesign')
+if ((Test-File $voicePython) -and (Test-Dir $voiceBase) -and (Test-Dir $voiceDesign)) {
+    Write-Info 'Voice runtime and default Qwen3-TTS models present.'
+} else {
+    # TODO(voice): no requirements/pins for the Python 3.11 qwen_tts env exist
+    # in the repo, so this cannot be provisioned reproducibly yet. Do not
+    # guess versions here; capture them from the working install first
+    # (pip freeze in media-runtime\voice\.venv) and pin them in the repo.
+    Write-Warn @"
+Voice runtime is NOT provisioned automatically (no pinned requirements in repo).
+Missing pieces are under $(Join-Many @($MediaRuntime, 'voice')).
+Manual step (exact): on a machine with the working install, copy the whole
+  media-runtime\voice and media-runtime\python311 folders into
+  $MediaRuntime
+or build it fresh: install Python 3.11, create media-runtime\voice\.venv,
+  pip install qwen-tts soundfile (versions unpinned -- unverified), then
+  download voice-base-06 and voice-design-17 in-app (Settings > Models).
+Everything except voice read/design works without this.
+"@
+}
+
+# --- Desktop shortcut ------------------------------------------------------------
+if ($NoShortcut) {
+    Write-Step 'Desktop shortcut skipped (-NoShortcut)'
+} else {
+    Write-Step 'Creating desktop shortcut'
+    $launcher = Join-Many @($RepoRoot, 'Start-FreeVideo-Studio.cmd')
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $linkPath = Join-Many @($desktop, 'FreeVideo Studio.lnk')
+    if ($script:DryRun) {
+        Write-Info "[WhatIf] Would create shortcut $linkPath -> $launcher"
+    } else {
+        $shell = New-Object -ComObject WScript.Shell
+        $existingTarget = $null
+        if (Test-File $linkPath) { $existingTarget = $shell.CreateShortcut($linkPath).TargetPath }
+        if ($existingTarget -and ($existingTarget -ine $launcher)) {
+            $linkPath = Join-Many @($desktop, 'FreeVideo Studio (AiMediaStudio).lnk')
+            Write-Warn "Existing 'FreeVideo Studio.lnk' points elsewhere ($existingTarget); leaving it and creating '$linkPath' instead."
+        }
+        $shortcut = $shell.CreateShortcut($linkPath)
+        $shortcut.TargetPath = $launcher
+        $shortcut.WorkingDirectory = $RepoRoot
+        $shortcut.Description = 'AiMediaStudio (FreeVideo Studio)'
+        $shortcut.Save()
+        Write-Info "Shortcut: $linkPath"
+    }
+}
+
+# --- Summary ----------------------------------------------------------------------
+Write-Step 'Summary'
+if ($script:Warnings.Count -gt 0) {
+    Write-Host "Warnings ($($script:Warnings.Count)):" -ForegroundColor Yellow
+    foreach ($w in $script:Warnings) { Write-Host "  - $w" }
+}
+if ($script:Failures.Count -gt 0) {
+    Write-Host "Failures ($($script:Failures.Count)):" -ForegroundColor Red
+    foreach ($f in $script:Failures) { Write-Host "  - $f" }
+    Write-Host "`nInstaller incomplete. Fix the failures above and re-run the same command; completed work is reused, nothing is deleted."
+    exit 1
+}
+Write-Host @"
+Installer complete$(if ($script:DryRun) { ' (dry run -- nothing was changed)' }).
+
+Start Studio:
+  - Double-click the 'FreeVideo Studio' desktop shortcut, or
+  - run Start-FreeVideo-Studio.cmd in $RepoRoot
+  - browser fallback: freevideo-trial\Start-Studio.ps1 (http://127.0.0.1:57846)
+
+Next steps:
+  1. First launch: check Settings > Models; download any optional catalog
+     models you want (writing/vision/voice/SFX). Defaults are provisioned
+     except voice (see warning above if shown).
+  2. Back up the data root ($DataRoot) -- projects, voices and media live
+     there, not in git. See INSTALL.md.
+  3. Update later with Update-Studio.ps1.
+"@
+exit 0
