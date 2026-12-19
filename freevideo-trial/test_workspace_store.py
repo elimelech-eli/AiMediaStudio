@@ -1,6 +1,6 @@
 import json,tempfile,unittest
 from pathlib import Path
-from workspace_store import WorkspaceStore
+from workspace_store import WorkspaceStore,contained
 class StoreTests(unittest.TestCase):
  def setUp(self):
   self.temp=tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp');self.root=Path(self.temp.name);self.store=WorkspaceStore(self.root/'work');self.src=self.root/'sample.txt';self.src.write_text('immutable sample');self.project=self.store.create('A project')['id']
@@ -67,3 +67,19 @@ class StoreTests(unittest.TestCase):
   self.store.pins.add('free-work')
   with self.assertRaises(ValueError):self.store.trash('free-work',reference['id'])
   with self.assertRaises(ValueError):self.store.batch_trash('free-work',[reference['id']])
+ def test_contained_allows_installer_junction_but_blocks_escape(self):
+  # Installer layout: clone/runtime is a junction into the data root,
+  # and code addresses the pack through the clone-side lexical path.
+  data=self.root/'data/runtime/models/pack';data.mkdir(parents=True)
+  clone=self.root/'clone';clone.mkdir()
+  try:(clone/'runtime').symlink_to(self.root/'data/runtime',target_is_directory=True)
+  except OSError:self.skipTest('link creation not permitted here')
+  lexical=clone/'runtime/models/pack/encoder.safetensors'
+  self.assertEqual(contained(data,lexical),lexical.absolute())
+  self.assertEqual(contained(data,data/'encoder.safetensors'),(data/'encoder.safetensors').absolute())
+  # A link inside the root pointing outside is still traversal.
+  outside=self.root/'outside';outside.mkdir()
+  (data/'escape').symlink_to(outside,target_is_directory=True)
+  with self.assertRaises(ValueError):contained(data,data/'escape/secret.txt')
+  with self.assertRaises(ValueError):contained(data,data/'../outside/secret.txt')
+  with self.assertRaises(ValueError):contained(data,outside/'secret.txt')
