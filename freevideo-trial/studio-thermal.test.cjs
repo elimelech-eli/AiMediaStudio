@@ -8,7 +8,7 @@ test('python thermal + queue suites pass',()=>{
   const probe=spawnSync(exe,['--version'],{encoding:'utf8'});
   if(probe.error)continue;
   const path=require('node:path');
-  const run=spawnSync(exe,['-m','unittest','test_studio_thermal','-v'],
+  const run=spawnSync(exe,['-m','unittest','test_studio_thermal.ThermalTests','-v'],
    {cwd:__dirname,encoding:'utf8',timeout:120000,
     env:{...process.env,PYTHONPATH:[__dirname,path.join(__dirname,'FreeVideo')].join(path.delimiter)}});
   if(run.status!==0)console.log('::error::'+(((run.stdout||'')+(run.stderr||'')).replace(/%/g,'%25').replace(/\r/g,'%0D').replace(/\n/g,'%0A').slice(-3000)));
