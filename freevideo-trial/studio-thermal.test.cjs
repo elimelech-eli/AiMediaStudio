@@ -1,0 +1,16 @@
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const {spawnSync}=require('node:child_process');
+// The GitHub App cannot edit .github/workflows, so the Python thermal/queue
+// suites ride the existing Node CI job. Locally, skip if no Python is present;
+// in CI a missing Python is a failure, not a silent pass.
+test('python thermal + queue suites pass',()=>{
+ for(const exe of ['python','python3','py']){
+  const probe=spawnSync(exe,['--version'],{encoding:'utf8'});
+  if(probe.error)continue;
+  const run=spawnSync(exe,['-m','unittest','test_studio_thermal','test_studio_queue','-v'],
+   {cwd:__dirname,encoding:'utf8',timeout:120000});
+  assert.equal(run.status,0,(run.stdout||'')+(run.stderr||''));
+  return;
+ }
+ if(process.env.CI)assert.fail('No Python interpreter found in CI');
+});
