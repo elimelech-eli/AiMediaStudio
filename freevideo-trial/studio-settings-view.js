@@ -33,6 +33,15 @@ function optionalModelRows(data,now=Date.now()){
 }
 function imageTeState(data){const te=data?.image_te||{};return {mode:te.mode||'stock',persisted:te.persisted||'stock',envOverride:te.env_override||null};}
 function imageDitState(data){const d=data?.image_dit||{};return {mode:d.mode||'turbo',persisted:d.persisted||'turbo',envOverride:d.env_override||null};}
+function thermalText(thermal){
+ const t=thermal||{};
+ if(!t.sensor_available)return 'GPU temperature sensor unavailable (nvidia-smi not found); thermal protection cannot run.';
+ const temp=t.temp_c==null?'—':Math.round(t.temp_c)+'°C';
+ const power=t.power_w==null?'':' · '+Math.round(t.power_w)+' W';
+ if(t.cooling)return 'GPU '+temp+power+' · cooling to '+t.resume_c+'°C before resuming';
+ if(!t.enabled)return 'GPU '+temp+power+' · thermal protection off';
+ return 'GPU '+temp+power+' · pauses at '+t.pause_c+'°C, resumes at '+t.resume_c+'°C'+(t.warning?' · hot':'');
+}
 /* A separate, searchable Settings workspace; work DOM and drafts stay mounted. */
 let settingsModelData=null,settingsGroupSignature='';
 function renderGroupedModels(data){
@@ -66,7 +75,37 @@ window.addEventListener('DOMContentLoaded',()=>{
  const search=document.createElement('input');search.id='settingsSearch';search.type='search';search.placeholder='Search settings, engines and models…';search.setAttribute('aria-label','Search settings');
  const layout=document.createElement('div');layout.className='settings-layout';const nav=document.createElement('nav');nav.className='settings-nav';nav.setAttribute('aria-label','Settings categories');const content=document.createElement('div');content.id='settingsContent';layout.append(nav,content);const panes={};let selected='general';try{selected=localStorage.getItem('ams-settings-category')||'general';}catch{}
  for(const [id,name] of [['general','General'],['video','Video'],['image','Images'],['audio','Audio'],['chat','Chat'],['activity','Activity & logs']]){const button=document.createElement('button');button.type='button';button.textContent=name;button.dataset.category=id;button.onclick=()=>{selected=id;search.value='';try{localStorage.setItem('ams-settings-category',id);}catch{}filter();};nav.append(button);const pane=document.createElement('section');pane.dataset.settingsCategory=id;pane.className='settings-category';const heading=document.createElement('h2');heading.textContent=name;pane.append(heading);content.append(pane);panes[id]=pane;}
- panes.general.append(storage);const note=document.createElement('p');note.textContent='Models are shared across projects. Select compatible models in Video, Images, Audio or Chat. Your project folders, saved media and conversations stay separate.';panes.general.append(note);
+ panes.general.append(storage);
+ const thermalBox=document.createElement('div');thermalBox.className='settings-engine';
+ const thermalTitle=document.createElement('h3');thermalTitle.textContent='GPU thermal protection';
+ const thermalStatus=document.createElement('p');thermalStatus.className='hint';thermalStatus.id='thermalStatus';thermalStatus.textContent='Checking GPU temperature…';
+ const thermalFields={};
+ for(const [key,label,min,max] of [['enabled','Pause generation when GPU overheats',null,null],['pause_c','Pause at (°C)',40,95],['resume_c','Resume at (°C)',40,95],['warn_c','Warn at (°C)',40,95]]){
+  const wrap=document.createElement('label');wrap.textContent=label;
+  const field=document.createElement('input');field.id='thermal-'+key;
+  if(key==='enabled')field.type='checkbox';else{field.type='number';field.min=min;field.max=max;field.step=1;}
+  wrap.htmlFor=field.id;wrap.append(field);thermalBox.append(wrap);thermalFields[key]=field;
+ }
+ const thermalNote=document.createElement('p');thermalNote.className='hint';
+ thermalNote.textContent='Jobs checkpoint-pause and auto-resume once cool; slower beats a crashed PC. Core temperature only — no hotspot/VRM sensor, no clock control.';
+ const thermalSave=document.createElement('button');thermalSave.type='button';thermalSave.className='primary';thermalSave.textContent='Save thermal settings';
+ async function loadThermal(){
+  try{const data=await (await fetch('/api/settings/thermal')).json();const t=data.thermal||{};
+   thermalStatus.textContent=thermalText(t);
+   thermalFields.enabled.checked=!!t.enabled;
+   for(const key of ['pause_c','resume_c','warn_c'])thermalFields[key].value=t[key]??'';
+  }catch(error){thermalStatus.textContent='Could not read GPU temperature: '+error.message;}
+ }
+ thermalSave.onclick=async()=>{try{
+   const value={enabled:thermalFields.enabled.checked};
+   for(const key of ['pause_c','resume_c','warn_c'])value[key]=Number(thermalFields[key].value);
+   const data=await request('/api/settings/thermal',value);
+   thermalStatus.textContent=thermalText(data.thermal);
+   $('settingsFeedback').textContent='Thermal settings saved.';
+  }catch(error){$('settingsFeedback').textContent=error.message;}};
+ thermalBox.prepend(thermalTitle,thermalStatus);thermalBox.append(thermalNote,thermalSave);
+ panes.general.append(thermalBox);loadThermal();setInterval(()=>{if(!settings.hidden)loadThermal();},5000);
+ const note=document.createElement('p');note.textContent='Models are shared across projects. Select compatible models in Video, Images, Audio or Chat. Your project folders, saved media and conversations stay separate.';panes.general.append(note);
  for(const [engine,pane] of [['video','video'],['image','image'],['voice-design','audio'],['voice-read','audio'],['sound-effects','audio'],['writing','chat'],['vision','chat']]){const group=document.createElement('div');group.id='settingsEngine-'+engine;group.className='settings-engine';panes[pane].append(group);}
  if(behavior)panes.chat.append(behavior);if(activity)panes.activity.append(activity);
  const footer=document.createElement('div');footer.className='settings-downloads';footer.append(download,cancel,clear);const feedback=document.createElement('p');feedback.id='settingsFeedback';feedback.setAttribute('role','status');const empty=document.createElement('p');empty.id='settingsEmpty';empty.textContent='No matching settings.';empty.hidden=true;content.append(empty);
@@ -130,4 +169,4 @@ function renderOptionalImageModels(data){
  dfield.onchange=async()=>{try{await request('/api/settings/image-dit',{mode:dfield.value});$('settingsFeedback').textContent='DiT set to '+dfield.value+' for future image jobs.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;dfield.value=dit.persisted;}};
  section.append(dlabel,dfield,dnote);root.append(section);
 }
-if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,imageDitState,downloadProgress,formatBytes,formatEta};
+if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,imageDitState,downloadProgress,formatBytes,formatEta,thermalText};

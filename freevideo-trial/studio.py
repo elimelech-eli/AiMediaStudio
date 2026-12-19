@@ -808,6 +808,9 @@ class Handler(BaseHTTPRequestHandler):
             hub=self.server.hub;id=self.headers.get('X-Studio-Chat')
             return self.json({'chat':hub.conversations.instance(self.studio.workspace_id,id).state() if id else {'messages':[],'busy':False},'active':hub.active()})
         if path=='/api/settings':return self.json(self.server.hub.models.info())
+        # Thermal settings stay local-only (not in REMOTE_GET_PATHS); the
+        # read-only thermal status rides along in /api/state and /api/queue.
+        if path=='/api/settings/thermal':return self.json({'thermal':self.server.hub.queue.thermal.refresh()})
         if path=='/api/settings/models/optional':
             models=self.server.hub.models
             return self.json({'image_optional':models.image_optional(),'image_te':models.image_te(),'image_dit':models.image_dit(),'download':dict(models.download) if models.download else None})
@@ -834,7 +837,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/state':
             hub=getattr(self.server,'hub',None)
             extra=hub.workspace_state(self.headers.get('X-Studio-Workspace') or self.studio.workspace_id) if hub else {}
-            return self.json({'jobs':self.studio.history(),'images':self.studio.images(),'image_model':self.studio.image_info(),'voices':self.studio.voice.state(),'active':self.studio.current or self.studio.image_current or self.studio.voice.current or (hub.active()['id'] if hub and hub.active() else None),'video_active':self.studio.current,'image_active':self.studio.image_current,'chat':(hub.conversations.instance(self.studio.workspace_id,self.headers.get('X-Studio-Chat')).state() if hub and self.headers.get('X-Studio-Chat') else self.studio.chat.state()),'version':52,**extra})
+            return self.json({'jobs':self.studio.history(),'images':self.studio.images(),'image_model':self.studio.image_info(),'voices':self.studio.voice.state(),'active':self.studio.current or self.studio.image_current or self.studio.voice.current or (hub.active()['id'] if hub and hub.active() else None),'video_active':self.studio.current,'image_active':self.studio.image_current,'chat':(hub.conversations.instance(self.studio.workspace_id,self.headers.get('X-Studio-Chat')).state() if hub and self.headers.get('X-Studio-Chat') else self.studio.chat.state()),'thermal':hub.queue.thermal.state() if hub else None,'version':52,**extra})
         if path.startswith('/audio/') or path.startswith('/audio-chain/') or path.startswith('/voice-reference/'):
             parts=path.split('/')
             try:file=self.studio.voice.file('profiles',parts[2],'reference.wav') if path.startswith('/voice-reference/') and len(parts)==3 else self.studio.voice.file('jobs',parts[2],'combined.wav' if path.startswith('/audio-chain/') else 'audio.wav') if len(parts)==3 else None
@@ -1065,6 +1068,9 @@ class Handler(BaseHTTPRequestHandler):
             if hub and path=='/api/settings/image-dit':
                 info=hub.models.set_image_dit(value.get('mode'))
                 return self.json({'image_dit':hub.models.image_dit()} if self.remote_request() else info)
+            # Local-only: not in REMOTE_POST_PATHS, so remote callers get 403.
+            if hub and path=='/api/settings/thermal':
+                return self.json({'thermal':hub.queue.thermal.update_settings(value)})
             if hub and path in ('/api/generate','/api/image/generate','/api/voice/start','/api/chat/send'):
                 engine={'/api/generate':'video','/api/image/generate':'image','/api/voice/start':'voice','/api/chat/send':'chat'}[path]
                 value=hub.capture(self.studio.workspace_id,engine,value)
