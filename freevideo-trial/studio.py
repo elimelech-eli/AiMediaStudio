@@ -33,6 +33,7 @@ REMOTE_ALLOW_IPS={x.strip() for x in os.environ.get('STUDIO_REMOTE_ALLOW_IPS',''
 REMOTE_ALLOW_CANCEL=os.environ.get('STUDIO_REMOTE_ALLOW_CANCEL','1')!='0'  # Eli opted in; set =0 to disable
 REMOTE_ALLOW_JOIN_FRAME=os.environ.get('STUDIO_REMOTE_ALLOW_JOIN_FRAME')=='1'
 REMOTE_STRICT=os.environ.get('STUDIO_REMOTE_STRICT')=='1'
+REMOTE_SERVE_PORT=os.environ.get('STUDIO_REMOTE_SERVE_PORT','8443').strip()  # tailscale serve https port
 REMOTE_WORKSPACES={x.strip() for x in os.environ.get('STUDIO_REMOTE_WORKSPACES','free-work').split(',') if x.strip()} or {'free-work'}
 TAILNET=ipaddress.ip_network('100.64.0.0/10')
 REMOTE_CONFIG_ERROR=None
@@ -599,12 +600,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
+    def serve_request(self):
+        # tailscale serve terminates HTTPS on the MagicDNS name and proxies
+        # to the local listener, adding Tailscale-User-* identity headers and
+        # X-Forwarded-For with the caller's tailnet IP. Treat that path as
+        # remote: same bearer token, route and workspace allowlists apply.
+        # A local process could spoof these headers, but it already has full
+        # local Studio access, so this grants it nothing new.
+        return (REMOTE_ENABLE and not getattr(self.server,'remote',False)
+            and self.client_address[0]=='127.0.0.1' and REMOTE_HOST
+            and (self.headers.get('Host') or '').strip().lower()==f'{REMOTE_HOST}:{REMOTE_SERVE_PORT}'
+            and bool(self.headers.get('Tailscale-User-Login')))
+
     def remote_request(self):
-        return getattr(self.server,'remote',False)
+        return getattr(self.server,'remote',False) or self.serve_request()
 
     def remote_hosts(self):
         hosts={f'{REMOTE_BIND}:{PORT}'}
-        if REMOTE_HOST:hosts.add(f'{REMOTE_HOST}:{PORT}')
+        if REMOTE_HOST:
+            hosts.add(f'{REMOTE_HOST}:{PORT}')
+            hosts.add(f'{REMOTE_HOST}:{REMOTE_SERVE_PORT}')
         return hosts
 
     def valid_host(self):
@@ -637,7 +652,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorize_remote(self):
         # Returns 0 when authorized, else an HTTP status. Never logs the token.
-        source=self.client_address[0]
+        source=(self.headers.get('X-Forwarded-For','').split(',')[0].strip() if self.serve_request() else '') or self.client_address[0]
         now=time.time()
         with _remote_failures_lock:
             failures=[t for t in _remote_failures.get(source,[]) if now-t<REMOTE_FAILURE_WINDOW]
@@ -660,7 +675,7 @@ class Handler(BaseHTTPRequestHandler):
         # requests to REMOTE_WORKSPACES (default: free-work only).
         workspace=self.headers.get('X-Studio-Workspace') or parse_qs(urlparse(self.path).query).get('workspace',['free-work'])[0]
         origin=self.headers.get('Origin')
-        origin_ok=origin is None or origin.lower() in {f'http://{h}' for h in self.remote_hosts()}
+        origin_ok=origin is None or origin.lower() in {f'{scheme}://{h}' for h in self.remote_hosts() for scheme in ('http','https')}
         if network_ok and token_ok and self.valid_host() and origin_ok:
             if workspace not in REMOTE_WORKSPACES:
                 LOG.record('warning','remote-auth',f'Rejected remote request from {source}: workspace not available remotely')
