@@ -178,7 +178,21 @@ class ImageRunner:
             gpu_budget_bytes=self.budget(), host_available_bytes=host_available, width=width, height=height,
             reference_pixels=reference_pixels, shape=self.shape)
 
-    def generate(self, prompt, *, width, height, seed=None, reference_images=None, progress=None, cancel=None, checkpoint_directory=None):
+    def generate(self, prompt, *, width, height, seed=None, reference_images=None, progress=None, cancel=None, checkpoint_directory=None, loras=None):
+        # LoRA tensors are GPU-resident for this job only; reserve their bytes
+        # from the plan budget so residency shrinks instead of OOMing.
+        lora_bytes = sum(Path(path).stat().st_size for path, _ in loras or [])
+        budget = self.gpu_budget_bytes
+        if lora_bytes:
+            self.gpu_budget_bytes = max(0, self.budget() - lora_bytes)
+        try:
+            return self._generate(prompt, width=width, height=height, seed=seed,
+                                  reference_images=reference_images, progress=progress,
+                                  cancel=cancel, checkpoint_directory=checkpoint_directory, loras=loras)
+        finally:
+            self.gpu_budget_bytes = budget
+
+    def _generate(self, prompt, *, width, height, seed=None, reference_images=None, progress=None, cancel=None, checkpoint_directory=None, loras=None):
         plan = self.plan(width, height, reference_images)
         self.last_plan = plan
         if not plan.feasible:
@@ -187,8 +201,11 @@ class ImageRunner:
         self.te_stack.set_resident(plan.te_resident_layers)
         self.generator.vae_tile = plan.vae_tiling
         self.generator.vae_tile_size = plan.vae_tile_size
-        return self.generator.generate(prompt, width=width, height=height, seed=seed,
-                                       reference_images=reference_images, progress=progress, cancel=cancel,checkpoint_directory=checkpoint_directory)
+        from .lora import LoRAAttachment
+        # Empty selection attaches nothing: stock path is byte-identical.
+        with LoRAAttachment(self.transformer, loras or [], self.device):
+            return self.generator.generate(prompt, width=width, height=height, seed=seed,
+                                           reference_images=reference_images, progress=progress, cancel=cancel,checkpoint_directory=checkpoint_directory)
 
     def stats(self):
         return dict(dit=self.dit_stack.stats(), text_encoder=self.te_stack.stats(),

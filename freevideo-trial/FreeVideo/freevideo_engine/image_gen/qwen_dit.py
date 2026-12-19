@@ -702,7 +702,8 @@ class QwenImageDiT(nn.Module):
                 `"extract"` to prefill the cache (first denoising step), `"cached"` to decode from it (later steps).
                 Requires `causal_condition=True`.
             attention_kwargs (`dict`, *optional*):
-                Accepted for call compatibility. Non-unit LoRA scale is unsupported.
+                Accepted for call compatibility. LoRA branches attach as forward hooks
+                (image_gen.lora), so a scale here would double-apply and is rejected.
             return_dict (`bool`, *optional*, defaults to `True`):
                 Whether or not to return a [`~models.modeling_outputs.Transformer2DModelOutput`] instead of a plain
                 tuple.
@@ -714,7 +715,7 @@ class QwenImageDiT(nn.Module):
         """
 
         if attention_kwargs and attention_kwargs.get("scale", 1.0) != 1.0:
-            raise ValueError("LoRA scaling is not supported by the standalone DiT")
+            raise ValueError("LoRA scale belongs on the hook attachment (image_gen.lora), not attention_kwargs")
         batch_size = hidden_states.shape[0]
         if kv_cache is not None and not self.config.causal_condition:
             raise ValueError(

@@ -6,17 +6,221 @@
   "revision": "main",
   "groups": {
     "image": [
-      {"file": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors", "component": "dit", "bytes": 7256787829, "sha256": "8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c", "sources": [{"id": "official", "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1/resolve/master/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"}]},
-      {"file": "text_encoders/qwen3vl_8b_int8_convrot.safetensors", "component": "text_encoder", "bytes": 9350798360, "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f", "sources": [{"id": "official", "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/text_encoders/qwen3vl_8b_int8_convrot.safetensors"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Comfy-Org/Qwen-Image-2.1/resolve/main/text_encoders/qwen3vl_8b_int8_convrot.safetensors"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1/resolve/master/text_encoders/qwen3vl_8b_int8_convrot.safetensors"}]},
-      {"file": "vae/qwen_image_2.1_vae_bf16.safetensors", "component": "vae", "bytes": 675509688, "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9", "sources": [{"id": "official", "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1/resolve/master/vae/qwen_image_2.1_vae_bf16.safetensors"}]},
-      {"file": "text_encoder/config.json", "component": "text_encoder_config", "bytes": 1542, "sha256": "89050cba6b66c4f68f52305b54fc37efe28d95232246b94aa8dc0cfa36f3b734", "sources": [{"id": "official", "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/text_encoder/config.json"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/text_encoder/config.json"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/text_encoder/config.json"}]},
-      {"file": "processor/tokenizer.json", "component": "processor", "bytes": 11422650, "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506", "sources": [{"id": "official", "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer.json"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer.json"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/tokenizer.json"}]},
-      {"file": "processor/chat_template.jinja", "component": "processor", "bytes": 5292, "sha256": "3636d0f0bd6bef02654cdffdc447b79cb2cef8ab02cc75267345946291a489e4", "sources": [{"id": "official", "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/chat_template.jinja"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/chat_template.jinja"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/chat_template.jinja"}]},
-      {"file": "processor/processor_config.json", "component": "processor", "bytes": 1300, "sha256": "14932921ca485d458a04dafd8069fbb0a4505622a48208d19ed247115801385b", "sources": [{"id": "official", "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/processor_config.json"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/processor_config.json"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/processor_config.json"}]},
-      {"file": "processor/tokenizer_config.json", "component": "processor", "bytes": 705, "sha256": "fd42a0b35a8d13cd473e88e310b50cbf1bccaa9eb60ed0fd873af5f8f0c59307", "sources": [{"id": "official", "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer_config.json"}, {"id": "hf-mirror", "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer_config.json"}, {"id": "modelscope", "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/tokenizer_config.json"}]}
+      {
+        "file": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+        "component": "dit",
+        "bytes": 7256787829,
+        "sha256": "8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c",
+        "sources": [
+          {
+            "id": "official",
+            "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"
+          },
+          {
+            "id": "hf-mirror",
+            "url": "https://hf-mirror.com/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"
+          },
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1/resolve/master/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"
+          }
+        ]
+      },
+      {
+        "file": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+        "component": "text_encoder",
+        "bytes": 9350798360,
+        "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f",
+        "sources": [
+          {
+            "id": "official",
+            "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/text_encoders/qwen3vl_8b_int8_convrot.safetensors"
+          },
+          {
+            "id": "hf-mirror",
+            "url": "https://hf-mirror.com/Comfy-Org/Qwen-Image-2.1/resolve/main/text_encoders/qwen3vl_8b_int8_convrot.safetensors"
+          },
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1/resolve/master/text_encoders/qwen3vl_8b_int8_convrot.safetensors"
+          }
+        ]
+      },
+      {
+        "file": "vae/qwen_image_2.1_vae_bf16.safetensors",
+        "component": "vae",
+        "bytes": 675509688,
+        "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9",
+        "sources": [
+          {
+            "id": "official",
+            "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+          },
+          {
+            "id": "hf-mirror",
+            "url": "https://hf-mirror.com/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors"
+          },
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-2.1/resolve/master/vae/qwen_image_2.1_vae_bf16.safetensors"
+          }
+        ]
+      },
+      {
+        "file": "text_encoder/config.json",
+        "component": "text_encoder_config",
+        "bytes": 1542,
+        "sha256": "89050cba6b66c4f68f52305b54fc37efe28d95232246b94aa8dc0cfa36f3b734",
+        "sources": [
+          {
+            "id": "official",
+            "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/text_encoder/config.json"
+          },
+          {
+            "id": "hf-mirror",
+            "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/text_encoder/config.json"
+          },
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/text_encoder/config.json"
+          }
+        ]
+      },
+      {
+        "file": "processor/tokenizer.json",
+        "component": "processor",
+        "bytes": 11422650,
+        "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506",
+        "sources": [
+          {
+            "id": "official",
+            "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer.json"
+          },
+          {
+            "id": "hf-mirror",
+            "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer.json"
+          },
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/tokenizer.json"
+          }
+        ]
+      },
+      {
+        "file": "processor/chat_template.jinja",
+        "component": "processor",
+        "bytes": 5292,
+        "sha256": "3636d0f0bd6bef02654cdffdc447b79cb2cef8ab02cc75267345946291a489e4",
+        "sources": [
+          {
+            "id": "official",
+            "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/chat_template.jinja"
+          },
+          {
+            "id": "hf-mirror",
+            "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/chat_template.jinja"
+          },
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/chat_template.jinja"
+          }
+        ]
+      },
+      {
+        "file": "processor/processor_config.json",
+        "component": "processor",
+        "bytes": 1300,
+        "sha256": "14932921ca485d458a04dafd8069fbb0a4505622a48208d19ed247115801385b",
+        "sources": [
+          {
+            "id": "official",
+            "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/processor_config.json"
+          },
+          {
+            "id": "hf-mirror",
+            "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/processor_config.json"
+          },
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/processor_config.json"
+          }
+        ]
+      },
+      {
+        "file": "processor/tokenizer_config.json",
+        "component": "processor",
+        "bytes": 705,
+        "sha256": "fd42a0b35a8d13cd473e88e310b50cbf1bccaa9eb60ed0fd873af5f8f0c59307",
+        "sources": [
+          {
+            "id": "official",
+            "url": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer_config.json"
+          },
+          {
+            "id": "hf-mirror",
+            "url": "https://hf-mirror.com/Qwen/Qwen-Image-2.1-Turbo/resolve/main/processor/tokenizer_config.json"
+          },
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/resolve/master/processor/tokenizer_config.json"
+          }
+        ]
+      }
     ],
     "optional": [
-      {"id": "image-te-heretic", "name": "Heretic text encoder · Qwen3-VL 8B int8 (unrestricted prompts)", "license": "Apache 2.0 (encoder); Qwen Research License for Qwen-Image-2.1 outputs", "description": "Refusal-ablated replacement for the stock Qwen3-VL text encoder. Same format and size; prompts are followed without refusal weakening.", "file": "text_encoders/qwen3vl_8b_int8_convrot_heretic.safetensors", "component": "text_encoder", "bytes": 9350828392, "sha256": "f15ce4275428e04f42cdb59e3a253cb290cae5de99259527f01d3d2e51153653", "community": true, "sources": [{"id": "community", "url": "https://huggingface.co/pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-int8-convrot/resolve/main/qwen3vl_8b_int8_convrot_heretic.safetensors"}]}
+      {
+        "id": "image-te-heretic",
+        "name": "Heretic text encoder \u00b7 Qwen3-VL 8B int8 (unrestricted prompts)",
+        "license": "Apache 2.0 (encoder); Qwen Research License for Qwen-Image-2.1 outputs",
+        "description": "Refusal-ablated replacement for the stock Qwen3-VL text encoder. Same format and size; prompts are followed without refusal weakening.",
+        "file": "text_encoders/qwen3vl_8b_int8_convrot_heretic.safetensors",
+        "component": "text_encoder",
+        "bytes": 9350828392,
+        "sha256": "f15ce4275428e04f42cdb59e3a253cb290cae5de99259527f01d3d2e51153653",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/pottokao/Qwen-Image-2.1-Text-Encoder-Heretic-int8-convrot/resolve/main/qwen3vl_8b_int8_convrot_heretic.safetensors"
+          }
+        ]
+      },
+      {
+        "id": "image-lora-omni",
+        "name": "Omni uncensored LoRA \u00b7 rank 128 (explicit anatomy)",
+        "license": "Qwen Research License (non-commercial)",
+        "description": "chatrlabs Omni LoRA v0.1 for Qwen-Image-2.1. Trained on base 2.1 (35 steps/CFG 5); on Turbo 8 steps/CFG 1 effect is unverified \u2014 start strength 0.6-0.8, high strength distorts faces.",
+        "file": "loras/chatrlabs-omni-lora-v0.1-bf16.safetensors",
+        "component": "lora",
+        "bytes": 671151136,
+        "sha256": "5991a9845bc5251240febf944f653505a00966515b77073f2c639c4dfcba672a",
+        "community": true,
+        "default_strength": 0.8,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1/resolve/main/chatrlabs-omni-lora-v0.1-bf16.safetensors"
+          }
+        ]
+      },
+      {
+        "id": "image-lora-quality",
+        "name": "Quality LoRA \u00b7 rank 32 (natural light, skin texture)",
+        "license": "Qwen Research License (non-commercial)",
+        "description": "Mayradai Quality LoRA, tested by author on Turbo 8 steps/CFG 1 at strength 1.0. More natural light and skin texture, less airbrushed.",
+        "file": "loras/Q2.1_Quality_lora.safetensors",
+        "component": "lora",
+        "bytes": 117487296,
+        "sha256": "f057cb05c9c16e6370d860e5ced8db4f920bd4b6d86435c51b3e3ec92d966dd4",
+        "community": true,
+        "default_strength": 1.0,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/Mayradai/Qwen2.1_quality_lora/resolve/main/Q2.1_Quality_lora.safetensors"
+          }
+        ]
+      }
     ]
   }
 }

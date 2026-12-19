@@ -127,12 +127,27 @@ class Service:
                     or path.resolve().parent != parent or not path.is_file()):
                 raise ValueError('invalid_media')
             paths.append(str(path))
+        loras = value.get('loras', [])
+        if not isinstance(loras, list) or len(loras) > 4:
+            raise ValueError('invalid_lora')
+        catalog = {row['id']: row for row in image_pack.catalog()['groups'].get('optional', [])
+                   if row.get('component') == 'lora'}
+        resolved, seen = [], set()
+        for entry in loras:
+            if not isinstance(entry, dict) or entry.get('id') not in catalog or entry['id'] in seen:
+                raise ValueError('invalid_lora')
+            seen.add(entry['id'])
+            strength = entry.get('strength', catalog[entry['id']].get('default_strength', 1.0))
+            if type(strength) not in (int, float) or not 0 < strength <= 2:
+                raise ValueError('invalid_lora')
+            resolved.append(dict(id=entry['id'], strength=float(strength),
+                                 file=catalog[entry['id']]['file']))
         output = directory / 'freevideo-image'
         if output.is_symlink() or output.resolve().parent != directory:
             raise ValueError('invalid_media')
         output.mkdir(exist_ok=True)
         return dict(prompt=prompt, width=dimensions[0] // 32 * 32, height=dimensions[1] // 32 * 32,
-                    seed=seed, images=paths, path=str(output / (uuid.uuid4().hex + '.png')))
+                    seed=seed, images=paths, loras=resolved, path=str(output / (uuid.uuid4().hex + '.png')))
 
     def start(self, action, value, *, checkpoint_directory=None):
         if action not in ('generate', 'compose'):
