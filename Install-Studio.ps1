@@ -48,10 +48,11 @@ $script:Failures = New-Object System.Collections.Generic.List[string]
 $LASTEXITCODE = 0
 
 # --- Pinned downloads (official sources; SHA256 verified before use) -------
-# Electron 44.13.3: github.com/electron/electron release; hash cross-checked
-# against the release SHASUMS256.txt at install time (both must match).
-$script:ElectronVersion = '44.13.3'
-$script:ElectronSha256  = '0f3c0bc3c1b41eece303c88aa87755c7368b3394cba0d643079a45b4d5b23ced'
+# Electron 45.8.2 (latest stable, 2026-12-18): github.com/electron/electron
+# release. Hash verified 2026-12-19 against the official SHASUMS256.txt and
+# the GitHub release asset digest; cross-checked again at install time.
+$script:ElectronVersion = '45.8.2'
+$script:ElectronSha256  = '995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3'
 # FFmpeg 9.1 essentials (gyan.dev build, linked from ffmpeg.org; GitHub mirror
 # GyanD/codexffmpeg release 9.1). Includes libx264/aac/lavfi.
 $script:FfmpegVersion = '9.1'
@@ -229,13 +230,31 @@ foreach ($p in $prereqs) {
         $code = Invoke-External $winget.Source @('install', '-e', '--id', $p.Winget, '--accept-source-agreements', '--accept-package-agreements') "winget install $($p.Winget)"
         if ($code -ne 0) { Write-Fail "winget install $($p.Winget) exited $code. Install $($p.Name) manually, then re-run." }
         else { Write-Warn "$($p.Name) installed via winget; open a new terminal so PATH refreshes before relying on it." }
+    } elseif ($p.Cmd -eq 'node' -and -not $SkipRuntimes) {
+        # Not a problem: Install-Node provisions a pinned local copy below,
+        # and studio_chat.py resolves it. Only warn if runtimes are skipped.
+        Write-Info 'Node.js not on PATH; a pinned local copy will be provisioned below (no system install needed).'
     } else {
         Write-Warn "$($p.Name) not found ($($p.Needed)). Install it yourself with:  winget install -e --id $($p.Winget)   (or re-run with -InstallPrereqs)"
     }
 }
+# nvidia-smi is often installed but not on PATH: probe the driver locations
+# before warning (System32 on current drivers, NVSMI folder on older ones).
 $nvidia = Get-ToolVersion 'nvidia-smi' @('--query-gpu=name,memory.total', '--format=csv,noheader')
+if (-not $nvidia) {
+    foreach ($candidate in @(
+        (Join-Many @($env:SystemRoot, 'System32', 'nvidia-smi.exe')),
+        'C:\Windows\System32\nvidia-smi.exe',
+        'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe')) {
+        if (-not (Test-File $candidate)) { continue }
+        try {
+            $out = & $candidate '--query-gpu=name,memory.total' '--format=csv,noheader' 2>&1 | Select-Object -First 1
+            if ($LASTEXITCODE -eq 0 -and $out) { $nvidia = ([string]$out).Trim(); break }
+        } catch { }
+    }
+}
 if ($nvidia) { Write-Info "GPU: $nvidia" }
-else { Write-Warn 'nvidia-smi not found. Video/image generation needs an NVIDIA GPU (~8 GB VRAM minimum) and current driver; install the driver from nvidia.com.' }
+else { Write-Warn 'nvidia-smi not found on PATH or in the usual driver locations. Video/image generation needs an NVIDIA GPU (~8 GB VRAM minimum) and current driver; install the driver from nvidia.com.' }
 
 # --- Disk budget ------------------------------------------------------------
 # Fresh full install, approximate: FreeVideo engine env + prepared video pack
@@ -490,7 +509,10 @@ function Install-Electron {
     if (-not $script:DryRun) {
         try {
             $sums = (Invoke-WebRequest -Uri "$base/SHASUMS256.txt" -UseBasicParsing -TimeoutSec 60).Content
-            $line = ($sums -split "`n") | Where-Object { $_ -match [regex]::Escape($zipName) } | Select-Object -First 1
+            # GitHub serves this as octet-stream: PS 5.1 hands back byte[],
+            # which silently matched nothing. Decode before parsing.
+            if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
+            $line = ($sums -split "`r?`n") | Where-Object { $_ -match ('^[0-9a-fA-F]{64}\s+\*?' + [regex]::Escape($zipName) + '\s*$') } | Select-Object -First 1
             if (-not $line) { Write-Fail "Electron SHASUMS256.txt has no entry for $zipName; not downloading. Manual step: download $base/$zipName and extract into $target."; return }
             $official = (($line -split '\s+')[0]).ToLowerInvariant()
             if ($official -ne $script:ElectronSha256) {

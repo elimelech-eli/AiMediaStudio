@@ -51,7 +51,7 @@ fallback: `freevideo-trial\Start-Studio.ps1`.
 5. Runs FreeVideo's own setup (`freevideo.ps1 setup --environment unified`)
    for the Python 3.12 env, torch/CUDA and the prepared video model pack,
    then the image-pack CLI for the Qwen Image 2.1 Turbo pack (16.1 GiB).
-6. Downloads pinned, SHA256-verified local runtimes: Electron 44.13.3,
+6. Downloads pinned, SHA256-verified local runtimes: Electron 45.8.2,
    FFmpeg 9.1 essentials (gyan.dev), Node 24.21.0 LTS, llama.cpp b11669
    (CPU + CUDA + cudart, hashes from `conversation-engine/installation.json`),
    and the Hermes 3 8B Q4_K_M default writing model. Installs the pinned
@@ -183,7 +183,7 @@ run on a Windows machine yet. Specifically unverified:
 
 - End-to-end fresh-clone run (engine setup duration/prompts, image pack CLI
   invocation, junction behavior with Studio's path-containment checks).
-- Electron 44.13.3 as a replacement for the previously installed (unrecorded)
+- Electron 45.8.2 as a replacement for the previously installed (unrecorded)
   Electron version; its pinned SHA256 is cross-checked against Electron's
   official `SHASUMS256.txt` at install time and the installer refuses to
   proceed on mismatch.
