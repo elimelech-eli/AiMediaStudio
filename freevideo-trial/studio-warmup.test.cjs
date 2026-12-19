@@ -37,7 +37,7 @@ test('selected writing model supplies its own name and template without changing
 
  const os=require('node:os'),path=require('node:path'),fsp=require('node:fs/promises');
 
- const root=await fsp.mkdtemp(path.join(__dirname,'tmp','rocinante-'));
+ await fsp.mkdir(path.join(__dirname,'tmp'),{recursive:true});const root=await fsp.mkdtemp(path.join(__dirname,'tmp','rocinante-'));
 
  try{
 
