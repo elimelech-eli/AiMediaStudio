@@ -42,7 +42,6 @@ REMOTE_TOKEN=os.environ.get('STUDIO_REMOTE_TOKEN','').strip()
 REMOTE_HOST=os.environ.get('STUDIO_REMOTE_HOST','').strip().lower().rstrip('.')
 REMOTE_ALLOW_IPS={x.strip() for x in os.environ.get('STUDIO_REMOTE_ALLOW_IPS','').split(',') if x.strip()}
 REMOTE_ALLOW_CANCEL=os.environ.get('STUDIO_REMOTE_ALLOW_CANCEL','1')!='0'  # Eli opted in; set =0 to disable
-REMOTE_ALLOW_JOIN_FRAME=os.environ.get('STUDIO_REMOTE_ALLOW_JOIN_FRAME')=='1'
 REMOTE_STRICT=os.environ.get('STUDIO_REMOTE_STRICT')=='1'
 REMOTE_SERVE_PORT=os.environ.get('STUDIO_REMOTE_SERVE_PORT','8443').strip()  # tailscale serve https port
 REMOTE_WORKSPACES={x.strip() for x in os.environ.get('STUDIO_REMOTE_WORKSPACES','free-work').split(',') if x.strip()} or {'free-work'}
@@ -82,12 +81,13 @@ if REMOTE_ENABLE:
 # tailnet IP allowlist and workspace pinning still apply unchanged.
 REMOTE_GET_PATHS={'/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional'}
 REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/')
-# Destructive-adjacent routes need explicit opt-in, default off: cancels stop
-# whatever job is running in the workspace (including Eli's own local job);
-# join/frame mutate/derive media. Core routes are generate/upload/voice only.
-REMOTE_POST_PATHS={'/api/upload','/api/generate','/api/image/generate','/api/voice/start','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit'}
+# Join/frame (video stitching / last-frame export) are remote by default at
+# Eli's direction (2026-12-19), no opt-in flag; bearer token, tailnet IP
+# allowlist and workspace pinning still apply unchanged. Cancels stop
+# whatever job is running in the workspace (including Eli's own local job),
+# so they keep their separate opt-out above.
+REMOTE_POST_PATHS={'/api/upload','/api/generate','/api/image/generate','/api/voice/start','/api/join','/api/frame','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit'}
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
-if REMOTE_ALLOW_JOIN_FRAME:REMOTE_POST_PATHS|={'/api/join','/api/frame'}
 _remote_failures={}
 _remote_failures_lock=threading.Lock()
 REMOTE_FAILURE_LIMIT=10;REMOTE_FAILURE_WINDOW=300;REMOTE_FAILURE_MAX_SOURCES=1024
