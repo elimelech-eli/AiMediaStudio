@@ -102,7 +102,7 @@ class JobQueue:
   return util<=30 and total-used>=needed
  def _cooling_phase(self,thermal):
   temp=thermal['temp_c']
-  return f"Cooling GPU {temp:.0f}°C → {thermal['resume_c']}°C" if temp is not None else 'Cooling GPU'
+  return "Cooling GPU %.0f°C → %s°C"%(temp,thermal["resume_c"]) if temp is not None else 'Cooling GPU'
  def _thermal_resume(self,row):
   from freevideo_engine.studio_checkpoint import ready
   if not ready(self.file(row).parent/'checkpoint'):
@@ -141,7 +141,7 @@ class JobQueue:
     self.action(dict(action='pause',id=running['id']))
     self.thermal_job=running['id'];self.thermal_since=time.time()
     from studio_diagnostics import LOG
-    LOG.record('warning','thermal',f"GPU at {thermal['temp_c']:.0f} C; checkpoint-pausing job to cool to {thermal['resume_c']} C",workspace=running['workspace'],job=running['id'])
+    LOG.record('warning','thermal',"GPU at %.0f C; checkpoint-pausing job to cool to %s C"%(thermal["temp_c"],thermal["resume_c"]),workspace=running['workspace'],job=running['id'])
    except Exception as exc:
     # Legacy/non-checkpoint worker: never kill the job for heat; log once.
     self.thermal_pause_failed=running['id']
