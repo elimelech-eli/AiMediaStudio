@@ -1,8 +1,19 @@
+/* Optional image-pack components (model manager): pure row shaping for tests. */
+function optionalModelRows(data){
+ const download=data?.download;
+ return (data?.image_optional||[]).map(row=>{
+  const active=download?.id==='image-optional:'+row.id&&download.state==='downloading';
+  return {...row,active,progress:active&&download.total?Math.min(100,Math.round(download.done/download.total*100)):null,
+   statusText:row.verified?'Installed · SHA256 verified':row.installed?'Installed · verified on load':active?'Downloading…':row.status==='partial'?'Partial download · resume available':row.status==='size-mismatch'?'File present but wrong size · re-download':'Not installed',
+   canDownload:!row.installed&&!active&&!!row.sha256};
+ });
+}
+function imageTeState(data){const te=data?.image_te||{};return {mode:te.mode||'stock',persisted:te.persisted||'stock',envOverride:te.env_override||null};}
 /* A separate, searchable Settings workspace; work DOM and drafts stay mounted. */
 let settingsModelData=null,settingsGroupSignature='';
 function renderGroupedModels(data){
  settingsModelData=data;if(!data||!document.getElementById('settingsModelsReady'))return;
- const signature=JSON.stringify(data.catalog);
+ const signature=JSON.stringify([data.catalog,data.image_optional,data.image_te,data.download?.state,data.download?.id]);
  if(signature!==settingsGroupSignature){settingsGroupSignature=signature;
   for(const [engine,title,pane] of [['video','Video generation','video'],['image','Image generation','image'],['voice-design','Voice design','audio'],['voice-read','Speech / narration','audio'],['sound-effects','Action sounds & backgrounds','audio'],['writing','Conversation model','chat'],['vision','Image / video understanding','chat']]){
    const root=document.getElementById('settingsEngine-'+engine);root.replaceChildren();const heading=document.createElement('h3');heading.textContent=title;
@@ -18,6 +29,7 @@ function renderGroupedModels(data){
    upload.onchange=()=>run(async()=>{const file=upload.files[0],model=current();if(!file)return;const plan=await request('/api/settings/models/plan',{id:model.id});$('settingsFeedback').textContent='Uploading model for checksum verification…';const response=await fetch('/api/assets/upload',{method:'POST',headers:{'X-Studio-Token':token,'X-Media-Kind':'model','X-File-Extension':'.gguf'},body:file});const result=await response.json();if(!response.ok)throw Error(result.error);await request('/api/settings/models/import',{id:model.id,upload:result.id});});
    actions.append(use,remove);root.append(heading,label,field,info,actions,importLabel);paint();
   }
+  renderOptionalImageModels(data);
  }
  const download=data.download;$('modelDownloadStatus').textContent=download?download.id+' · '+download.state+' · '+(download.done/1024**3).toFixed(2)+' / '+(download.total/1024**3).toFixed(2)+' GiB'+(download.error?' · '+download.error:''):'No active model download';$('modelDownloadCancel').disabled=download?.state!=='downloading';$('modelClearPartial').disabled=!download||download.state==='downloading';$('modelStorage').textContent='Available disk: '+(data.free_disk_bytes/1024**3).toFixed(1)+' GiB. Model storage: '+data.storage;
  window.StudioSettings?.filter();
@@ -40,3 +52,30 @@ window.addEventListener('DOMContentLoaded',()=>{
  close.onclick=()=>StudioSettings.close();search.oninput=filter;new MutationObserver(sync).observe(settings,{attributes:true,attributeFilter:['hidden']});sync();renderGroupedModels(settingsModelData||workspaceData?.models);
  for(const [button,url] of [[cancel,'/api/settings/models/cancel'],[clear,'/api/settings/models/clear-partial']])button.onclick=async()=>{try{await request(url);await refresh();}catch(error){feedback.textContent=error.message;}};
 });
+
+function renderOptionalImageModels(data){
+ const root=document.getElementById('settingsEngine-image');if(!root)return;
+ const section=document.createElement('div');section.className='settings-optional-models';
+ const heading=document.createElement('h3');heading.textContent='Optional image components';section.append(heading);
+ const te=imageTeState(data);
+ for(const row of optionalModelRows(data)){
+  const box=document.createElement('div');box.className='settings-optional-model';
+  const name=document.createElement('p');name.textContent=row.name;
+  const info=document.createElement('p');info.className='hint';
+  info.textContent=(row.bytes/1024**3).toFixed(2)+' GiB · '+row.license+' · '+row.statusText+(row.active?' '+row.progress+'%':'');
+  const desc=document.createElement('p');desc.className='hint';desc.textContent=row.description||'';
+  const button=document.createElement('button');button.type='button';button.className='primary';
+  button.textContent=row.installed?'Installed':row.active?'Downloading…':row.status==='partial'?'Resume download':'Download';
+  button.disabled=!row.canDownload;button.setAttribute('aria-label','Download '+row.name);
+  button.onclick=async()=>{button.disabled=true;try{if(!confirm('Download '+row.name+' ('+(row.bytes/1024**3).toFixed(2)+' GiB)? License: '+row.license))return;await request('/api/settings/models/optional-download',{id:row.id});$('settingsFeedback').textContent='Download started.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;}finally{button.disabled=!row.canDownload;}};
+  box.append(name,info,desc,button);section.append(box);
+ }
+ const label=document.createElement('label');label.textContent='Text encoder';const field=document.createElement('select');field.id='settingsImageTe';label.htmlFor=field.id;
+ for(const [value,text] of [['stock','Stock · official Qwen3-VL'],['heretic','Heretic · unrestricted prompts']]){const option=document.createElement('option');option.value=value;option.textContent=text;field.append(option);}
+ field.value=te.persisted;field.disabled=!!te.envOverride;
+ const note=document.createElement('p');note.className='hint';
+ note.textContent=te.envOverride?'STUDIO_IMAGE_TE='+te.envOverride+' overrides this setting.':'Applies to future image jobs. Heretic requires the downloaded encoder above; its SHA256 is verified before load.';
+ field.onchange=async()=>{try{await request('/api/settings/image-te',{mode:field.value});$('settingsFeedback').textContent='Text encoder set to '+field.value+' for future image jobs.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;field.value=te.persisted;}};
+ section.append(label,field,note);root.append(section);
+}
+if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState};

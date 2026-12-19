@@ -49,7 +49,7 @@ class Models:
    self.download=json.loads(status.read_text(encoding='utf-8'))
    if self.download.get('state')=='downloading':self.download['state']='complete' if self.download.get('id') in self.state['installed'] else 'interrupted'
  def info(self):
-  return dict(catalog=[dict(id=id,**entry,installed=id in self.state['installed'],available=(id in self.state['installed'] and self.state['installed'][id].get('verified',False) and Path(self.state['installed'][id]['path']).exists() and (not entry.get('projector') or (Path(self.state['installed'][id]['path']).parent/entry['projector']).is_file())),selected=self.state['selected'].get(entry['engine'])==id) for id,entry in CATALOG.items()],selected=self.state['selected'],download=dict(self.download) if self.download else None,verification=self.verification,free_disk_bytes=shutil.disk_usage(self.root).free,storage=str(self.root))
+  return dict(image_optional=self.image_optional(),image_te=self.image_te(),catalog=[dict(id=id,**entry,installed=id in self.state['installed'],available=(id in self.state['installed'] and self.state['installed'][id].get('verified',False) and Path(self.state['installed'][id]['path']).exists() and (not entry.get('projector') or (Path(self.state['installed'][id]['path']).parent/entry['projector']).is_file())),selected=self.state['selected'].get(entry['engine'])==id) for id,entry in CATALOG.items()],selected=self.state['selected'],download=dict(self.download) if self.download else None,verification=self.verification,free_disk_bytes=shutil.disk_usage(self.root).free,storage=str(self.root))
  def selected(self,engine):
   id=self.state['selected'][engine];record=self.state['installed'][id]
   return dict(projector=str(Path(record['path']).parent/CATALOG[id]['projector']) if CATALOG[id].get('projector') else None,id=id,path=record['path'],verified=record.get('verified',False),bytes=record.get('bytes'),sha256=record.get('sha256'),revision=record.get('revision'),gpu_mib=CATALOG[id].get('gpu_mib'),name=CATALOG[id]['name'],chat_template=CATALOG[id].get('chat_template','chatml'))
@@ -123,6 +123,10 @@ class Models:
   with self.lock:
    if not self.download or (self.worker and self.worker.is_alive()) or self.download['state']=='downloading':raise ValueError('No inactive model download to clean')
    id=self.download['id']
+   if id.startswith('image-optional:'):
+    row=self._optional_row(id.split(':',1)[1]);partial=self._optional_target(row).with_suffix('.partial')
+    if partial.exists():partial.unlink()
+    return {'ok':True}
    if id not in CATALOG:raise ValueError('Unknown staged model')
    stage=contained(self.root,self.root/(id+'.partial'))
    if stage.exists():shutil.rmtree(stage)
@@ -158,3 +162,79 @@ class Models:
      if h.hexdigest()!=row['blob']:raise ValueError('Recovered model metadata mismatch')
    self.state['installed'][id]['verified']=True;atomic(self.path,self.state)
   finally:self.verification=None
+
+ # --- Optional image-pack components (e.g. Heretic text encoder) ---
+ # Catalog source of truth is the image pack's image_models.json groups.optional;
+ # files land inside the installed image pack, verified against pinned size+SHA256.
+ def _image_pack(self):
+  record=self.state['installed'].get('image-qwen')
+  return Path(record['path']) if record and record.get('path') else ROOT/'runtime/models/vdn/image_gen'
+ def _optional_catalog(self):
+  try:spec=json.loads((ROOT/'FreeVideo/freevideo_engine/image_gen/image_models.json').read_text(encoding='utf-8'))
+  except (OSError,ValueError):return []
+  return [row for row in spec.get('groups',{}).get('optional',[]) if row.get('id')]
+ def _optional_row(self,id):
+  for row in self._optional_catalog():
+   if row['id']==id:return row
+  raise ValueError('Unsupported optional model')
+ def _optional_target(self,row):
+  return contained(self._image_pack(),self._image_pack()/row['file'])
+ def image_optional(self):
+  rows=[]
+  for row in self._optional_catalog():
+   target=self._optional_target(row);partial=target.with_suffix('.partial')
+   installed=target.is_file() and target.stat().st_size==row['bytes']
+   status='installed' if installed else 'size-mismatch' if target.is_file() else 'partial' if partial.is_file() else 'not-installed'
+   rows.append(dict(id=row['id'],name=row.get('name',row['file']),license=row.get('license',''),description=row.get('description',''),component=row.get('component'),bytes=row['bytes'],sha256=row.get('sha256'),status=status,installed=installed,verified=installed and self.state.get('optional_verified',{}).get(row['id'])==row.get('sha256'),partial_bytes=partial.stat().st_size if partial.is_file() else 0))
+  return rows
+ def image_te(self):
+  env=os.environ.get('STUDIO_IMAGE_TE','').strip().lower()
+  return dict(mode=env or self.state.get('image_te','stock'),persisted=self.state.get('image_te','stock'),env_override=env or None)
+ def set_image_te(self,mode):
+  with self.lock:
+   if mode not in ('stock','heretic'):raise ValueError('Text encoder must be stock or heretic')
+   if self.busy() or (self.worker and self.worker.is_alive()):raise ValueError('Wait for active jobs/downloads before switching the text encoder')
+   if mode=='heretic':
+    row=next((r for r in self.image_optional() if r['component']=='text_encoder'),None)
+    if not row or not row['installed']:raise ValueError('Download the Heretic text encoder first (Settings → Images)')
+    if not row['sha256']:raise ValueError('Heretic encoder has no pinned SHA256; refusing to enable unverified weights')
+   self.state['image_te']=mode;atomic(self.path,self.state)
+   pack=self._image_pack();pack.mkdir(parents=True,exist_ok=True);atomic(pack/'te-choice.json',dict(mode=mode))
+   return self.info()
+ def download_optional(self,id):
+  with self.lock:
+   if self.busy() or (self.worker and self.worker.is_alive()) or self.download and self.download['state']=='downloading':raise ValueError('Wait for the active job/download')
+   row=self._optional_row(id)
+   if not row.get('sha256'):raise ValueError('Optional model has no pinned SHA256; refusing to download unverified weights')
+   target=self._optional_target(row)
+   if target.is_file() and target.stat().st_size==row['bytes']:raise ValueError('Already installed; the active copy is never overwritten')
+   if shutil.disk_usage(self.root).free<row['bytes']+128*1024**2:raise ValueError('Not enough storage for this model')
+   self.cancel.clear();self.download=dict(id='image-optional:'+id,state='downloading',done=0,total=row['bytes'],started=time.time(),workspace=None)
+   atomic(self.root/'download-state.json',self.download)
+   self.worker=threading.Thread(target=self._install_optional,args=(row,),daemon=True);self.worker.start();return self.download
+ def _install_optional(self,row):
+  target=self._optional_target(row);partial=target.with_suffix('.partial');partial.parent.mkdir(parents=True,exist_ok=True)
+  try:
+   # Resume a partial when the server honors Range; otherwise clean restart.
+   done=partial.stat().st_size if partial.is_file() and partial.stat().st_size<row['bytes'] else 0
+   sha=hashlib.sha256()
+   if done:
+    with partial.open('rb') as existing:
+     for block in iter(lambda:existing.read(1024*1024),b''):sha.update(block)
+   request=urllib.request.Request(row['sources'][0]['url'],headers={'Range':f'bytes={done}-'} if done else {})
+   incoming=self.opener.open(request,timeout=30)
+   if done and getattr(incoming,'status',200)!=206:done=0;sha=hashlib.sha256()
+   self.download['done']=done
+   with incoming,partial.open('ab' if done else 'wb') as outgoing:
+    for block in iter(lambda:incoming.read(1024*1024),b''):
+     if self.cancel.is_set():raise InterruptedError('Model download cancelled')
+     outgoing.write(block);sha.update(block);self.download['done']+=len(block)
+    outgoing.flush();os.fsync(outgoing.fileno())
+   if partial.stat().st_size!=row['bytes'] or sha.hexdigest()!=row['sha256']:raise ValueError('Model checksum or size verification failed')
+   os.replace(partial,target)
+   with self.lock:
+    self.state.setdefault('optional_verified',{})[row['id']]=row['sha256'];atomic(self.path,self.state)
+   self.download['state']='complete'
+  except InterruptedError:self.download['state']='cancelled'
+  except Exception as exc:self.download.update(state='failed',error=str(exc))
+  finally:atomic(self.root/'download-state.json',self.download)

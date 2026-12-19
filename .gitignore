@@ -55,3 +55,19 @@ venv/
 *.exe
 *.dll
 *.whl
+
+# Installer / path-relocation local state (studio_config.py)
+# studio.local.json pins app/data/runtime roots for this machine only.
+/studio.local.json
+/freevideo-trial/studio.local.json
+# env.ps1 is generated per-machine by the installer (template lives in
+# studio_config.ENV_TEMPLATE); ignore once untracked from git.
+/freevideo-trial/env.ps1
+# Data root if placed inside the clone (default is outside it:
+# %USERPROFILE%\AiMediaStudio-data or a sibling AiMediaStudio-data/).
+/AiMediaStudio-data/
+/studio-data/
+# Runtime root if relocated inside the clone under another name is the
+# installer's responsibility to ignore; the default /media-runtime/ and
+# freevideo-trial/{runtime,bootstrap,cache,tmp,logs,python,python-bin,
+# config,studio-data}/ are already covered above.
