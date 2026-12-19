@@ -24,3 +24,25 @@ test('imageTeState defaults stock and surfaces env override',()=>{
  assert.deepEqual(imageTeState({image_te:{mode:'heretic',persisted:'stock',env_override:'heretic'}}),
   {mode:'heretic',persisted:'stock',envOverride:'heretic'});
 });
+
+const {downloadProgress,formatBytes,formatEta}=require('./studio-settings-view.js');
+test('downloadProgress: percent, speed from samples, ETA',()=>{
+ const data=done=>({download:{id:'image-optional:image-te-heretic',state:'downloading',done,total:1000}});
+ const first=downloadProgress(data(100),row,1000);
+ assert.equal(first.percent,10);assert.equal(first.speed,null);
+ const second=downloadProgress(data(300),row,3000); // 200 B in 2s
+ assert.equal(second.percent,30);assert.equal(second.speed,100);assert.equal(second.eta,7);
+ assert.match(second.text,/30\.0%/);assert.match(second.text,/ETA 7s/);
+});
+test('downloadProgress: complete/failed/cancelled states, other rows untouched',()=>{
+ const mk=(state,extra={})=>({download:{id:'image-optional:image-te-heretic',state,done:1000,total:1000,...extra}});
+ assert.match(downloadProgress(mk('complete'),row).text,/complete/);
+ assert.match(downloadProgress(mk('failed',{error:'hash mismatch'}),row).text,/hash mismatch/);
+ assert.match(downloadProgress(mk('cancelled'),row).text,/resume/);
+ assert.equal(downloadProgress(mk('downloading'),{...row,id:'other'}),null);
+ const [failed]=optionalModelRows({image_optional:[row],download:{id:'image-optional:image-te-heretic',state:'failed',done:5,total:10,error:'boom'}});
+ assert.match(failed.statusText,/boom/);assert.equal(failed.canDownload,true);
+});
+test('formatBytes/formatEta',()=>{
+ assert.equal(formatBytes(1536),'1.50 KiB');assert.equal(formatEta(65),'1m 5s');assert.equal(formatEta(3700),'1h 1m');
+});
