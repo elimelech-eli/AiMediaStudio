@@ -10,7 +10,7 @@ $('imageRefs').onchange=()=>{
 };
 $('imageForm').onsubmit=async event=>{
  event.preventDefault();if(imageUploading)return;imageUploading=true;$('imageGenerate').disabled=true;$('imageError').textContent='';
- try{const files=[...$('imageRefs').files];if(files.length>4)throw Error('Choose at most four reference images.');$('imageStatus').textContent='Uploading local references…';const images=[];for(const file of files)images.push(await upload(file,'image'));const [width,height]=$('imageSize').value.split(',').map(Number);const seed=$('imageSeed').value.trim();const job=await request('/api/image/generate',{prompt:$('imagePrompt').value,images,width,height,seed:seed?Number(seed):null});imageSelected=job.id;window.studioTree?.trackImageJob(job.id);await refresh();}
+ try{const files=[...$('imageRefs').files];if(files.length>4)throw Error('Choose at most four reference images.');$('imageStatus').textContent='Uploading local references…';const images=[];for(const file of files)images.push(await upload(file,'image'));const [width,height]=$('imageSize').value.split(',').map(Number);const seed=$('imageSeed').value.trim();const loras=[...document.querySelectorAll('.image-lora:checked')].map(box=>({id:box.value,strength:Number(document.getElementById('lora-strength-'+box.value).value)}));const job=await request('/api/image/generate',{prompt:$('imagePrompt').value,images,width,height,loras,seed:seed?Number(seed):null});imageSelected=job.id;window.studioTree?.trackImageJob(job.id);await refresh();}
  catch(error){$('imageError').textContent=error.message;}finally{imageUploading=false;await refresh();}
 };
 $('imageCancel').onclick=async()=>{try{await request('/api/image/cancel');await refresh();}catch(error){$('imageError').textContent=error.message;}};
@@ -23,6 +23,15 @@ function renderImages(data){
  imageRows=data.images||[];const info=data.image_model||{},install=info.install||{};
  $('imageModel').textContent=info.ready?'Qwen Image 2.1 Turbo · ready locally. Images and videos run one at a time. Unload other GPU models before generating.':`Image model: ${install.state||'not installed'}${install.total?' · '+Math.floor(100*(install.done||0)/install.total)+'%':''}${install.reason?' · '+install.reason:''}`;
  $('imageGenerate').disabled=imageUploading||!info.ready;$('imageCancel').disabled=!data.image_active;
+ let loraBox=document.getElementById('imageLoras');
+ if(!loraBox){loraBox=document.createElement('div');loraBox.id='imageLoras';$('imageForm').append(loraBox);}
+ const loraSig=JSON.stringify(info.loras||[]);
+ if(loraBox.dataset.sig!==loraSig){loraBox.dataset.sig=loraSig;loraBox.replaceChildren();
+  for(const lora of info.loras||[]){const row=document.createElement('label');row.style='display:flex;gap:8px;align-items:center;margin-top:6px';
+   const box=document.createElement('input');box.type='checkbox';box.className='image-lora';box.value=lora.id;box.disabled=!lora.installed;
+   const text=document.createElement('span');text.textContent=lora.name+(lora.installed?'':' (download in Settings)');
+   const strength=document.createElement('input');strength.type='number';strength.id='lora-strength-'+lora.id;strength.min='0.1';strength.max='2';strength.step='0.1';strength.value=lora.default_strength;strength.style='width:64px';strength.setAttribute('aria-label',lora.name+' strength');
+   row.append(box,text,strength);loraBox.append(row);}}
  $('imageHistory').replaceChildren();for(const job of imageRows){const button=document.createElement('button');button.className='history-item';button.textContent=`${job.status} · ${job.settings.width} × ${job.settings.height} · ${job.settings.prompt.slice(0,85)}`;button.onclick=()=>{imageSelected=job.id;renderImages(data);};$('imageHistory').append(button);}
  if(!imageSelected)imageSelected=data.image_active||imageRows[0]?.id;const job=imageRows.find(row=>row.id===imageSelected);if(!job){$('imageToVideo').hidden=true;return;}
  const done=job.status==='completed';$('imagePreview').hidden=!done;$('imageToVideo').hidden=!done;$('imageToVideo').disabled=false;$('imageDownload').hidden=!done;

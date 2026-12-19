@@ -11,19 +11,8 @@ from functools import wraps
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent
-# Path relocation (studio_config): env > studio.local.json beside the app
-# > legacy in-tree layout > fresh-install defaults. With no config/env an
-# existing install (media-workspaces/ in the app tree, e.g. D:\LEXI_App)
-# resolves exactly as before; a fresh clone gets data under
-# %USERPROFILE%\AiMediaStudio-data and runtime under <app>/media-runtime.
-# Resolution only: no data is moved or copied here. Workspace-scoped
-# roots below (ContextVar) are unchanged and still override DATA.
-from studio_config import resolve_paths
-PATHS = resolve_paths(app_hint=ROOT.parent)
-PROJECT = PATHS.app_root
-DATA = PATHS.studio_data_root
-WORKSPACES = PATHS.workspaces_root
-RUNTIME = PATHS.runtime_root
+PROJECT = ROOT.parent
+DATA = ROOT / 'studio-data'
 sys.path.insert(0,str(ROOT/'FreeVideo'))
 IMAGE_JOBS = DATA / 'image-jobs'
 VOICE_DATA = DATA / 'voices'
@@ -92,7 +81,7 @@ VIDEO = {'.mp4', '.mov', '.webm', '.mkv'}
 QUALITY = {'light': ['--two-pass', '--base-steps', '8', '--refine-steps', '3'],
            'high': ['--no-two-pass', '--base-steps', '16']}
 SIZES = {'source': (640,576), 'portrait': (512,768), 'landscape': (768,512)}
-FFMPEG = RUNTIME/'ffmpeg/ffmpeg.exe'
+FFMPEG = PROJECT/'media-runtime/ffmpeg/ffmpeg.exe'
 
 _workspace_directory=ContextVar('workspace_directory',default=None)
 @contextmanager
@@ -430,7 +419,8 @@ class Studio:
         status={}
         try:status=json.loads((DATA/'image-install.json').read_text(encoding='utf-8'))
         except (OSError,ValueError):pass
-        return dict(ready=image_pack.ready(machine['model_root']),model=image_pack.catalog()['repo'],install=status)
+        loras=[dict(id=r['id'],name=r.get('name',r['id']),default_strength=r.get('default_strength',1.0),installed=(image_pack.base(machine['model_root'])/r['file']).is_file()) for r in image_pack.catalog()['groups'].get('optional',[]) if r.get('component')=='lora']
+        return dict(ready=image_pack.ready(machine['model_root']),model=image_pack.catalog()['repo'],install=status,loras=loras)
 
     def start_image(self, options):
         with self.lock:
@@ -440,6 +430,12 @@ class Studio:
             if resuming:options=dict(previous['settings'],_queued_id=options['_queued_id'],_resume=True)
             references=options.get('images',[])
             if not isinstance(references,list) or len(references)>4:raise ValueError('Choose up to four reference images, in order A–D.')
+            loras=options.get('loras',[])
+            if not isinstance(loras,list) or len(loras)>4 or any(not isinstance(e,dict) or not isinstance(e.get('id'),str) for e in loras):raise ValueError('Invalid LoRA selection.')
+            known={r['id'] for r in self.image_info()['loras']}
+            if any(e['id'] not in known for e in loras):raise ValueError('Unknown LoRA; download it in Settings first.')
+            loras=[dict(id=e['id'],strength=float(e.get('strength',1.0))) for e in loras]
+            if any(not 0<e['strength']<=2 for e in loras):raise ValueError('LoRA strength must be in (0, 2].')
             for reference in references:asset(reference,'image')
             if not self.image_info()['ready']:raise ValueError('Image model is still downloading or needs repair.')
             from freevideo_engine.image_gen.service import Service
@@ -447,7 +443,7 @@ class Studio:
                 machine=json.loads((ROOT/'runtime/machine.json').read_text(encoding='utf-8'))
                 upload_directory=uploads_root().resolve()
                 self.image_service=Service(lambda:(ROOT/'runtime',machine),lambda:str(upload_directory),video_busy=lambda:bool(self.current),idle_seconds=30)
-            value=dict(prompt=options.get('prompt'),width=options.get('width',768),height=options.get('height',768),images=references,seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647))
+            value=dict(prompt=options.get('prompt'),width=options.get('width',768),height=options.get('height',768),images=references,loras=loras,seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647))
             identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=image_jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
             row=dict(id=identifier,status='running',checkpoint_capable=True,elapsed_base=previous.get('elapsed',0) if resuming else 0,started=time.time(),settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot')))
@@ -1011,7 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
                     if hub.reserved or hub.busy():return self.json(dict(status='deferred',message='Waiting for active Studio work to finish'))
                     mode=value.get('mode')
                     if mode is None:
-                        try:mode=json.loads((DATA/'chat-runtime/settings.json').read_text(encoding='utf-8')).get('mode','cpu')
+                        try:mode=json.loads((ROOT/'studio-data/chat-runtime/settings.json').read_text(encoding='utf-8')).get('mode','cpu')
                         except (OSError,ValueError):mode='cpu'
                     def prepare():
                         for instance in list(hub.instances.values()):
@@ -1182,7 +1178,7 @@ if __name__=='__main__':
     server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
     server.remote=False
     from studio_workspaces import StudioHub
-    server.hub=StudioHub(root=WORKSPACES)  # was implicit <app>/media-workspaces
+    server.hub=StudioHub()
     server.studio=server.hub.studio('free-work')
     server.hub.queue.start()
     if REMOTE_CONFIG_ERROR:

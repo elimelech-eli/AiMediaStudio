@@ -110,9 +110,15 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                     for path in value.get('images', []):
                         image = stack.enter_context(Image.open(path))
                         references.append(_flatten(image))
+                    loras = []
+                    for entry in value.get('loras', []):
+                        path = Path(pack_dir) / entry['file']
+                        if not path.is_file():
+                            raise ValueError('LoRA not installed: ' + entry['id'])
+                        loras.append((path, entry['strength']))
                     image = runner.generate(
                         value['prompt'], width=value['width'], height=value['height'],
-                        seed=value.get('seed'), reference_images=references,
+                        seed=value.get('seed'), reference_images=references, loras=loras,
                         progress=progress,
                         cancel=inbox.cancel.is_set,**({'checkpoint_directory':value['checkpoint_directory']} if value.get('checkpoint_directory') else {}))
                     if inbox.cancel.is_set():

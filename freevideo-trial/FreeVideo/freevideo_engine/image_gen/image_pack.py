@@ -134,7 +134,7 @@ def validate_catalog(spec):
             _relative(row['file'])
             if (type(row['bytes']) is not int or row['bytes'] <= 0
                     or not re.fullmatch('[0-9a-f]{64}', row['sha256'])
-                    or row['component'] not in ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor')):
+                    or row['component'] not in ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor', 'lora')):
                 raise PackError('invalid_catalog')
             ids = [s['id'] for s in row['sources']]
             if (len(set(ids)) != len(ids) or not {'official', 'modelscope'} <= set(ids)
@@ -158,7 +158,7 @@ def validate_catalog(spec):
             _relative(row['file'])
             if (type(row['bytes']) is not int or row['bytes'] <= 0
                     or not (row['sha256'] is None or re.fullmatch('[0-9a-f]{64}', row['sha256']))
-                    or row['component'] not in ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor')
+                    or row['component'] not in ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor', 'lora')
                     or row.get('community') is not True
                     or [s['id'] for s in row['sources']] != ['community']):
                 raise PackError('invalid_catalog')
