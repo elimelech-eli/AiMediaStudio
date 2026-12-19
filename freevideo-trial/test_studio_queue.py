@@ -45,7 +45,7 @@ class QueueTests(unittest.TestCase):
   from unittest.mock import patch
   self.submit();self.hub.studio=lambda w:(_ for _ in ()).throw(ValueError('Cannot start engine'))
   with patch('studio_diagnostics.LOG.record') as log:
-   self.queue.tick();log.assert_called_once()
+   self.queue.tick();self.assertTrue(any(c.args[1]=='queue' for c in log.call_args_list))  # thermal sensor warning may also log
   job=json.loads(self.queue.file(self.queue.doc['jobs'][0]).read_text(encoding='utf-8'))
   self.assertEqual(job['message'],'Cannot start engine');self.assertEqual(job['phase'],'Failed before generation started')
 
