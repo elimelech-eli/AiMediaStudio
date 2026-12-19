@@ -44,7 +44,10 @@ REMOTE_ALLOW_IPS={x.strip() for x in os.environ.get('STUDIO_REMOTE_ALLOW_IPS',''
 REMOTE_ALLOW_CANCEL=os.environ.get('STUDIO_REMOTE_ALLOW_CANCEL','1')!='0'  # Eli opted in; set =0 to disable
 REMOTE_STRICT=os.environ.get('STUDIO_REMOTE_STRICT')=='1'
 REMOTE_SERVE_PORT=os.environ.get('STUDIO_REMOTE_SERVE_PORT','8443').strip()  # tailscale serve https port
-REMOTE_WORKSPACES={x.strip() for x in os.environ.get('STUDIO_REMOTE_WORKSPACES','free-work').split(',') if x.strip()} or {'free-work'}
+# Eli 2026-12-19: Nyxie gets every Studio capability remotely, all
+# workspaces included. STUDIO_REMOTE_WORKSPACES unset = all workspaces;
+# set it (free-work / 32-hex IDs) only to opt back into pinning.
+REMOTE_WORKSPACES={x.strip() for x in os.environ.get('STUDIO_REMOTE_WORKSPACES','').split(',') if x.strip()}
 TAILNET=ipaddress.ip_network('100.64.0.0/10')
 TAILNET6=ipaddress.ip_network('fd7a:115c:a1e0::/48')
 def _in_tailnet(ip):
@@ -79,14 +82,23 @@ if REMOTE_ENABLE:
 # (2026-12-19): narrow optional-components status only, never the full
 # /api/settings payload (it carries local storage paths). Bearer token,
 # tailnet IP allowlist and workspace pinning still apply unchanged.
-REMOTE_GET_PATHS={'/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional'}
-REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/')
+# Eli 2026-12-19: full remote capability. Every GET route Studio serves
+# is remote, behind bearer token + tailnet IP allowlist + rate limit.
+# '/' is served with the local mutation token redacted (see workspace_GET).
+REMOTE_GET_PATHS={'/','/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional','/api/logs','/api/tree','/api/settings','/api/settings/instructions','/api/chat/runtime','/api/chat/state','/api/health','/api/settings/thermal',
+'/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js'}
+REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/','/project-export/')
 # Join/frame (video stitching / last-frame export) are remote by default at
 # Eli's direction (2026-12-19), no opt-in flag; bearer token, tailnet IP
 # allowlist and workspace pinning still apply unchanged. Cancels stop
 # whatever job is running in the workspace (including Eli's own local job),
 # so they keep their separate opt-out above.
-REMOTE_POST_PATHS={'/api/upload','/api/generate','/api/image/generate','/api/voice/start','/api/join','/api/frame','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit'}
+# Every POST route Studio serves is remote, incl. character/voice admin,
+# settings + model manager, workspace/project admin (create/import/export/
+# archive/purge/snapshot/branch), assets, delete, chat/writing, queue and
+# operations. Sole exception: /api/folder (os.startfile opens Explorer on
+# Eli's PC -- an OS shell action, not a Studio capability; stays local).
+REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/generate','/api/image/generate','/api/voice/start','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voices/action','/api/join','/api/frame','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
 _remote_failures={}
 _remote_failures_lock=threading.Lock()
@@ -703,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
         origin=self.headers.get('Origin')
         origin_ok=origin is None or origin.lower() in {f'{scheme}://{h}' for h in self.remote_hosts() for scheme in ('http','https')}
         if network_ok and token_ok and self.valid_host() and origin_ok:
-            if workspace not in REMOTE_WORKSPACES:
+            if REMOTE_WORKSPACES and workspace not in REMOTE_WORKSPACES:
                 LOG.record('warning','remote-auth',f'Rejected remote request from {source}: workspace not available remotely')
                 return 403
             with _remote_failures_lock:_remote_failures.pop(source,None)
@@ -810,8 +822,6 @@ class Handler(BaseHTTPRequestHandler):
             hub=self.server.hub;id=self.headers.get('X-Studio-Chat')
             return self.json({'chat':hub.conversations.instance(self.studio.workspace_id,id).state() if id else {'messages':[],'busy':False},'active':hub.active()})
         if path=='/api/settings':return self.json(self.server.hub.models.info())
-        # Thermal settings stay local-only (not in REMOTE_GET_PATHS); the
-        # read-only thermal status rides along in /api/state and /api/queue.
         if path=='/api/settings/thermal':return self.json({'thermal':self.server.hub.queue.thermal.refresh()})
         if path=='/api/settings/models/optional':
             models=self.server.hub.models
@@ -869,7 +879,9 @@ class Handler(BaseHTTPRequestHandler):
             if not file:return self.json({'error':'Image not found'},404)
             data=file.read_bytes();self.send_response(200);self.send_header('Content-Type','image/png' if file.suffix=='.png' else 'application/octet-stream');self.send_header('Content-Length',str(len(data)));self.end_headers();return self.wfile.write(data)
         if path=='/':
-            data=(ROOT/'studio.html').read_text(encoding='utf-8').replace('__TOKEN__',TOKEN).encode()
+            # Remote callers are bearer-authenticated; never hand them the
+            # local mutation token embedded for the localhost UI.
+            data=(ROOT/'studio.html').read_text(encoding='utf-8').replace('__TOKEN__','' if self.remote_request() else TOKEN).encode()
             self.send_response(200)
             self.send_header('Content-Type','text/html; charset=utf-8')
             self.send_header('Content-Length',str(len(data)))
@@ -1066,11 +1078,10 @@ class Handler(BaseHTTPRequestHandler):
             if hub and path=='/api/settings/models/optional-download':return self.json(hub.models.download_optional(value.get('id')),202)
             if hub and path=='/api/settings/image-te':
                 info=hub.models.set_image_te(value.get('mode'))
-                return self.json({'image_te':hub.models.image_te()} if self.remote_request() else info)
+                return self.json(info)
             if hub and path=='/api/settings/image-dit':
                 info=hub.models.set_image_dit(value.get('mode'))
-                return self.json({'image_dit':hub.models.image_dit()} if self.remote_request() else info)
-            # Local-only: not in REMOTE_POST_PATHS, so remote callers get 403.
+                return self.json(info)
             if hub and path=='/api/settings/thermal':
                 return self.json({'thermal':hub.queue.thermal.update_settings(value)})
             if hub and path in ('/api/generate','/api/image/generate','/api/voice/start','/api/chat/send'):
