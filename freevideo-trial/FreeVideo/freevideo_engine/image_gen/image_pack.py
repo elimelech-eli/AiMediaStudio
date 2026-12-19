@@ -144,6 +144,27 @@ def validate_catalog(spec):
                 url = urlsplit(source['url'])
                 if url.scheme not in ('https', 'http') or not url.netloc or url.username or url.password:
                     raise PackError('invalid_catalog')
+        # Optional rows are opt-in extras (e.g. the Heretic text encoder), never
+        # part of the required pack: status/install/ready ignore them. A community
+        # row may have a single HuggingFace source instead of official+modelscope,
+        # and its sha256 may be null only until pinned -- te_choice refuses to
+        # load an optional file whose hash is not pinned, so integrity for the
+        # official rows above is unchanged and unpinned weights never load.
+        optional = spec['groups'].get('optional', [])
+        if len({r['file'] for r in optional}) != len(optional) or \
+                {r['file'] for r in optional} & {r['file'] for r in found}:
+            raise PackError('invalid_catalog')
+        for row in optional:
+            _relative(row['file'])
+            if (type(row['bytes']) is not int or row['bytes'] <= 0
+                    or not (row['sha256'] is None or re.fullmatch('[0-9a-f]{64}', row['sha256']))
+                    or row['component'] not in ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor')
+                    or row.get('community') is not True
+                    or [s['id'] for s in row['sources']] != ['community']):
+                raise PackError('invalid_catalog')
+            url = urlsplit(row['sources'][0]['url'])
+            if url.scheme != 'https' or url.netloc != 'huggingface.co' or url.username or url.password:
+                raise PackError('invalid_catalog')
     except (KeyError, TypeError, ValueError) as error:
         raise PackError('invalid_catalog') from error
 
@@ -153,6 +174,13 @@ def rows(spec=None):
     validate_catalog(spec)
     return [dict(row, family='image', model_id=spec['model_id'], repo=spec['repo'], revision=spec['revision'])
             for row in spec['groups']['image']]
+
+
+def optional_rows(spec=None):
+    """Opt-in extra files (not required for pack readiness)."""
+    spec = spec if spec is not None else catalog()
+    validate_catalog(spec)
+    return [dict(row) for row in spec['groups'].get('optional', [])]
 
 
 def base(root=None):

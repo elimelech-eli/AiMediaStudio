@@ -14,10 +14,10 @@ import torch
 
 from . import image_policy
 from .image_stream import StreamedStack
+from .te_choice import text_encoder_path
 
 GiB = 2**30
 _DIT_FILE = 'diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors'
-_TE_FILE = 'text_encoders/qwen3vl_8b_int8_convrot.safetensors'
 _VAE_FILE = 'vae/qwen_image_2.1_vae_bf16.safetensors'
 
 
@@ -99,7 +99,9 @@ class ImageRunner:
         started = time.monotonic()
         config_dir = self.pack_dir / 'text_encoder'
         processor_dir = self.pack_dir / 'processor'
-        text = load_text_encoder(self.pack_dir / _TE_FILE, config_path=config_dir / 'config.json', device='cpu')
+        # STUDIO_IMAGE_TE=stock|heretic (default stock); heretic fails loud here,
+        # at image-job start, never silently and never taking Studio down.
+        text = load_text_encoder(text_encoder_path(self.pack_dir), config_path=config_dir / 'config.json', device='cpu')
         from transformers import Qwen3VLProcessor
         processor = Qwen3VLProcessor.from_pretrained(str(processor_dir), local_files_only=True)
         self.load_seconds['text'] = time.monotonic() - started
