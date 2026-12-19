@@ -156,7 +156,9 @@ class JobQueue:
    if running:
     actual=json.loads(self.file(running).read_text(encoding='utf-8'))
     if actual['status'] in TERMINAL:
-     running.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0));self.save()
+     running.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0))
+     if self.thermal_job==running['id'] and actual['status']=='paused':running.update(phase=self._cooling_phase(thermal),message='Checkpoint saved; GPU released while cooling')
+     self.save()
     else:
      stage,progress=actual.get('phase'),actual.get('progress')
      if running['engine']=='video' and not stage:
