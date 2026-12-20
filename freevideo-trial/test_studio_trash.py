@@ -12,7 +12,7 @@ class TrashTests(unittest.TestCase):
    result=delete_job(root/'jobs','job1',trash_root=data)
    self.assertTrue(result['trashed']);self.assertFalse(folder.exists())
    rows=list_items(data);self.assertEqual(len(rows),1)
-   self.assertEqual(rows[0]['id'],result['trash_id']);self.assertEqual(rows[0]['original_path'],str(folder));self.assertGreater(rows[0]['size'],0)
+   self.assertEqual(rows[0]['id'],result['trash_id']);self.assertEqual(rows[0]['original_path'],str(folder.resolve()));self.assertGreater(rows[0]['size'],0)
    restored=restore_item(data,result['trash_id']);self.assertTrue(restored['ok']);self.assertEqual((folder/'clip.mp4').read_bytes(),b'keeper bytes');self.assertEqual(list_items(data),[])
  def test_restore_collision_suffixes_never_overwrites(self):
   with tempfile.TemporaryDirectory() as tmp:
