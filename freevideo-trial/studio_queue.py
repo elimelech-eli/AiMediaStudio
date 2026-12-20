@@ -79,7 +79,7 @@ class JobQueue:
     if not ready(self.file(row).parent/'checkpoint'):raise ValueError('Saved checkpoint is missing or invalid; cannot resume')
     self.doc['paused']=False
     row.update(status='queued',phase='Resume queued',message='Waiting to reload saved progress',elapsed_base=row.get('elapsed',0))
-    row['settings']['_resume']=True;row.pop('finished',None);row.pop('progress',None)
+    row['settings']['_resume']=True;row.pop('finished',None);row.pop('progress',None);row.pop('media',None)
     self.doc['jobs'].remove(row);self.doc['jobs'].append(row)
     actual=json.loads(self.file(row).read_text(encoding='utf-8'));actual.update(status='queued',phase='Resume queued',message=row['message']);atomic(self.file(row),actual);self.save();return self.state()
    if action=='dismiss':
@@ -111,7 +111,7 @@ class JobQueue:
    self.thermal_job=None;self.thermal_since=None;return
   cooled=round(time.time()-self.thermal_since) if self.thermal_since else 0
   row.update(status='queued',phase='Resuming after GPU cooldown',message=f'GPU cooled; resuming saved progress after {cooled}s',elapsed_base=row.get('elapsed',0)+cooled)
-  row['settings']['_resume']=True;row.pop('finished',None);row.pop('progress',None)
+  row['settings']['_resume']=True;row.pop('finished',None);row.pop('progress',None);row.pop('media',None)
   self.doc['paused']=False;self.thermal_job=None;self.thermal_since=None
   actual=json.loads(self.file(row).read_text(encoding='utf-8'));actual.update(status='queued',phase=row['phase'],message=row['message']);atomic(self.file(row),actual);self.save()
  def _thermal_tick(self,thermal):
@@ -157,6 +157,16 @@ class JobQueue:
     actual=json.loads(self.file(running).read_text(encoding='utf-8'))
     if actual['status'] in TERMINAL:
      running.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0))
+     if actual['status']=='completed':
+      # Carry the job's server-side media metadata into the queue state;
+      # probe here only when the worker did not already record it (e.g.
+      # voice jobs), and persist it so /api/state sees it too.
+      media=actual.get('media')
+      if not media:
+       from studio_media import media_for_job
+       media=media_for_job(self.file(running).parent,actual,self.hub.store.folder(running['workspace']))
+       if media:actual['media']=media;atomic(self.file(running),actual)
+      if media:running['media']=media
      if self.thermal_job==running['id'] and actual['status']=='paused':running.update(phase=self._cooling_phase(thermal),message='Checkpoint saved; GPU released while cooling')
      self.save()
     else:
