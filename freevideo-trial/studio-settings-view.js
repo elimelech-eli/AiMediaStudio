@@ -44,6 +44,13 @@ function thermalText(thermal){
 }
 /* A separate, searchable Settings workspace; work DOM and drafts stay mounted. */
 let settingsModelData=null,settingsGroupSignature='';
+function trashText(items,settings){
+ const rows=Array.isArray(items)?items:[];
+ const days=settings&&Number.isFinite(settings.retention_days)?settings.retention_days:30;
+ if(!rows.length)return 'Trash is empty. Deleted jobs land here first, so a misclick is recoverable.'+(days?' Items are permanently purged after '+days+' days.':'');
+ const total=rows.reduce((sum,row)=>sum+(Number.isFinite(row.size)?row.size:0),0);
+ return rows.length+' item'+(rows.length===1?'':'s')+' in trash · '+formatBytes(total)+(days?' · auto-purge after '+days+' days':' · auto-purge off');
+}
 function renderGroupedModels(data){
  settingsModelData=data;if(!data||!document.getElementById('settingsModelsReady'))return;
  const signature=JSON.stringify([data.catalog,data.image_optional,data.image_te,data.image_dit,data.download?.state,data.download?.id]);
@@ -105,6 +112,36 @@ window.addEventListener('DOMContentLoaded',()=>{
   }catch(error){$('settingsFeedback').textContent=error.message;}};
  thermalBox.prepend(thermalTitle,thermalStatus);thermalBox.append(thermalNote,thermalSave);
  panes.general.append(thermalBox);loadThermal();setInterval(()=>{if(!settings.hidden)loadThermal();},5000);
+ const trashBox=document.createElement('div');trashBox.className='settings-engine';
+ const trashTitle=document.createElement('h3');trashTitle.textContent='Trash';
+ const trashStatus=document.createElement('p');trashStatus.className='hint';trashStatus.id='trashStatus';trashStatus.textContent='Loading trash…';
+ const trashList=document.createElement('div');trashList.id='trashList';
+ const trashRetentionWrap=document.createElement('label');trashRetentionWrap.textContent='Auto-purge after (days, 0 = never)';
+ const trashRetention=document.createElement('input');trashRetention.id='trash-retention';trashRetention.type='number';trashRetention.min=0;trashRetention.max=3650;trashRetention.step=1;trashRetention.value=30;
+ trashRetentionWrap.htmlFor=trashRetention.id;trashRetentionWrap.append(trashRetention);
+ const trashSave=document.createElement('button');trashSave.type='button';trashSave.className='primary';trashSave.textContent='Save trash settings';
+ const trashEmpty=document.createElement('button');trashEmpty.type='button';trashEmpty.textContent='Empty trash';
+ async function loadTrash(){
+  try{const data=await (await fetch('/api/trash')).json();const rows=data.trash||[];
+   trashStatus.textContent=trashText(rows,data.settings);
+   if(data.settings&&Number.isFinite(data.settings.retention_days))trashRetention.value=data.settings.retention_days;
+   trashList.replaceChildren();
+   for(const row of rows){
+    const line=document.createElement('p');line.className='hint';
+    const when=row.deleted_at?new Date(row.deleted_at*1000).toLocaleString():'';
+    line.textContent=(row.name||row.id)+' · '+formatBytes(row.size)+(when?' · deleted '+when:'');
+    const restore=document.createElement('button');restore.type='button';restore.textContent='Restore';
+    restore.onclick=async()=>{try{await request('/api/trash/restore',{id:row.id});await loadTrash();}catch(error){$('settingsFeedback').textContent=error.message;}};
+    const purge=document.createElement('button');purge.type='button';purge.textContent='Permanently delete';
+    purge.onclick=async()=>{if(!confirm('Permanently delete '+(row.name||row.id)+'? This cannot be undone.'))return;try{await request('/api/trash/purge',{id:row.id});await loadTrash();}catch(error){$('settingsFeedback').textContent=error.message;}};
+    line.append(restore,purge);trashList.append(line);
+   }
+  }catch(error){trashStatus.textContent='Could not read trash: '+error.message;}
+ }
+ trashSave.onclick=async()=>{try{const data=await request('/api/trash/settings',{retention_days:Number(trashRetention.value)});trashRetention.value=data.settings.retention_days;$('settingsFeedback').textContent='Trash settings saved.';await loadTrash();}catch(error){$('settingsFeedback').textContent=error.message;}};
+ trashEmpty.onclick=async()=>{if(!confirm('Permanently delete everything in trash? This cannot be undone.'))return;try{await request('/api/trash/purge',{all:true});await loadTrash();}catch(error){$('settingsFeedback').textContent=error.message;}};
+ trashBox.append(trashTitle,trashStatus,trashList,trashRetentionWrap,trashSave,trashEmpty);
+ panes.general.append(trashBox);loadTrash();
  const note=document.createElement('p');note.textContent='Models are shared across projects. Select compatible models in Video, Images, Audio or Chat. Your project folders, saved media and conversations stay separate.';panes.general.append(note);
  for(const [engine,pane] of [['video','video'],['image','image'],['voice-design','audio'],['voice-read','audio'],['sound-effects','audio'],['writing','chat'],['vision','chat']]){const group=document.createElement('div');group.id='settingsEngine-'+engine;group.className='settings-engine';panes[pane].append(group);}
  if(behavior)panes.chat.append(behavior);if(activity)panes.activity.append(activity);
@@ -169,4 +206,4 @@ function renderOptionalImageModels(data){
  dfield.onchange=async()=>{try{await request('/api/settings/image-dit',{mode:dfield.value});$('settingsFeedback').textContent='DiT set to '+dfield.value+' for future image jobs.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;dfield.value=dit.persisted;}};
  section.append(dlabel,dfield,dnote);root.append(section);
 }
-if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,imageDitState,downloadProgress,formatBytes,formatEta,thermalText};
+if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,imageDitState,downloadProgress,formatBytes,formatEta,thermalText,trashText};

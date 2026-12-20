@@ -47,7 +47,14 @@ test('formatBytes/formatEta',()=>{
  assert.equal(formatBytes(1536),'1.50 KiB');assert.equal(formatEta(65),'1m 5s');assert.equal(formatEta(3700),'1h 1m');
 });
 
-const {thermalText}=require('./studio-settings-view.js');
+const {thermalText,trashText}=require('./studio-settings-view.js');
+test('trashText: empty, counts, retention wording',()=>{
+ assert.match(trashText([],{retention_days:30}),/Trash is empty/);
+ assert.match(trashText([],{retention_days:30}),/after 30 days/);
+ assert.match(trashText([{size:2048}],{retention_days:0}),/1 item in trash/);
+ assert.match(trashText([{size:2048}],{retention_days:0}),/auto-purge off/);
+ assert.match(trashText([{size:1},{size:2}],{retention_days:7}),/2 items in trash/);
+});
 test('thermalText: cooling, hot, off, unavailable',()=>{
  assert.match(thermalText({sensor_available:true,temp_c:86,power_w:199,cooling:true,resume_c:74,enabled:true}),/cooling to 74/);
  assert.match(thermalText({sensor_available:true,temp_c:79,enabled:true,warning:true,pause_c:83,resume_c:74}),/hot/);
