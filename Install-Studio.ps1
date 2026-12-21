@@ -1032,6 +1032,21 @@ if ($SkipVoice) {
     }
 }
 
+# >>> shortcut functions (extracted by freevideo-trial/Test-InstallerShortcut.ps1) >>>
+function Get-ShortcutAction([string]$ExistingTarget, [string]$Launcher) {
+    # Decides what to do with an existing 'FreeVideo Studio.lnk':
+    # 'create'   -- no shortcut exists yet.
+    # 'keep'     -- it already points at this install's launcher.
+    # 'retarget' -- it points at another (older) install: update THAT
+    #               shortcut in place. The pre-fix behaviour created a
+    #               second, awkwardly-named shortcut and left the stale
+    #               one pointing at the old clone (INSTALL_FIXLIST #7).
+    if (-not $ExistingTarget) { return 'create' }
+    if ($ExistingTarget.Trim().TrimEnd('\') -ieq $Launcher.Trim().TrimEnd('\')) { return 'keep' }
+    return 'retarget'
+}
+# <<< shortcut functions <<<
+
 # --- Desktop shortcut ------------------------------------------------------------
 if ($NoShortcut) {
     Write-Step 'Desktop shortcut skipped (-NoShortcut)'
@@ -1041,14 +1056,14 @@ if ($NoShortcut) {
     $desktop = [Environment]::GetFolderPath('Desktop')
     $linkPath = Join-Many @($desktop, 'FreeVideo Studio.lnk')
     if ($script:DryRun) {
-        Write-Info "[WhatIf] Would create shortcut $linkPath -> $launcher"
+        Write-Info "[WhatIf] Would create or retarget shortcut $linkPath -> $launcher"
     } else {
         $shell = New-Object -ComObject WScript.Shell
         $existingTarget = $null
         if (Test-File $linkPath) { $existingTarget = $shell.CreateShortcut($linkPath).TargetPath }
-        if ($existingTarget -and ($existingTarget -ine $launcher)) {
-            $linkPath = Join-Many @($desktop, 'FreeVideo Studio (AiMediaStudio).lnk')
-            Write-Warn "Existing 'FreeVideo Studio.lnk' points elsewhere ($existingTarget); leaving it and creating '$linkPath' instead."
+        switch (Get-ShortcutAction $existingTarget $launcher) {
+            'keep'     { Write-Info "Shortcut already points at this install: $linkPath" }
+            'retarget' { Write-Warn "Existing 'FreeVideo Studio.lnk' points elsewhere ($existingTarget); retargeting it to this install instead of creating a second shortcut. The old target is not deleted." }
         }
         $shortcut = $shell.CreateShortcut($linkPath)
         $shortcut.TargetPath = $launcher
