@@ -712,6 +712,23 @@ $env:FREEVIDEO_HOME = $RuntimeRoot
 $env:FREEVIDEO_BOOTSTRAP_ROOT = Join-Many @($ftData, 'bootstrap')
 $env:PYTHONPATH = Join-Many @($RepoRoot, 'freevideo-trial', 'FreeVideo')
 
+# >>> engine-verify functions (extracted by freevideo-trial/Test-InstallerEngineVerify.ps1) >>>
+function Test-UnifiedEnv([string]$Python) {
+    # True only when the unified engine env is actually usable: the
+    # interpreter exists, its pyvenv.cfg marker exists, and it can
+    # import the stack the env exists for (numpy + torch). FreeVideo
+    # setup has exited 0 with the env missing before
+    # (INSTALL_FIXLIST #6), so the installer's 'engine ready' claim
+    # is gated on this verification, never on the setup exit code
+    # alone. Never throws: import checks go through Test-PythonImport.
+    if (-not $Python -or -not (Test-Path -LiteralPath $Python -PathType Leaf)) { return $false }
+    $envDir = Split-Path (Split-Path $Python -Parent) -Parent
+    if (-not (Test-Path -LiteralPath (Join-Path $envDir 'pyvenv.cfg') -PathType Leaf)) { return $false }
+    if (-not (Test-PythonImport $Python 'numpy')) { return $false }
+    return (Test-PythonImport $Python 'torch')
+}
+# <<< engine-verify functions <<<
+
 # --- FreeVideo engine provisioning -------------------------------------------
 $UnifiedPython = Join-Many @($RuntimeRoot, 'envs', 'unified', 'Scripts', 'python.exe')
 if ($SkipEngine) {
@@ -730,10 +747,12 @@ if ($SkipEngine) {
     $code = Invoke-External 'powershell.exe' $setupArgs 'FreeVideo setup'
     if ($code -ne 0) {
         Write-Fail "FreeVideo setup exited $code. Fix the reported issue and re-run this installer; completed downloads are reused."
-    } elseif (-not $script:DryRun -and -not (Test-File $UnifiedPython)) {
-        Write-Fail "FreeVideo setup reported success but $UnifiedPython is missing."
+    } elseif ($script:DryRun) {
+        Write-Info 'FreeVideo engine setup reported success (dry run: env not verified).'
+    } elseif (Test-UnifiedEnv $UnifiedPython) {
+        Write-Info 'FreeVideo engine ready (verified: unified env present and imports numpy + torch).'
     } else {
-        Write-Info 'FreeVideo engine ready.'
+        Write-Fail "FreeVideo setup reported success but the unified env at $UnifiedPython is missing or unusable (interpreter, pyvenv.cfg, or numpy/torch import check failed). The engine is NOT installed: check the FreeVideo setup output above and re-run this installer."
     }
 }
 
