@@ -667,6 +667,24 @@ if ($SkipPdf) {
     if ($code -ne 0) { Write-Fail "PDF package install exited $code. PDF attachments will not work until this succeeds; re-run to retry." }
 }
 
+# --- LoRA training runtime (AI-Toolkit, pinned by commit) ----------------------
+# Idempotent: studio_training.py skips the download when its install stamp
+# matches the pinned commit, and verifies the archived zip against the
+# stamp on every run. Everything lands under media-workspaces\lora-training
+# (Studio data), never in the app tree or on the Windows drive.
+$trainingRoot = Join-Many @($Workspaces, 'lora-training')
+if (-not (Test-File $UnifiedPython)) {
+    Write-Step 'LoRA training runtime'
+    Write-Warn 'Unified Python env not present; AI-Toolkit not installed. Re-run without -SkipEngine.'
+} elseif (Test-File (Join-Many @($trainingRoot, 'toolkit', 'install-stamp.json'))) {
+    Write-Step 'LoRA training runtime already present (stamp found; backend verifies it)'
+} else {
+    Write-Step 'Installing LoRA training runtime (AI-Toolkit, pinned commit)'
+    $trainArgs = @((Join-Many @($RepoRoot, 'freevideo-trial', 'studio_training.py')), 'install', '--root', $trainingRoot)
+    $code = Invoke-External $UnifiedPython $trainArgs 'install AI-Toolkit training runtime'
+    if ($code -ne 0) { Write-Fail "AI-Toolkit install exited $code. LoRA training stays unavailable until this succeeds; re-run to retry." }
+}
+
 # --- Voice runtime (honest gap) -------------------------------------------------
 Write-Step 'Checking voice runtime'
 $voicePython = Join-Many @($MediaRuntime, 'voice', '.venv', 'Scripts', 'python.exe')

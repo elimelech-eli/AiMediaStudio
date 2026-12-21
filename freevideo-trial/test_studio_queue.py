@@ -34,6 +34,24 @@ class QueueTests(unittest.TestCase):
   self.queue.doc['jobs']=[];self.queue.save();recovered=JobQueue(self.hub)
   self.assertTrue(recovered.state()['paused']);self.assertEqual(recovered.doc['jobs'][0]['status'],'interrupted');self.assertEqual(recovered.doc['jobs'][0]['id'],a['id'])
 
+
+ def test_training_engine_validates_dispatches_and_cancels(self):
+  calls=[]
+  self.queue.training=SimpleNamespace(start=lambda row,settings,file:calls.append(('start',row['id'],settings,file)),
+   cancel=lambda id:calls.append(('cancel',id)))
+  row=self.queue.enqueue(self.w,'training',dict(dataset='nyxie',trigger='nyxieprime',smoke=True))
+  self.assertEqual(row['settings']['steps'],20);self.assertEqual(row['settings']['full_steps'],1500)
+  self.assertIn('smoke test',row['settings']['prompt'])
+  with self.assertRaisesRegex(ValueError,'Trigger word'):
+   self.queue.enqueue(self.w,'training',dict(dataset='nyxie',trigger='1bad'))
+  self.queue.tick();self.assertEqual(calls[0][0],'start');self.assertEqual(calls[0][2]['dataset'],'nyxie')
+  # The fake worker left the job file queued; simulate the service running it.
+  atomic(self.queue.file(self.queue.doc['jobs'][0]),dict(id=row['id'],status='running',settings=self.queue.doc['jobs'][0]['settings']))
+  self.queue.doc['jobs'][0]['status']='running'
+  self.queue.action(dict(action='cancel',id=row['id']));self.assertEqual(calls[-1],('cancel',row['id']))
+  with self.assertRaisesRegex(ValueError,'cannot checkpoint-pause'):
+   self.queue.action(dict(action='pause',id=row['id']))
+
  def test_gpu_admission_accepts_null_model_memory(self):
   from unittest.mock import patch
   with patch('studio_queue.subprocess.run',return_value=SimpleNamespace(stdout='12000, 2000, 0')):

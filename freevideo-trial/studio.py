@@ -85,9 +85,9 @@ if REMOTE_ENABLE:
 # Eli 2026-12-19: full remote capability. Every GET route Studio serves
 # is remote, behind bearer token + tailnet IP allowlist + rate limit.
 # '/' is served with the local mutation token redacted (see workspace_GET).
-REMOTE_GET_PATHS={'/','/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional','/api/logs','/api/tree','/api/settings','/api/settings/instructions','/api/chat/runtime','/api/chat/state','/api/health','/api/settings/thermal',
+REMOTE_GET_PATHS={'/','/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional','/api/logs','/api/tree','/api/settings','/api/settings/instructions','/api/chat/runtime','/api/chat/state','/api/health','/api/settings/thermal','/api/training','/studio-training.js',
 '/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js'}
-REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/','/project-export/')
+REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/','/project-export/','/training-sample/')
 # Join/frame (video stitching / last-frame export) are remote by default at
 # Eli's direction (2026-12-19), no opt-in flag; bearer token, tailnet IP
 # allowlist and workspace pinning still apply unchanged. Cancels stop
@@ -98,7 +98,7 @@ REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/',
 # archive/purge/snapshot/branch), assets, delete, chat/writing, queue and
 # operations. Sole exception: /api/folder (os.startfile opens Explorer on
 # Eli's PC -- an OS shell action, not a Studio capability; stays local).
-REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/generate','/api/image/generate','/api/voice/start','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voices/action','/api/join','/api/frame','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}
+REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/generate','/api/image/generate','/api/voice/start','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voices/action','/api/join','/api/frame','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
 _remote_failures={}
 _remote_failures_lock=threading.Lock()
@@ -802,14 +802,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host():
             return self.json({'error':'Invalid host'},403)
         path=urlparse(self.path).path
-        if path in ('/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js'):
+        if path in ('/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js','/studio-training.js'):
             data=(ROOT/path[1:]).read_bytes();self.send_response(200);self.send_header('Content-Type','text/css; charset=utf-8' if path.endswith('.css') else 'text/javascript; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.end_headers();return self.wfile.write(data)
         if path=='/api/logs':
             return self.json(LOG.view(getattr(self.server,'hub',None).store if getattr(self.server,'hub',None) else None,parse_qs(urlparse(self.path).query).get('source',['events'])[0]))
         if path=='/api/job/status':
             kind=parse_qs(urlparse(self.path).query).get('kind',[''])[0];id=parse_qs(urlparse(self.path).query).get('id',[''])[0]
             if not re.fullmatch(r'[0-9a-f]{32}|[0-9]{8}-[0-9]{6}-[0-9a-f]{8}',id):raise ValueError('Invalid job ID')
-            root={'image':image_jobs_root(),'video':jobs_root(),'voice':self.studio.voice.jobs}.get(kind)
+            root={'image':image_jobs_root(),'video':jobs_root(),'voice':self.studio.voice.jobs,'training':Path(self.studio.directory)/'lora-training'}.get(kind)
             if root is None:raise ValueError('Invalid job kind')
             cached=getattr(self.studio,'image_states',{}).get(id) if kind=='image' else None
             return self.json(cached if cached and cached.get('persistence_error') else json.loads((root/id/'job.json').read_text(encoding='utf-8')))
@@ -828,6 +828,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({'chat':hub.conversations.instance(self.studio.workspace_id,id).state() if id else {'messages':[],'busy':False},'active':hub.active()})
         if path=='/api/settings':return self.json(self.server.hub.models.info())
         if path=='/api/settings/thermal':return self.json({'thermal':self.server.hub.queue.thermal.refresh()})
+        if path=='/api/training':
+            hub=self.server.hub
+            return self.json({'training':hub.training.status(),'queue':hub.queue.state()})
         if path=='/api/trash':
             from studio_trash import get_settings as trash_settings,list_items as trash_items
             return self.json({'trash':trash_items(DATA),'settings':trash_settings(DATA)})
@@ -848,6 +851,15 @@ class Handler(BaseHTTPRequestHandler):
                 from workspace_archive import restore_assets
                 restore_assets(hub.store,hub.portable.exports,w,path.split('/')[-1])
             row,file=hub.store.asset(w,path.split('/')[-1])
+            import mimetypes
+            return self.send_file(file,mimetypes.guess_type(str(file))[0] or 'application/octet-stream')
+        if path.startswith('/training-sample/'):
+            parts=path.split('/',3)
+            if len(parts)<4 or not re.fullmatch(r'[0-9a-f]{32}',parts[2]):raise ValueError('Invalid training sample')
+            from workspace_store import contained
+            base=Path(self.studio.directory)/'lora-training'/parts[2]/'output'
+            file=contained(base,base/parts[3])
+            if not file.is_file():return self.json({'error':'Sample not found'},404)
             import mimetypes
             return self.send_file(file,mimetypes.guess_type(str(file))[0] or 'application/octet-stream')
         if path=='/api/health':
@@ -1101,6 +1113,14 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/trash/settings':
                 from studio_trash import update_settings as update_trash_settings
                 return self.json({'settings':update_trash_settings(DATA,value)})
+            if hub and path=='/api/training/start':
+                return self.json(hub.queue.enqueue(self.studio.workspace_id,'training',value),202)
+            if hub and path=='/api/training/install':
+                from studio_training import install_toolkit
+                return self.json({'toolkit':install_toolkit(hub.training.root)})
+            if hub and path=='/api/training/promote':
+                from studio_training import promote
+                return self.json({'lora':promote(hub.training.root,value.get('checkpoint',''),value.get('name'))})
             if hub and path in ('/api/generate','/api/image/generate','/api/voice/start','/api/chat/send'):
                 engine={'/api/generate':'video','/api/image/generate':'image','/api/voice/start':'voice','/api/chat/send':'chat'}[path]
                 value=hub.capture(self.studio.workspace_id,engine,value)
