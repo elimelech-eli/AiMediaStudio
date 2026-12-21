@@ -30,6 +30,9 @@ SILENCE_MAX_DB = -50.0
 _FIELDS = ('duration_seconds', 'has_audio', 'audio_silent',
            'width', 'height', 'file_size_bytes')
 
+# Suffixes the audit gate (studio_audit) runs on: still images only.
+_IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+
 
 def empty_media():
     return {name: None for name in _FIELDS}
@@ -95,14 +98,27 @@ def _silence(ffmpeg, path, runner):
     return float(match[1]) <= SILENCE_MAX_DB if match else None
 
 
-def probe_media(path, ffmpeg=None, runner=None):
-    """Probe one media file. Never raises; unknown fields stay None."""
+def probe_media(path, ffmpeg=None, runner=None, audit=True):
+    """Probe one media file. Never raises; unknown fields stay None.
+
+    Still images additionally get ``media['audit']`` from the local
+    audit gate (studio_audit) unless audit=False: detector flags for
+    face/person/hand/limb counts, stored with the rest of the media
+    metadata. The gate flags only and never fails a job; see
+    studio_audit's docstring for the report shape and its limits.
+    """
     media = empty_media()
     try:
         target = Path(path)
         if not target.is_file():
             return media
         media['file_size_bytes'] = target.stat().st_size
+        if audit and target.suffix.lower() in _IMAGE_SUFFIXES:
+            try:
+                from studio_audit import audit_image
+                media['audit'] = audit_image(target)
+            except Exception:
+                pass
         ffmpeg = Path(ffmpeg) if ffmpeg is not None else find_ffmpeg()
         if ffmpeg is None or not Path(ffmpeg).is_file():
             return media

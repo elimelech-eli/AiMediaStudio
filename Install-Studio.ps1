@@ -685,6 +685,28 @@ if (-not (Test-File $UnifiedPython)) {
     if ($code -ne 0) { Write-Fail "AI-Toolkit install exited $code. LoRA training stays unavailable until this succeeds; re-run to retry." }
 }
 
+# --- Audit gate detector (optional, non-fatal) ----------------------------------
+# studio_audit.py flags multi-face / extra-hand anatomy in generated
+# images. Its base detector is OpenCV (Haar face count); the gate
+# degrades to "unavailable" without it, so a failed install only warns.
+$auditHave = $false
+if (Test-File $UnifiedPython) {
+    & $UnifiedPython -c "import cv2" 2>$null
+    $auditHave = ($LASTEXITCODE -eq 0)
+}
+if (-not (Test-File $UnifiedPython)) {
+    Write-Step 'Audit gate detector'
+    Write-Warn 'Unified Python env not present; OpenCV not installed. The audit gate will report unavailable. Re-run without -SkipEngine.'
+} elseif ($auditHave) {
+    Write-Step 'Audit gate detector already present (cv2 importable)'
+} else {
+    Write-Step 'Installing audit gate detector (pinned requirements-audit.txt)'
+    $auditArgs = @('-m', 'pip', 'install', '--disable-pip-version-check',
+                   '-r', (Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-audit.txt')))
+    $code = Invoke-External $UnifiedPython $auditArgs 'pip install audit gate detector'
+    if ($code -ne 0) { Write-Warn "Audit gate detector install exited $code. The audit gate will report unavailable until this succeeds; re-run to retry." }
+}
+
 # --- Voice runtime (honest gap) -------------------------------------------------
 Write-Step 'Checking voice runtime'
 $voicePython = Join-Many @($MediaRuntime, 'voice', '.venv', 'Scripts', 'python.exe')
