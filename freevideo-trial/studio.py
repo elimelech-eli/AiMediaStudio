@@ -823,6 +823,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({'chat':hub.conversations.instance(self.studio.workspace_id,id).state() if id else {'messages':[],'busy':False},'active':hub.active()})
         if path=='/api/settings':return self.json(self.server.hub.models.info())
         if path=='/api/settings/thermal':return self.json({'thermal':self.server.hub.queue.thermal.refresh()})
+        if path=='/api/trash':
+            from studio_trash import get_settings as trash_settings,list_items as trash_items
+            return self.json({'trash':trash_items(DATA),'settings':trash_settings(DATA)})
         if path=='/api/settings/models/optional':
             models=self.server.hub.models
             return self.json({'image_optional':models.image_optional(),'image_te':models.image_te(),'image_dit':models.image_dit(),'download':dict(models.download) if models.download else None})
@@ -1084,6 +1087,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(info)
             if hub and path=='/api/settings/thermal':
                 return self.json({'thermal':hub.queue.thermal.update_settings(value)})
+            if path=='/api/trash/restore':
+                from studio_trash import restore_item
+                return self.json(restore_item(DATA,value.get('id')))
+            if path=='/api/trash/purge':
+                from studio_trash import purge_all,purge_item
+                return self.json(purge_all(DATA) if value.get('all') else purge_item(DATA,value.get('id')))
+            if path=='/api/trash/settings':
+                from studio_trash import update_settings as update_trash_settings
+                return self.json({'settings':update_trash_settings(DATA,value)})
             if hub and path in ('/api/generate','/api/image/generate','/api/voice/start','/api/chat/send'):
                 engine={'/api/generate':'video','/api/image/generate':'image','/api/voice/start':'voice','/api/chat/send':'chat'}[path]
                 value=hub.capture(self.studio.workspace_id,engine,value)
@@ -1167,7 +1179,7 @@ class Handler(BaseHTTPRequestHandler):
                 for item in matches:hub.mutate_asset(w,{'action':'trash','id':item['id']})
                 jobfile=(jobs_root() if engine=='video' else self.studio.voice.jobs)/value['id']/'job.json'
                 row=json.loads(jobfile.read_text(encoding='utf-8'));row['hidden']=True;write_json(jobfile,row)
-                return self.json({'ok':True,'trashed':len(matches)})
+                return self.json({'ok':True,'trashed':True,'trashed_count':len(matches)})
             if path=='/api/delete':
                 with self.studio.lock:
                     st=self.studio
@@ -1176,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
                     kind=value.get('kind')
                     if kind not in ('video','audio'):raise ValueError('Choose video or audio')
                     with st.voice.lock:
-                        return self.json(delete_job(jobs_root() if kind=='video' else st.voice.jobs,value.get('id')))
+                        return self.json(delete_job(jobs_root() if kind=='video' else st.voice.jobs,value.get('id'),trash_root=DATA))
             if path=='/api/chat/send':
                 with self.studio.lock:
                     st=self.studio
