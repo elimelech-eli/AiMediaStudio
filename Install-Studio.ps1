@@ -705,7 +705,6 @@ if ($script:DryRun) {
         if ($current) { Copy-Item -LiteralPath $envPath -Destination "$envPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
         [IO.File]::WriteAllText($envPath, $envText, (New-Object Text.UTF8Encoding($false)))
         Write-Info "Wrote $envPath (previous version backed up alongside if it differed)."
-        Write-Warn 'env.ps1 is currently tracked by git, so this shows as a local modification. TODO(repo): gitignore freevideo-trial/env.ps1 and studio.local.json. Update-Studio.ps1 already excludes both from its dirty-tree check.'
     } else { Write-Info 'env.ps1 already up to date.' }
 }
 # Apply to this process so child provisioning sees the same environment.
