@@ -1,0 +1,5 @@
+# Audit gate detector (PR #20): face counting for studio_audit.py.
+# opencv-python-headless ships the Haar cascades in-package and
+# installs cleanly on Windows; MediaPipe stays an optional manual
+# enhancer (hands/pose) because its numpy pin can fight the engine env.
+opencv-python-headless==4.10.0.84

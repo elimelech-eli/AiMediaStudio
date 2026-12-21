@@ -30,6 +30,9 @@ SILENCE_MAX_DB = -50.0
 _FIELDS = ('duration_seconds', 'has_audio', 'audio_silent',
            'width', 'height', 'file_size_bytes')
 
+# Suffixes the audit gate (studio_audit) runs on: still images only.
+_IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+
 
 def empty_media():
     return {name: None for name in _FIELDS}
@@ -95,14 +98,29 @@ def _silence(ffmpeg, path, runner):
     return float(match[1]) <= SILENCE_MAX_DB if match else None
 
 
-def probe_media(path, ffmpeg=None, runner=None):
-    """Probe one media file. Never raises; unknown fields stay None."""
+def probe_media(path, ffmpeg=None, runner=None, audit=True,
+                identity_profile=None):
+    """Probe one media file. Never raises; unknown fields stay None.
+
+    Still images additionally get ``media['audit']`` from the local
+    audit gate (studio_audit) unless audit=False: detector flags for
+    face/person/hand/limb counts, stored with the rest of the media
+    metadata. The gate flags only and never fails a job; see
+    studio_audit's docstring for the report shape and its limits.
+    """
     media = empty_media()
     try:
         target = Path(path)
         if not target.is_file():
             return media
         media['file_size_bytes'] = target.stat().st_size
+        if audit and target.suffix.lower() in _IMAGE_SUFFIXES:
+            try:
+                from studio_audit import audit_image
+                media['audit'] = audit_image(
+                    target, intended_profile=identity_profile)
+            except Exception:
+                pass
         ffmpeg = Path(ffmpeg) if ffmpeg is not None else find_ffmpeg()
         if ffmpeg is None or not Path(ffmpeg).is_file():
             return media
@@ -138,7 +156,18 @@ def job_output(folder, row, workspace=None):
 def media_for_job(folder, row, workspace=None, **probe_kwargs):
     """Probed media dict for a job's output, or None when no output."""
     output = job_output(folder, row, workspace)
-    return probe_media(output, **probe_kwargs) if output else None
+    if output is None:
+        return None
+    if 'identity_profile' not in probe_kwargs:
+        # A job may name the character it meant to depict (dataset
+        # jobs do) via settings; the identity gate scores against it.
+        settings = row.get('settings') or {}
+        intended = (row.get('identity_profile')
+                    or settings.get('identity_profile')
+                    or settings.get('character_profile'))
+        if intended:
+            probe_kwargs['identity_profile'] = intended
+    return probe_media(output, **probe_kwargs)
 
 
 def attach_media(row, folder, workspace=None, **probe_kwargs):
