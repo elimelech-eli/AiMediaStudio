@@ -19,7 +19,7 @@ class StudioHub:
   self.instructions=Instructions(self.store)
   from studio_queue import JobQueue
   self.queue=JobQueue(self)
-  if not (self.store.root/'migration.json').exists() or (not allow_migrating and json.loads((self.store.root/'migration.json').read_text(encoding='utf-8')).get('state')!='complete'):raise ValueError('Run maintenance/migrate_workspaces.py while Studio is idle before starting the upgraded backend')
+  if not (self.store.root/'migration.json').exists() or (not allow_migrating and json.loads((self.store.root/'migration.json').read_text(encoding='utf-8')).get('state')!='complete'):raise ValueError(f'Run maintenance/migrate_workspaces.py while Studio is idle before starting the upgraded backend (workspaces root: {self.store.root}; expected state file: {self.store.root/"migration.json"})')
  @contextmanager
  def admission(self,path,workspace=None):
   uploading=path in ('/api/upload','/api/assets/upload','/api/chat/upload')
