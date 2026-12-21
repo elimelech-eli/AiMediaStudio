@@ -31,6 +31,68 @@ function optionalModelRows(data,now=Date.now()){
    canDownload:!row.installed&&!active&&!!row.sha256};
  });
 }
+/* Model downloads must never fail silently (fix list #9). The old click
+   path gated dispatch on native confirm() — which embedded webviews can
+   suppress, killing the click before it dispatched — and routed every
+   failure to a transient page-text element, so a dead click left zero
+   trace in the Activity log while the API routes worked fine. The flow
+   below confirms in-page and reports EVERY outcome (declined, started,
+   plan/confirm/request failure, terminal download state) to
+   /api/logs/client via StudioDiagnostics. */
+function reportModelDownload(message,details){
+ try{window.StudioDiagnostics?.report(message,details||'');}catch{}
+}
+function studioConfirmDownload(message){
+ return new Promise((resolve,reject)=>{
+  let dialog=document.getElementById('studioDownloadConfirm');
+  if(!dialog){
+   dialog=document.createElement('dialog');dialog.id='studioDownloadConfirm';
+   const text=document.createElement('p');text.id='studioDownloadConfirmText';
+   const actions=document.createElement('div');actions.className='actions';
+   const yes=document.createElement('button');yes.type='button';yes.id='studioDownloadConfirmYes';yes.className='primary';yes.textContent='Download';
+   const no=document.createElement('button');no.type='button';no.id='studioDownloadConfirmNo';no.textContent='Cancel';
+   actions.append(yes,no);dialog.append(text,actions);document.body.append(dialog);
+  }
+  if(typeof dialog.showModal!=='function'){reject(Error('In-page confirmation is unavailable in this window.'));return;}
+  document.getElementById('studioDownloadConfirmText').textContent=message;
+  const yes=document.getElementById('studioDownloadConfirmYes'),no=document.getElementById('studioDownloadConfirmNo');
+  const done=value=>{yes.onclick=no.onclick=null;dialog.onclose=null;resolve(value);};
+  yes.onclick=()=>{dialog.close();done(true);};
+  no.onclick=()=>{dialog.close();done(false);};
+  dialog.onclose=()=>done(false);
+  dialog.showModal();
+ });
+}
+async function runModelDownloadFlow(plan,deps){
+ const report=(m,d)=>{try{deps.report&&deps.report(m,d||'');}catch{}};
+ let approved=false;
+ try{approved=await deps.confirmDownload(plan);}
+ catch(error){report('Model download confirmation failed: '+plan.name,error?.stack||String(error));return {started:false,reason:'confirm-failed',error};}
+ if(!approved){report('Model download declined: '+plan.name,formatBytes(plan.bytes||0)+' · '+(plan.license||''));return {started:false,reason:'declined'};}
+ try{
+  await deps.startDownload();
+  report('Model download started: '+plan.name,formatBytes(plan.bytes||0)+' · '+(plan.license||''));
+  return {started:true};
+ }catch(error){
+  report('Model download failed to start: '+plan.name,error?.stack||String(error));
+  return {started:false,reason:'request-failed',error};
+ }
+}
+/* Terminal-state transitions of the shared download slot, reported once
+   per download attempt (keyed by id + start time) so completions and
+   failures land in the Activity log even if nobody is watching the
+   Settings pane when they happen. */
+const downloadLogSeen={};
+function downloadTransitionEvents(download){
+ if(!download||!download.id)return [];
+ const key=download.id+'@'+(download.started||''),prev=downloadLogSeen[key];
+ downloadLogSeen[key]=download.state;
+ if(prev===download.state)return [];
+ if(download.state==='complete')return [{message:'Model download complete: '+download.id,details:''}];
+ if(download.state==='failed')return [{message:'Model download failed: '+download.id,details:String(download.error||'')}];
+ if(download.state==='cancelled')return [{message:'Model download cancelled: '+download.id,details:''}];
+ return [];
+}
 function imageTeState(data){const te=data?.image_te||{};return {mode:te.mode||'stock',persisted:te.persisted||'stock',envOverride:te.env_override||null};}
 function imageDitState(data){const d=data?.image_dit||{};return {mode:d.mode||'turbo',persisted:d.persisted||'turbo',envOverride:d.env_override||null};}
 function thermalText(thermal){
@@ -64,7 +126,7 @@ function renderGroupedModels(data){
    function paint(){const model=current();info.textContent=model?(model.installed?'Installed locally':'Available to download')+' · '+model.license:'';use.textContent=model?.selected?'Selected':model?.installed?'Use model':'Download model';use.disabled=!model||model.selected;remove.hidden=!model?.installed||model.selected||model.managed||['hermes-q4','voice-base-06','voice-design-17'].includes(model.id);importLabel.hidden=!model||model.installed||model.engine!=='writing';}
    field.onchange=paint;
    const run=async action=>{use.disabled=true;try{await action();await refresh();}catch(error){$('settingsFeedback').textContent=error.message;}finally{paint();}};
-   use.onclick=()=>run(async()=>{const model=current();if(model.installed)await request('/api/settings/models/select',{id:model.id});else{const plan=await request('/api/settings/models/plan',{id:model.id});if(!confirm('Download '+plan.name+' ('+(plan.bytes/1024**3).toFixed(2)+' GiB)? License: '+plan.license))return;await request('/api/settings/models/download',{id:model.id});}$('settingsFeedback').textContent=model.installed?'Model selected for future jobs.':'Download started.';});
+   use.onclick=()=>run(async()=>{const model=current();if(model.installed){await request('/api/settings/models/select',{id:model.id});$('settingsFeedback').textContent='Model selected for future jobs.';return;}let plan;try{plan=await request('/api/settings/models/plan',{id:model.id});}catch(error){reportModelDownload('Model download plan failed: '+model.name,error?.stack||String(error));throw error;}const result=await runModelDownloadFlow(plan,{confirmDownload:p=>studioConfirmDownload('Download '+p.name+' ('+(p.bytes/1024**3).toFixed(2)+' GiB)? License: '+p.license),startDownload:()=>request('/api/settings/models/download',{id:model.id}),report:reportModelDownload});if(result.started)$('settingsFeedback').textContent='Download started.';else if(result.reason==='declined')$('settingsFeedback').textContent='Download cancelled.';else throw result.error;});
    remove.onclick=()=>run(async()=>{const model=current();if(confirm('Remove downloaded '+model.name+'? Existing media stays.'))await request('/api/settings/models/remove',{id:model.id});});
    upload.onchange=()=>run(async()=>{const file=upload.files[0],model=current();if(!file)return;const plan=await request('/api/settings/models/plan',{id:model.id});$('settingsFeedback').textContent='Uploading model for checksum verification…';const response=await fetch('/api/assets/upload',{method:'POST',headers:{'X-Studio-Token':token,'X-Media-Kind':'model','X-File-Extension':'.gguf'},body:file});const result=await response.json();if(!response.ok)throw Error(result.error);await request('/api/settings/models/import',{id:model.id,upload:result.id});});
    actions.append(use,remove);root.append(heading,label,field,info,actions,importLabel);paint();
@@ -166,6 +228,7 @@ function updateOptionalProgress(data){
  }
 }
 function pollOptionalDownload(data){
+ for(const event of downloadTransitionEvents(data?.download))reportModelDownload(event.message,event.details);
  const active=data?.download?.state==='downloading';
  if(active&&!optionalPollTimer){optionalPollTimer=setInterval(async()=>{if(optionalPollBusy||typeof refresh!=='function')return;optionalPollBusy=true;try{await refresh();}catch{}finally{optionalPollBusy=false;}},1000);}
  if(!active&&optionalPollTimer){clearInterval(optionalPollTimer);optionalPollTimer=null;}
@@ -187,7 +250,7 @@ function renderOptionalImageModels(data){
   const button=document.createElement('button');button.type='button';button.className='primary';optionalProgressEls[row.id].button=button;
   button.textContent=row.installed?'Installed':row.active?'Downloading…':row.status==='partial'?'Resume download':'Download';
   button.disabled=!row.canDownload;button.setAttribute('aria-label','Download '+row.name);
-  button.onclick=async()=>{button.disabled=true;try{if(!confirm('Download '+row.name+' ('+(row.bytes/1024**3).toFixed(2)+' GiB)? License: '+row.license))return;await request('/api/settings/models/optional-download',{id:row.id});$('settingsFeedback').textContent='Download started.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;}finally{button.disabled=!row.canDownload;}};
+  button.onclick=async()=>{button.disabled=true;try{const result=await runModelDownloadFlow(row,{confirmDownload:p=>studioConfirmDownload('Download '+p.name+' ('+(p.bytes/1024**3).toFixed(2)+' GiB)? License: '+p.license),startDownload:()=>request('/api/settings/models/optional-download',{id:row.id}),report:reportModelDownload});if(result.started){$('settingsFeedback').textContent='Download started.';await refresh();}else if(result.reason==='declined')$('settingsFeedback').textContent='Download cancelled.';else $('settingsFeedback').textContent=result.error.message;}catch(error){reportModelDownload('Model download failed to start: '+row.name,error?.stack||String(error));$('settingsFeedback').textContent=error.message;}finally{button.disabled=!row.canDownload;}};
   box.append(name,info,desc,bar,progressText,button);section.append(box);
  }
  const label=document.createElement('label');label.textContent='Text encoder';const field=document.createElement('select');field.id='settingsImageTe';label.htmlFor=field.id;
@@ -206,4 +269,4 @@ function renderOptionalImageModels(data){
  dfield.onchange=async()=>{try{await request('/api/settings/image-dit',{mode:dfield.value});$('settingsFeedback').textContent='DiT set to '+dfield.value+' for future image jobs.';await refresh();}catch(error){$('settingsFeedback').textContent=error.message;dfield.value=dit.persisted;}};
  section.append(dlabel,dfield,dnote);root.append(section);
 }
-if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,imageDitState,downloadProgress,formatBytes,formatEta,thermalText,trashText};
+if(typeof module!=='undefined')module.exports={optionalModelRows,imageTeState,imageDitState,downloadProgress,formatBytes,formatEta,thermalText,trashText,runModelDownloadFlow,downloadTransitionEvents,reportModelDownload};
