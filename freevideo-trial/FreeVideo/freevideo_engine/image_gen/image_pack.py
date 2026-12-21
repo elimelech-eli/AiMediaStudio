@@ -37,6 +37,13 @@ GENERATION_PROBE_COST_FACTOR = 4
 SPEED_WINDOW_SECONDS = 10.
 STATUS_INTERVAL_SECONDS = .25
 OFFLINE_TRANSFER_REASONS = frozenset(('curl-5', 'curl-6', 'curl-7'))
+# Component vocabulary of the image catalog. Required rows are the Qwen pack
+# proper; optional rows may additionally name the Chroma refine family, whose
+# parts are not Qwen components. A fresh install validates the shipped
+# catalog before the engine env exists, so an optional component missing
+# here kills setup outright (the Chroma rows once died as invalid_catalog).
+REQUIRED_COMPONENTS = ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor', 'lora')
+OPTIONAL_COMPONENTS = REQUIRED_COMPONENTS + ('chroma_dit', 'chroma_te', 'chroma_vae')
 
 
 class PackError(Exception):
@@ -134,7 +141,7 @@ def validate_catalog(spec):
             _relative(row['file'])
             if (type(row['bytes']) is not int or row['bytes'] <= 0
                     or not re.fullmatch('[0-9a-f]{64}', row['sha256'])
-                    or row['component'] not in ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor', 'lora')):
+                    or row['component'] not in REQUIRED_COMPONENTS):
                 raise PackError('invalid_catalog')
             ids = [s['id'] for s in row['sources']]
             if (len(set(ids)) != len(ids) or not {'official', 'modelscope'} <= set(ids)
@@ -158,7 +165,7 @@ def validate_catalog(spec):
             _relative(row['file'])
             if (type(row['bytes']) is not int or row['bytes'] <= 0
                     or not (row['sha256'] is None or re.fullmatch('[0-9a-f]{64}', row['sha256']))
-                    or row['component'] not in ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor', 'lora')
+                    or row['component'] not in OPTIONAL_COMPONENTS
                     or row.get('community') is not True
                     or [s['id'] for s in row['sources']] != ['community']):
                 raise PackError('invalid_catalog')
