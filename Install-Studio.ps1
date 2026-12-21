@@ -292,22 +292,27 @@ function Resolve-PythonInterpreter {
 
 # >>> library-separation functions (extracted by freevideo-trial/Test-InstallerLibrarySeparation.ps1) >>>
 function Get-ConflatedLayout([string]$DataRoot, [string]$LibraryRoot) {
-    # The engine trees found under a CONFLATED root, or $null when the
-    # layout is not conflated. Conflated (INSTALL_FIXLIST #11) means:
+    # The engine trees found under a CONFLATED root, or NOTHING AT
+    # ALL when the layout is not conflated. Never `return $null`
+    # here: the caller collects the result with @(...), and @($null)
+    # has Count 1 -- a phantom one-element list that sent the
+    # post-migration re-run into the move loop with a null tree and
+    # crashed it in [IO.Path]::Combine (INSTALL_FIXLIST #12).
+    # Conflated (INSTALL_FIXLIST #11) means:
     # the data root IS the library root, library markers (library.db
     # or library\) live there, and at least one engine tree lives
     # there too -- one folder acting as both engine room and media
     # archive, so a library rescan walks the whole workshop.
-    if (-not $DataRoot -or -not $LibraryRoot) { return $null }
-    if ($DataRoot.TrimEnd('\') -ine $LibraryRoot.TrimEnd('\')) { return $null }
+    if (-not $DataRoot -or -not $LibraryRoot) { return }
+    if ($DataRoot.TrimEnd('\') -ine $LibraryRoot.TrimEnd('\')) { return }
     $hasLibrary = (Test-Path -LiteralPath (Join-Many @($DataRoot, 'library.db')) -PathType Leaf) -or
                   (Test-Path -LiteralPath (Join-Many @($DataRoot, 'library')) -PathType Container)
-    if (-not $hasLibrary) { return $null }
+    if (-not $hasLibrary) { return }
     $trees = @()
     foreach ($name in @('freevideo-trial', 'media-runtime', 'media-workspaces', 'conversation-engine', 'downloads')) {
         if (Test-Path -LiteralPath (Join-Many @($DataRoot, $name)) -PathType Container) { $trees += $name }
     }
-    if ($trees.Count -eq 0) { return $null }
+    if ($trees.Count -eq 0) { return }
     return $trees
 }
 
@@ -567,6 +572,10 @@ if (-not $script:DataRootGiven -and -not $LegacyLayout) {
             New-Dir $newDataRoot
             $moveFailed = $false
             foreach ($tree in $conflatedTrees) {
+                # Defense in depth (item #12): an empty detection
+                # entry means "nothing to migrate" -- never let one
+                # reach [IO.Path]::Combine.
+                if ([string]::IsNullOrWhiteSpace($tree)) { continue }
                 $src = Join-Many @($DataRoot, $tree)
                 $dst = Join-Many @($newDataRoot, $tree)
                 if (Test-Path -LiteralPath $dst) {
