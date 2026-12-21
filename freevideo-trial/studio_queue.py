@@ -3,7 +3,7 @@ import json,threading,time,uuid,subprocess
 from workspace_store import atomic
 from studio_thermal import Governor
 
-PATHS={'video':'jobs','image':'image-jobs','voice':'voices/jobs'}
+PATHS={'video':'jobs','image':'image-jobs','voice':'voices/jobs','training':'lora-training'}
 TERMINAL={'paused','completed','failed','cancelled','canceled','interrupted'}
 class JobQueue:
  def __init__(self,hub):
@@ -11,6 +11,10 @@ class JobQueue:
   from studio_diagnostics import LOG
   self.thermal=Governor(hub.store.root/'thermal.json',log=lambda level,component,message:LOG.record(level,component,message))
   self.thermal_job=None;self.thermal_since=None;self.thermal_pause_failed=None
+  from studio_training import TrainingService
+  self.training=TrainingService(hub.store.root/'lora-training',thermal=self.thermal,log=lambda level,component,message,**kw:LOG.record(level,component,message,workspace=kw.get('workspace'),job=kw.get('job')))
+  try:hub.training=self.training
+  except Exception:pass
   self.doc=json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {'revision':0,'jobs':[]}
   for row in self.doc['jobs']:
    if row['status'] in ('running','cancelling','pausing'):
@@ -42,6 +46,11 @@ class JobQueue:
   doc=self.hub.store.get(w)
   if doc.get('archived') or doc.get('deleted'):raise ValueError('Restore the project first')
   if w in self.hub.store.operation_pins:raise ValueError('Wait for the project file operation')
+  if engine=='training':
+   from studio_training import validate_params
+   value=dict(validate_params(value,smoke=bool(value.get('smoke'))))
+   value['prompt']='LoRA training · '+value['trigger']+(' · smoke test' if value['smoke'] else '')
+   value['model_spec']={'name':'AI-Toolkit · Qwen Image 2.1 LoRA','gpu_mib':7168}
   prompt=value.get('text' if engine=='voice' else 'prompt')
   if not isinstance(prompt,str) or not prompt.strip():raise ValueError('Enter a prompt or script')
   with self.hub.gate,self.lock,self.hub.store.lock:
@@ -63,6 +72,7 @@ class JobQueue:
    row=next((j for j in self.doc['jobs'] if j['id']==value.get('id')),None)
    if not row:raise ValueError('Queue job not found')
    if action=='pause':
+    if row['engine']=='training':raise ValueError('Training cannot checkpoint-pause; it suspends automatically for GPU heat, or cancel it')
     if row['status']!='running':raise ValueError('Only a running generation can pause')
     actual=json.loads(self.file(row).read_text(encoding='utf-8'))
     if actual.get('status')!='running':raise ValueError('Job changed; refresh before pausing')
@@ -93,7 +103,10 @@ class JobQueue:
    if was_thermal:self.thermal_job=None;self.thermal_since=None;self.doc['paused']=False
    if row['status'] in ('queued','paused'):row.update(status='cancelled',finished=time.time());self.write_job(row);self.save()
    elif row['status'] in ('running','pausing'):
-    st=self.hub.studio(row['workspace']);{'video':st.cancel,'image':st.cancel_image,'voice':st.voice.cancel}[row['engine']]();row['status']='cancelling';self.save()
+    if row['engine']=='training':self.training.cancel(row['id'])
+    else:
+     st=self.hub.studio(row['workspace']);{'video':st.cancel,'image':st.cancel_image,'voice':st.voice.cancel}[row['engine']]()
+    row['status']='cancelling';self.save()
    else:raise ValueError('Job is no longer pending or running')
    return self.state()
  def available_gpu(self,row):
@@ -122,6 +135,11 @@ class JobQueue:
   """
   if self.thermal_job:
    row=next((j for j in self.doc['jobs'] if j['id']==self.thermal_job),None)
+   if row and row['engine']=='training' and row['status'] not in TERMINAL-{'paused'}:
+    # The training service's own watcher suspends/resumes its process
+    # tree from the same governor; the queue only mirrors its phase.
+    if row.get('phase')!=self._cooling_phase(thermal) and thermal['cooling']:row.update(phase=self._cooling_phase(thermal),message='Trainer suspended; GPU released while cooling');self.save()
+    return False
    if not row or row['status'] in TERMINAL-{'paused'}:
     self.thermal_job=None;self.thermal_since=None;self.doc['paused']=False
    elif row['status']=='paused':
@@ -136,6 +154,8 @@ class JobQueue:
     return False  # pause already requested; normal tick shows progress
   if not thermal['cooling']:return False
   running=next((j for j in self.doc['jobs'] if j['status']=='running'),None)
+  if running and running['engine']=='training':
+   self.thermal_job=running['id'];self.thermal_since=self.thermal_since or time.time();return False
   if running and self.thermal_pause_failed!=running['id']:
    try:
     self.action(dict(action='pause',id=running['id']))
@@ -157,7 +177,9 @@ class JobQueue:
     actual=json.loads(self.file(running).read_text(encoding='utf-8'))
     if actual['status'] in TERMINAL:
      running.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0))
-     if actual['status']=='completed':
+     if actual.get('training'):running['training']=actual['training']
+     if actual.get('training_report'):running['training_report']=actual['training_report']
+     if actual['status']=='completed' and running['engine']!='training':
       # Carry the job's server-side media metadata into the queue state;
       # probe here only when the worker did not already record it (e.g.
       # voice jobs), and persist it so /api/state sees it too.
@@ -193,7 +215,8 @@ class JobQueue:
     st.chat.stop()
     if not self.available_gpu(row):row['message']='Waiting for GPU resources';return
     self.hub.reserved=True;row.update(status='running',started=time.time());row.pop('message',None);self.save()
-    {'video':st.start,'image':st.start_image,'voice':st.voice.start}[row['engine']](dict(row['settings']))
+    if row['engine']=='training':self.training.start(row,dict(row['settings']),self.file(row))
+    else:{'video':st.start,'image':st.start_image,'voice':st.voice.start}[row['engine']](dict(row['settings']))
    except Exception as exc:
     row.update(status='failed',finished=time.time(),message=str(exc));self.write_job(row);self.save()
     from studio_diagnostics import LOG

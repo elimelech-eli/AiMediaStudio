@@ -1,0 +1,421 @@
+"""LoRA training as a Studio job: AI-Toolkit under the global queue.
+
+The trainer is a managed subprocess (never Studio's own runtime): it runs
+in an isolated venv under <data>/lora-training, from a pinned AI-Toolkit
+commit, with a YAML recipe generated from the job params. The queue's
+thermal governor suspends/resumes the trainer process tree at the same
+thresholds as generation, and training refuses to start when the GPU
+temperature sensor is unreadable (fail-closed, unlike generation).
+Hardware stays marginal on an 8GB card: the 20-step smoke test is the
+go/no-go gate for a full run, in the UI copy and in the job report.
+"""
+import hashlib, io, json, os, re, shutil, subprocess, sys, threading, time, zipfile
+from pathlib import Path
+
+try:
+    from workspace_store import atomic, contained, digest
+except ImportError:  # unit tests load this module standalone
+    import tempfile
+    def atomic(path, value):
+        path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + '.tmp')
+        tmp.write_text(json.dumps(value), encoding='utf-8'); os.replace(tmp, path)
+    def contained(root, path):
+        root = Path(root).resolve(); path = Path(path)
+        if not path.resolve().is_relative_to(root): raise ValueError('Path escapes its root')
+        return path
+    def digest(path):
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for block in iter(lambda: f.read(1024 * 1024), b''): h.update(block)
+        return h.hexdigest()
+
+IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp'}
+SMOKE_STEPS = 20
+# Recipe defaults: the proven Nyxie config (config/nyxie-ai-toolkit.yaml).
+DEFAULTS = dict(trigger='nyxieprime', rank=32, lr=1e-4, batch=1, steps=1500,
+                save_every=250, sample_every=250, buckets=[512, 768],
+                model='Comfy-Org/Qwen-Image-2.1', arch='qwen_image_2',
+                sample_seed=1667432369)
+# AI-Toolkit pinned by commit (verified on GitHub 2026-12-21); the stamp
+# records the downloaded archive's SHA256 so later runs verify against it.
+TOOLKIT = dict(repo='ostris/ai-toolkit', commit='8aec1735c5db768e4f186093c6391dd565238c50',
+               url='https://github.com/ostris/ai-toolkit/archive/8aec1735c5db768e4f186093c6391dd565238c50.zip')
+STEP_RE = re.compile(r'(\d{1,7})\s*/\s*(\d{1,7})(?=\s*(?:steps?\b|\[|$))')
+NAME_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+
+
+def validate_params(value, smoke=False):
+    if not isinstance(value, dict): raise ValueError('Training request must be an object')
+    params = dict(DEFAULTS)
+    dataset = value.get('dataset')
+    if not isinstance(dataset, str) or not NAME_RE.fullmatch(dataset or ''):
+        raise ValueError('Choose a dataset folder under lora-training/datasets')
+    params['dataset'] = dataset
+    trigger = value.get('trigger', params['trigger'])
+    if not isinstance(trigger, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', trigger or ''):
+        raise ValueError('Trigger word must be letters/digits/underscore, starting with a letter')
+    params['trigger'] = trigger
+    def number(key, low, high, integer=False):
+        raw = value.get(key, params[key])
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)): raise ValueError(f'{key} must be a number')
+        if integer: raw = int(raw)
+        if not low <= raw <= high: raise ValueError(f'{key} must be between {low} and {high}')
+        return raw
+    params['rank'] = number('rank', 4, 128, integer=True)
+    params['lr'] = number('lr', 1e-6, 1e-2)
+    requested_steps = number('steps', 20, 10000, integer=True)
+    params['steps'] = SMOKE_STEPS if smoke else requested_steps
+    params['save_every'] = number('save_every', 10, 5000, integer=True)
+    params['sample_every'] = number('sample_every', 10, 5000, integer=True)
+    params['full_steps'] = requested_steps
+    params['smoke'] = bool(smoke)
+    return params
+
+
+def inspect_dataset(root, name):
+    """Keeper/caption census for one dataset folder; never raises on gaps."""
+    folder = Path(root) / 'datasets' / name
+    images, missing = [], []
+    if folder.is_dir():
+        for file in sorted(folder.iterdir()):
+            if file.suffix.lower() in IMAGE_EXTS:
+                images.append(file.name)
+                if not file.with_suffix('.txt').is_file(): missing.append(file.name)
+    return dict(name=name, path=str(folder), images=len(images), captioned=len(images) - len(missing),
+                missing_captions=missing, ok=bool(images) and not missing)
+
+
+def list_datasets(root):
+    base = Path(root) / 'datasets'
+    if not base.is_dir(): return []
+    return [inspect_dataset(root, p.name) for p in sorted(base.iterdir()) if p.is_dir()]
+
+
+def build_yaml(params, dataset_path, output_path):
+    """The AI-Toolkit recipe as data; mirrors nyxie-ai-toolkit.yaml."""
+    trigger = params['trigger']; buckets = ', '.join(str(b) for b in params['buckets'])
+    prompts = [f'{trigger}, nude, hands behind back, neon streamer room, photorealistic',
+               f'{trigger}, tight red dress, hands behind back, photorealistic',
+               'a woman in a red dress, photorealistic']
+    prompt_lines = '\n'.join(f'          - "{p}"' for p in prompts)
+    return f"""job: extension
+config:
+  name: {trigger}-qwen21
+  process:
+    - type: sd_trainer
+      training_folder: {output_path}
+      device: cuda:0
+      trigger_word: {trigger}
+      network:
+        type: lora
+        linear: {params['rank']}
+        linear_alpha: {params['rank']}
+      save:
+        dtype: float16
+        save_every: {params['save_every']}
+        max_step_saves_to_keep: 8
+      datasets:
+        - folder_path: {dataset_path}
+          caption_ext: txt
+          caption_dropout_rate: 0.05
+          shuffle_tokens: false
+          cache_latents_to_disk: true
+          resolution: [{buckets}]
+      train:
+        batch_size: {params['batch']}
+        steps: {params['steps']}
+        gradient_accumulation: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        noise_scheduler: flowmatch
+        timestep_type: shift
+        optimizer: adamw8bit
+        lr: {params['lr']}
+        ema_config: {{use_ema: false}}
+        dtype: bf16
+        cache_text_embeddings: true
+      model:
+        name_or_path: {params['model']}
+        arch: {params['arch']}
+        quantize: true
+        qtype: convrot8
+        quantize_te: true
+        qtype_te: convrot8
+        low_vram: true
+        model_kwargs: {{rgba: false}}
+      sample:
+        sampler: flowmatch
+        sample_every: {params['sample_every']}
+        width: 832
+        height: 1216
+        prompts:
+{prompt_lines}
+        seed: {params['sample_seed']}
+        walk_seed: false
+        guidance_scale: 3
+        sample_steps: 25
+"""
+
+
+def parse_progress(line):
+    match = STEP_RE.search(line or '')
+    if not match: return None
+    step, total = int(match.group(1)), int(match.group(2))
+    return (step, total) if 0 < total and step <= total else None
+
+
+def collect_outputs(output):
+    """Checkpoints (.safetensors) + sample previews found under a job output."""
+    output = Path(output); checkpoints, samples = [], []
+    if output.is_dir():
+        for file in sorted(output.rglob('*.safetensors')):
+            match = re.search(r'(\d+)$', file.stem)
+            checkpoints.append(dict(name=file.name, path=str(file), rel=str(file.relative_to(output)), step=int(match.group(1)) if match else None,
+                                    bytes=file.stat().st_size))
+        for file in sorted(output.rglob('*')):
+            if file.is_file() and file.suffix.lower() in IMAGE_EXTS and 'sample' in str(file.parent).lower():
+                match = re.search(r'(\d+)$', file.stem)
+                samples.append(dict(name=file.name, path=str(file), rel=str(file.relative_to(output)), step=int(match.group(1)) if match else None))
+    for row in checkpoints: row['samples'] = [s for s in samples if s['step'] == row['step']]
+    return dict(checkpoints=checkpoints, samples=samples)
+
+
+def toolkit_status(root):
+    root = Path(root); stamp_file = root / 'toolkit' / 'install-stamp.json'
+    stamp = None
+    if stamp_file.is_file():
+        try: stamp = json.loads(stamp_file.read_text(encoding='utf-8'))
+        except ValueError: stamp = None
+    installed = bool(stamp and stamp.get('commit') == TOOLKIT['commit']
+                     and (root / 'toolkit' / 'run.py').is_file()
+                     and (root / 'venv').exists())
+    return dict(installed=installed, commit=TOOLKIT['commit'], repo=TOOLKIT['repo'],
+                archive_sha256=stamp.get('archive_sha256') if stamp else None,
+                venv=str(root / 'venv'), toolkit=str(root / 'toolkit'))
+
+
+def install_toolkit(root, opener=None, runner=subprocess.run):
+    """Idempotent install hook: pinned archive -> toolkit/, venv beside it.
+
+    Downloads only when the stamp/commit do not already match; the archive
+    SHA256 is recorded in the stamp and re-verified on every later call.
+    """
+    root = Path(root); status = toolkit_status(root)
+    if status['installed']:
+        stamp = json.loads((root / 'toolkit' / 'install-stamp.json').read_text(encoding='utf-8'))
+        archive = root / 'downloads' / 'ai-toolkit.zip'
+        if archive.is_file() and digest(archive) != stamp['archive_sha256']:
+            raise ValueError('AI-Toolkit archive no longer matches its install stamp; refusing to run it')
+        return dict(status, state='already-installed')
+    import urllib.request
+    opener = opener or urllib.request.urlopen
+    archive = root / 'downloads' / 'ai-toolkit.zip'; archive.parent.mkdir(parents=True, exist_ok=True)
+    with opener(TOOLKIT['url'], timeout=120) as response: data = response.read()
+    sha = hashlib.sha256(data).hexdigest(); archive.write_bytes(data)
+    stage = root / 'toolkit.partial'
+    if stage.exists(): shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    with zipfile.ZipFile(io.BytesIO(data)) as zf: zf.extractall(stage)
+    inner = next((p for p in stage.iterdir() if p.is_dir()), None)
+    if inner is None or not (inner / 'run.py').is_file(): raise ValueError('AI-Toolkit archive has no run.py')
+    target = root / 'toolkit'
+    if target.exists(): shutil.rmtree(target)
+    os.replace(inner, target); shutil.rmtree(stage, ignore_errors=True)
+    atomic(target / 'install-stamp.json', dict(commit=TOOLKIT['commit'], archive_sha256=sha, installed_at=time.time()))
+    venv = root / 'venv'
+    if not venv.exists():
+        runner([sys.executable, '-m', 'venv', str(venv)], check=True)
+    python = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    runner([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
+            '-r', str(target / 'requirements.txt'), 'psutil'], check=True)
+    return dict(toolkit_status(root), state='installed', archive_sha256=sha)
+
+
+def catalog(root):
+    path = Path(root) / 'catalog.json'
+    try: return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError): return []
+
+
+def promote(root, checkpoint, name=None):
+    """Copy one job checkpoint into the Studio LoRA catalog, SHA-pinned."""
+    root = Path(root); source = Path(checkpoint)
+    if source.suffix.lower() != '.safetensors' or not source.is_file():
+        raise ValueError('Choose an existing .safetensors checkpoint')
+    if not source.resolve().is_relative_to(root.parent.resolve()):
+        raise ValueError('Checkpoint must come from a Studio training job')
+    name = name or source.stem
+    if not NAME_RE.fullmatch(name): raise ValueError('Catalog name must be lowercase letters, digits, - or _')
+    target_dir = root / 'loras'; target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / (name + '.safetensors')
+    if target.exists() and digest(target) != digest(source):
+        raise ValueError('A different LoRA already uses this catalog name; no overwrite performed')
+    if not target.exists(): shutil.copyfile(source, target)
+    entry = dict(id=name, name=name, path=str(target), sha256=digest(target),
+                 bytes=target.stat().st_size, source=str(source), promoted_at=time.time())
+    rows = [r for r in catalog(root) if r['id'] != name] + [entry]
+    atomic(root / 'catalog.json', rows)
+    return entry
+
+
+class TrainingService:
+    def __init__(self, root, thermal=None, log=None, popen=subprocess.Popen, psutil_module='auto'):
+        self.root = Path(root); self.root.mkdir(parents=True, exist_ok=True)
+        self.thermal = thermal; self.log = log or (lambda *a, **k: None)
+        self.popen = popen
+        if psutil_module == 'auto':
+            try: import psutil; psutil_module = psutil
+            except ImportError: psutil_module = None
+        self.psutil = psutil_module
+        self.jobs = {}; self.lock = threading.RLock()
+
+    def status(self):
+        return dict(defaults=dict(DEFAULTS), smoke_steps=SMOKE_STEPS,
+                    gate='Smoke test (20 steps) is the go/no-go gate for a full run: 8GB VRAM is marginal and no full run should start without a clean smoke report.',
+                    datasets=list_datasets(self.root), toolkit=toolkit_status(self.root),
+                    catalog=catalog(self.root),
+                    active={id: dict(status=j['row'].get('status'), step=j['step'], total=j['total'])
+                            for id, j in self.jobs.items()})
+
+    def _sensor_temp(self, force=False):
+        if self.thermal is None: return None
+        reading = self.thermal.sensor.read(force=force)
+        return reading['temp_c'] if reading else None
+
+    def start(self, row, settings, job_file):
+        params = validate_params(settings, smoke=bool(settings.get('smoke')))
+        dataset = inspect_dataset(self.root, params['dataset'])
+        if not dataset['ok']:
+            raise ValueError('Dataset is not training-ready: %d images, %d missing captions'
+                             % (dataset['images'], len(dataset['missing_captions'])))
+        status = toolkit_status(self.root)
+        if not status['installed']:
+            raise ValueError('AI-Toolkit is not installed yet; run the training install first (Settings → Training)')
+        temp = self._sensor_temp(force=True)
+        if temp is None:
+            raise ValueError('GPU temperature sensor is unreadable (nvidia-smi); training refuses to start unprotected')
+        job_file = Path(job_file); folder = job_file.parent; folder.mkdir(parents=True, exist_ok=True)
+        output = folder / 'output'
+        config = folder / 'config.yaml'
+        config.write_text(build_yaml(params, dataset['path'], str(output)), encoding='utf-8')
+        python = Path(status['venv']) / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        command = [str(python), str(Path(status['toolkit']) / 'run.py'), str(config)]
+        log_file = open(folder / 'trainer.log', 'ab')
+        proc = self.popen(command, cwd=status['toolkit'], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, bufsize=1)
+        job = dict(row=dict(id=row['id'], status='running', started=time.time(), settings=settings,
+                            phase='Training', message='', progress=0),
+                   proc=proc, params=params, folder=folder, job_file=job_file, step=0,
+                   total=params['steps'], started=time.time(), peak_temp=temp,
+                   suspended=False, cancelled=False, step_marks=[])
+        with self.lock: self.jobs[row['id']] = job
+        self._write(job)
+        threading.Thread(target=self._reader, args=(job, log_file), daemon=True).start()
+        threading.Thread(target=self._watcher, args=(job,), daemon=True).start()
+        return job['row']
+
+    def _write(self, job):
+        row = job['row']
+        row['progress'] = round(100 * job['step'] / job['total'], 1) if job['total'] else 0
+        row['elapsed'] = round(time.time() - job['started'])
+        row['training'] = dict(step=job['step'], total=job['total'], peak_temp_c=job.get('peak_temp'),
+                               suspended=job['suspended'], params=job['params'],
+                               **collect_outputs(job['folder'] / 'output'))
+        atomic(job['job_file'], row)
+
+    def _reader(self, job, log_file):
+        try:
+            for line in job['proc'].stdout:
+                log_file.write(line.encode('utf-8', 'replace')); log_file.flush()
+                parsed = parse_progress(line)
+                if parsed:
+                    job['step'], job['total'] = parsed
+                    job['step_marks'].append((time.time(), parsed[0])); self._write(job)
+        except Exception: pass
+        finally: log_file.close()
+
+    def _tree(self, job):
+        if self.psutil is None: return []
+        try:
+            proc = self.psutil.Process(job['proc'].pid)
+            return proc.children(recursive=True) + [proc]
+        except Exception: return []
+
+    def _suspend(self, job, on):
+        done = False
+        for proc in self._tree(job):
+            try: proc.suspend() if on else proc.resume(); done = True
+            except Exception: pass
+        if done: job['suspended'] = on
+        elif on: self.log('warning', 'training', 'GPU hot but trainer could not be suspended (psutil unavailable); letting it run', job=job['row']['id'])
+        return done
+
+    def thermal_suspend(self, job_id):
+        job = self.jobs.get(job_id)
+        return bool(job and not job['suspended'] and self._suspend(job, True))
+
+    def thermal_resume(self, job_id):
+        job = self.jobs.get(job_id)
+        if job and job['suspended']: self._suspend(job, False)
+        return bool(job)
+
+    def _watcher(self, job):
+        proc = job['proc']
+        while proc.poll() is None:
+            state = self.thermal.refresh() if self.thermal else None
+            if state:
+                if state.get('temp_c') is not None:
+                    job['peak_temp'] = max(job['peak_temp'] or 0, state['temp_c'])
+                if state.get('cooling') and not job['suspended']: self._suspend(job, True)
+                elif not state.get('cooling') and job['suspended']: self._suspend(job, False)
+            time.sleep(2)
+        self._finish(job)
+
+    def _finish(self, job):
+        code = job['proc'].returncode
+        log_text = ''
+        try: log_text = (job['folder'] / 'trainer.log').read_text(encoding='utf-8', errors='replace')[-20000:]
+        except OSError: pass
+        elapsed = time.time() - job['started']
+        row = job['row']
+        if job['cancelled']: row.update(status='cancelled', message='Training cancelled')
+        elif code == 0: row.update(status='completed', message='Training complete')
+        else: row.update(status='failed', message=('GPU out of memory' if 'out of memory' in log_text.lower() else f'Trainer exited with code {code}'))
+        if job['params']['smoke']:
+            done = max(job['step'], 1); per_step = elapsed / done
+            row['training_report'] = dict(smoke=True, steps_done=job['step'], seconds=round(elapsed, 1),
+                                          sec_per_step=round(per_step, 2), peak_temp_c=job.get('peak_temp'),
+                                          oom='out of memory' in log_text.lower(),
+                                          projected_full_seconds=round(per_step * job['params']['full_steps']),
+                                          projected_full_steps=job['params']['full_steps'],
+                                          verdict='clean' if code == 0 and not job['cancelled'] else 'failed')
+            row['training'].update(row['training_report'])
+        row['finished'] = time.time(); self._write(job)
+        with self.lock: self.jobs.pop(row['id'], None)
+
+    def cancel(self, job_id):
+        job = self.jobs.get(job_id)
+        if not job: raise ValueError('Training job is not running')
+        job['cancelled'] = True
+        tree = self._tree(job)
+        if tree:
+            for proc in tree:
+                try: proc.kill()
+                except Exception: pass
+        else:
+            try: job['proc'].kill()
+            except Exception: pass
+        return {'ok': True}
+
+
+if __name__ == '__main__':
+    # Installer hook: Install-Studio.ps1 calls this with the training root
+    # under Studio data; it only downloads when the stamp is stale.
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('command', choices=['install'])
+    parser.add_argument('--root', required=True)
+    args = parser.parse_args()
+    print(json.dumps(install_toolkit(Path(args.root))))
