@@ -18,6 +18,13 @@ stores the result on the job's media metadata as ``media['audit']``:
                                MULTI_FACE, NO_FACE, EXTRA_HAND,
                                EXTRA_PERSON, EXTRA_LIMB,
                                HAND_LANDMARKS_INCOMPLETE, UNVERIFIED
+    identity    dict | absent  face-embedding scores vs every enabled
+                               character profile (studio_identity);
+                               present only when profiles are
+                               configured. Flags: IDENTITY_SUSPECT,
+                               IDENTITY_UNVERIFIED, NO_FACE (explicitly
+                               not a failure -- back/profile shots
+                               legitimately hide the face).
     summary     str            "no anomalies detected" only when every
                                check actually ran; otherwise the report
                                says what is unverified, never "clean"
@@ -210,8 +217,16 @@ def detect(image_path, backends=None):
     return None, None
 
 
-def audit_image(path, enabled=None, backends=None):
-    """Audit one image file. Never raises; errors become audit_error."""
+def audit_image(path, enabled=None, backends=None, intended_profile=None):
+    """Audit one image file. Never raises; errors become audit_error.
+
+    When identity profiles are configured (studio_identity), the
+    report also gains an ``identity`` section scoring the face against
+    every enabled profile; ``intended_profile`` is the profile the job
+    meant to depict, when it specified one. Identity is skipped
+    entirely when no profile config exists, so the anatomy gate's
+    behaviour is unchanged on installs that never enroll anyone.
+    """
     report = empty_report()
     try:
         if enabled is None:
@@ -225,12 +240,19 @@ def audit_image(path, enabled=None, backends=None):
             report['summary'] = 'audit error: file not found'
             return report
         counts, backend = detect(target, backends=backends)
-        if counts is None:
-            return report
-        return build_report(counts, backend)
+        if counts is not None:
+            report = build_report(counts, backend)
     except Exception as exc:  # fail-closed: report, never crash the job
         report = empty_report()
         report['status'] = 'audit_error'
         report['flags'] = ['UNVERIFIED']
         report['summary'] = 'audit error: %s' % exc
         return report
+    try:
+        from studio_identity import find_config, identity_report
+        if find_config() is not None:
+            report['identity'] = identity_report(
+                target, intended=intended_profile)
+    except Exception:
+        pass
+    return report

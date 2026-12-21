@@ -1,0 +1,8 @@
+# Identity scoring (PR #20 amendment): OPTIONAL and guarded.
+# studio_identity.py reports identity_unavailable when these are not
+# importable, so a failed install changes nothing else. insightface
+# 0.7.3 is the long-standing release; its buffalo_l model pack
+# downloads ONCE at first enrollment into the InsightFace cache.
+# Pins are UNVERIFIED on the Studio env -- the guard is the safety.
+onnxruntime==1.20.1
+insightface==0.7.3

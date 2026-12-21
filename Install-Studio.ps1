@@ -707,6 +707,30 @@ if (-not (Test-File $UnifiedPython)) {
     if ($code -ne 0) { Write-Warn "Audit gate detector install exited $code. The audit gate will report unavailable until this succeeds; re-run to retry." }
 }
 
+# --- Identity scoring runtime (optional, non-fatal) ------------------------------
+# studio_identity.py scores faces against enrolled character profiles
+# (ArcFace via InsightFace). Fully guarded: without these packages the
+# audit gate reports identity_unavailable and works exactly as before,
+# so a failed install only warns. Model pack downloads once, at first
+# enrollment (python studio_identity.py enroll), never at audit time.
+$identityHave = $false
+if (Test-File $UnifiedPython) {
+    & $UnifiedPython -c "import insightface" 2>$null
+    $identityHave = ($LASTEXITCODE -eq 0)
+}
+if (-not (Test-File $UnifiedPython)) {
+    Write-Step 'Identity scoring runtime'
+    Write-Warn 'Unified Python env not present; InsightFace not installed. Identity scoring will report unavailable. Re-run without -SkipEngine.'
+} elseif ($identityHave) {
+    Write-Step 'Identity scoring runtime already present (insightface importable)'
+} else {
+    Write-Step 'Installing identity scoring runtime (pinned requirements-identity.txt)'
+    $identityArgs = @('-m', 'pip', 'install', '--disable-pip-version-check',
+                      '-r', (Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-identity.txt')))
+    $code = Invoke-External $UnifiedPython $identityArgs 'pip install identity scoring runtime'
+    if ($code -ne 0) { Write-Warn "Identity scoring install exited $code. Identity scoring will report unavailable until this succeeds; re-run to retry." }
+}
+
 # --- Voice runtime (honest gap) -------------------------------------------------
 Write-Step 'Checking voice runtime'
 $voicePython = Join-Many @($MediaRuntime, 'voice', '.venv', 'Scripts', 'python.exe')

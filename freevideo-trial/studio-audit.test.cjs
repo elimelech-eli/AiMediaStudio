@@ -9,7 +9,7 @@ test('python audit gate suite passes',()=>{
   const probe=spawnSync(exe,['--version'],{encoding:'utf8'});
   if(probe.error)continue;
   const path=require('node:path');
-  const run=spawnSync(exe,['-m','unittest','test_studio_audit','-v'],
+  const run=spawnSync(exe,['-m','unittest','test_studio_audit','test_studio_identity','-v'],
    {cwd:__dirname,encoding:'utf8',timeout:120000,
     env:{...process.env,PYTHONPATH:[__dirname,path.join(__dirname,'FreeVideo')].join(path.delimiter)}});
   assert.equal(run.status,0,(run.stdout||'')+(run.stderr||''));
