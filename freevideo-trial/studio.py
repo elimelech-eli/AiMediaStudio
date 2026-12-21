@@ -434,6 +434,7 @@ class Studio:
             try:os.link(folder/'video.mp4',folder/'combined.mp4')
             except OSError:shutil.copyfile(folder/'video.mp4',folder/'combined.mp4')
             row.update(status='completed',combined=True)
+            from studio_media import attach_media;attach_media(row,folder)
         except Exception as exc:row.update(status='failed',message=str(exc))
         finally:
             row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']);row.pop('phase',None)
@@ -521,6 +522,8 @@ class Studio:
                 except Exception as stop_error:LOG.record('error','image','Could not stop failed image worker',row['settings'].get('workspace_id'),row['id'],str(stop_error))
         finally:
             LOG.record('error' if row.get('status')=='failed' else 'info','image','Image generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
+            if row.get('status')=='completed' and row.get('image'):
+                from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
             try:write_json(folder/'job.json',row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
@@ -597,6 +600,8 @@ class Studio:
                     row['combined']=True
                 except (ValueError,OSError,subprocess.TimeoutExpired) as exc:
                     row['message']='New segment is ready, but joining failed: '+str(exc)
+            if row['status']=='completed':
+                from studio_media import attach_media;attach_media(row,folder)
             write_json(folder/'job.json',row)
             self.current=None
             self.process=None
