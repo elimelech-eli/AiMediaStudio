@@ -81,6 +81,33 @@ try {
         Remove-Item -LiteralPath (Join-Path $newRoot 'downloads') -Recurse -Force
         Assert-Equal (Test-SeparatedLayout $newRoot $conflated $trees) $false 'tree missing from the new root fails verification'
 
+        # Regression (INSTALL_FIXLIST #12): the post-migration RE-RUN.
+        # Eli's second run after the migration: data root =
+        # <clone>\data holding the moved engine trees, library root =
+        # the sibling AiStudioMedia holding library\ + library.db and
+        # no trees. The installer collects detection with
+        # @(Get-ConflatedLayout ...) -- when the function answered
+        # $null, the wrap made Count 1 with a null element, printed
+        # "trees ()" and crashed calling Combine on the null tree.
+        # The already-separated layout must yield ZERO trees at the
+        # caller's wrap, and feeding the result through the move
+        # loop's path joins must not throw.
+        $rerunData = Join-Path $tmp 'AiStudio\data'
+        $rerunLib = Join-Path $tmp 'AiStudioMediaSeparated'
+        foreach ($dir in @('freevideo-trial', 'media-runtime', 'media-workspaces', 'conversation-engine', 'downloads')) {
+            New-Item -ItemType Directory -Path (Join-Path $rerunData $dir) -Force | Out-Null
+        }
+        New-Item -ItemType Directory -Path (Join-Path $rerunLib 'library') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $rerunLib 'library.db'), 'fake')
+        Assert-Equal (Get-ConflatedLayout $rerunData $rerunLib) $null 'already-separated layout is not conflated'
+        $rerunTrees = @(Get-ConflatedLayout $rerunData $rerunLib)
+        Assert-Equal $rerunTrees.Count 0 'already-separated re-run yields zero trees at the caller wrap'
+        foreach ($tree in $rerunTrees) {
+            if ([string]::IsNullOrWhiteSpace($tree)) { continue }
+            $null = Join-Many @($rerunData, $tree)
+        }
+        Assert-True $true 're-run move loop over the detection result does not throw'
+
         Write-Host "PASS: $script:Passed assertions"
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
