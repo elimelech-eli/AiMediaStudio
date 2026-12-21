@@ -48,6 +48,16 @@ class StudioPaths:
     node_exe: Path | None = None      # explicit config/env value, if any
     config_path: Path | None = None   # studio.local.json actually read
     legacy_data: bool = False
+    # Studio Library root (PR #22): its own key, deliberately NOT
+    # derived from data_root — the library is the archive of record
+    # and must not be re-pointed by a data-root repair. Default is the
+    # sibling AiStudioMedia folder (Eli's two-folder layout: app +
+    # media, 2026-12-21); library.db lives inside it.
+    library_root: Path | None = None
+
+    @property
+    def resolved_library_root(self):
+        return self.library_root or self.app_root.parent / 'AiStudioMedia'
 
     @property
     def trial_root(self): return self.app_root / 'freevideo-trial'
@@ -141,6 +151,7 @@ def _normalize(config):
                          ('runtime_root', 'runtimeRoot'),
                          ('workspaces_root', 'workspacesRoot'),
                          ('studio_data_root', 'studioDataRoot'),
+                         ('library_root', 'libraryRoot'),
                          ('node_exe', 'nodeExe')]:
         if snake not in out and isinstance(config.get(camel), str):
             out[snake] = config[camel]
@@ -148,6 +159,7 @@ def _normalize(config):
     if isinstance(sub, dict):
         for snake, key in [('workspaces_root', 'workspaces'),
                            ('studio_data_root', 'studioData'),
+                           ('library_root', 'library'),
                            ('runtime_root', 'mediaRuntime')]:
             if snake not in out and isinstance(sub.get(key), str):
                 out[snake] = sub[key]
@@ -198,8 +210,13 @@ def resolve_paths(env=None, *, app_hint=None, config=None, config_path=None,
     studio_data = resolve('STUDIO_STUDIO_DATA_ROOT', 'studio_data_root', app_root) \
         or data_root / 'freevideo-trial/studio-data'
     node = resolve('STUDIO_NODE_EXE', 'node_exe', app_root)
+    # Library root: env > config > sibling AiStudioMedia default. A
+    # configured value is respected exactly (it is the archive); only
+    # the unset case falls back to the two-folder-layout default.
+    library = resolve('STUDIO_LIBRARY_ROOT', 'library_root', app_root) \
+        or app_root.parent / 'AiStudioMedia'
     return StudioPaths(app_root, data_root, runtime_root, workspaces,
-                       studio_data, node, config_path, legacy)
+                       studio_data, node, config_path, legacy, library)
 
 
 @lru_cache(maxsize=1)
@@ -317,11 +334,14 @@ def write_env_ps1(trial_root):
     return _atomic_write(trial_root / 'env.ps1', render_env_ps1(trial_root))
 
 
-def write_local_config(app_root, data_root, runtime_root, node_exe=None):
+def write_local_config(app_root, data_root, runtime_root, node_exe=None,
+                       library_root=None):
     """Write studio.local.json beside the app (installer step)."""
     config = {'app_root': str(app_root), 'data_root': str(data_root),
               'runtime_root': str(runtime_root)}
     if node_exe:
         config['node_exe'] = str(node_exe)
+    if library_root:
+        config['library_root'] = str(library_root)
     return _atomic_write(Path(app_root) / CONFIG_NAME,
                          json.dumps(config, indent=2) + '\n')

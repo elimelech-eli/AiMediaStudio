@@ -171,12 +171,23 @@ def media_for_job(folder, row, workspace=None, **probe_kwargs):
 
 
 def attach_media(row, folder, workspace=None, **probe_kwargs):
-    """Set row['media'] for a completed job. Never raises."""
+    """Set row['media'] for a completed job. Never raises.
+
+    Also the live-indexing point for the Studio Library (PR #22): the
+    same completion moment that probes metadata and runs the audit
+    gate hashes the output into the library index. The library hook
+    has its own never-raise contract and reports row['library_error']
+    instead of ever failing the job.
+    """
     try:
         if row.get('status') == 'completed':
             media = media_for_job(folder, row, workspace, **probe_kwargs)
             if media is not None:
                 row['media'] = media
+            output = job_output(folder, row, workspace)
+            if output is not None:
+                from studio_library import index_job_output
+                index_job_output(row, output, media)
     except Exception:
         pass
     return row

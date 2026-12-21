@@ -85,7 +85,7 @@ if REMOTE_ENABLE:
 # Eli 2026-12-19: full remote capability. Every GET route Studio serves
 # is remote, behind bearer token + tailnet IP allowlist + rate limit.
 # '/' is served with the local mutation token redacted (see workspace_GET).
-REMOTE_GET_PATHS={'/','/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional','/api/logs','/api/tree','/api/settings','/api/settings/instructions','/api/chat/runtime','/api/chat/state','/api/health','/api/settings/thermal','/api/training','/studio-training.js',
+REMOTE_GET_PATHS={'/','/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional','/api/logs','/api/tree','/api/settings','/api/settings/instructions','/api/chat/runtime','/api/chat/state','/api/health','/api/settings/thermal','/api/training','/api/library','/studio-training.js',
 '/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js'}
 REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/','/project-export/','/training-sample/')
 # Join/frame (video stitching / last-frame export) are remote by default at
@@ -98,7 +98,7 @@ REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/',
 # archive/purge/snapshot/branch), assets, delete, chat/writing, queue and
 # operations. Sole exception: /api/folder (os.startfile opens Explorer on
 # Eli's PC -- an OS shell action, not a Studio capability; stays local).
-REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/generate','/api/image/generate','/api/voice/start','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voices/action','/api/join','/api/frame','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}
+REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/generate','/api/image/generate','/api/voice/start','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voices/action','/api/join','/api/frame','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/library/ingest','/api/library/rescan','/api/library/update','/api/library/move','/api/library/trash','/api/library/restore','/api/library/purge','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
 _remote_failures={}
 _remote_failures_lock=threading.Lock()
@@ -524,6 +524,7 @@ class Studio:
             LOG.record('error' if row.get('status')=='failed' else 'info','image','Image generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
+                from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))
             try:write_json(folder/'job.json',row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
@@ -834,6 +835,19 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/trash':
             from studio_trash import get_settings as trash_settings,list_items as trash_items
             return self.json({'trash':trash_items(DATA),'settings':trash_settings(DATA)})
+        if path=='/api/library':
+            # The index, rendered: this is the query surface the app,
+            # remote and the Space gallery all share (PR #22).
+            from studio_library import default_library,enabled as library_enabled
+            if not library_enabled():return self.json({'library':{'enabled':False},'assets':[],'total':0})
+            query=parse_qs(urlparse(self.path).query)
+            def _one(name):
+                values=query.get(name);return values[0] if values else None
+            library=default_library();library.init()
+            result=library.list_assets(character=_one('character'),kind=_one('kind'),
+                keeper_status=_one('keeper'),dataset=_one('dataset'),state=_one('state'),
+                search=_one('q'),limit=min(int(_one('limit') or 100),500),offset=int(_one('offset') or 0))
+            return self.json({'library':library.info(),**result})
         if path=='/api/settings/models/optional':
             models=self.server.hub.models
             return self.json({'image_optional':models.image_optional(),'image_te':models.image_te(),'image_dit':models.image_dit(),'download':dict(models.download) if models.download else None})
@@ -998,6 +1012,39 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path=urlparse(self.path).path
             length=int(self.headers.get('Content-Length','0'))
+            if path=='/api/library/ingest':
+                # Studio Library ingest (PR #22): raw file body streamed
+                # to staging, metadata in X-Library-* headers (same
+                # header pattern as /api/upload). The library module
+                # hashes, dedups, files into the taxonomy and indexes;
+                # the response is the receipt (asset id + final path).
+                from urllib.parse import unquote as _unquote
+                from studio_library import default_library,enabled as library_enabled,classify as library_classify
+                if not library_enabled():raise ValueError('Studio Library is disabled (STUDIO_LIBRARY=off)')
+                suffix=self.headers.get('X-File-Extension','').lower()
+                if suffix not in IMAGE|VIDEO|{'.wav','.mp3','.flac','.ogg','.m4a'}:raise ValueError('Unsupported media type')
+                if not 0<length<=256*1024*1024:raise ValueError('Library ingest limit is 256 MiB')
+                library=default_library();library.init()
+                staged=library.root/'library'/'inbox'/('ingest-'+uuid.uuid4().hex+'.partial')
+                try:
+                    with staged.open('xb') as file:
+                        remaining=length
+                        while remaining:
+                            block=self.rfile.read(min(1024*1024,remaining))
+                            if not block:raise ValueError('Incomplete upload')
+                            file.write(block);remaining-=len(block)
+                    def _meta(name):
+                        raw=self.headers.get(name)
+                        return _unquote(raw) if raw else None
+                    receipt=library.ingest_file(staged,_meta('X-Library-Name') or ('upload'+suffix),{
+                        'character':_meta('X-Library-Character'),'kind':_meta('X-Library-Kind') or library_classify('file'+suffix),
+                        'keeper_status':_meta('X-Library-Keeper'),'dataset':_meta('X-Library-Dataset'),
+                        'caption':_meta('X-Library-Caption'),'prompt':_meta('X-Library-Prompt'),
+                        'source_job_id':_meta('X-Library-Source')})
+                except Exception:
+                    staged.unlink(missing_ok=True)
+                    raise
+                return self.json(receipt)
             if path in ('/api/upload','/api/assets/upload','/api/chat/upload'):
                 kind=self.headers.get('X-Media-Kind')
                 suffix=self.headers.get('X-File-Extension','').lower()
@@ -1104,6 +1151,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(info)
             if hub and path=='/api/settings/thermal':
                 return self.json({'thermal':hub.queue.thermal.update_settings(value)})
+            if path.startswith('/api/library/'):
+                # All library operations go through the index (PR #22);
+                # the app button, this remote API and the Space call the
+                # identical studio_library functions.
+                from studio_library import default_library,enabled as library_enabled
+                if not library_enabled():raise ValueError('Studio Library is disabled (STUDIO_LIBRARY=off)')
+                library=default_library();library.init()
+                if path=='/api/library/rescan':
+                    return self.json({'rescan':library.rescan(value.get('folder') or None,value.get('mode') or 'index',value.get('character'))})
+                asset_id=value.get('id')
+                if not isinstance(asset_id,int):raise ValueError('Library asset id is required')
+                if path=='/api/library/update':return self.json({'asset':library.update_asset(asset_id,value)})
+                if path=='/api/library/move':return self.json({'asset':library.move_asset(asset_id,value.get('character'),value.get('name'))})
+                if path=='/api/library/trash':return self.json({'asset':library.trash_asset(asset_id)})
+                if path=='/api/library/restore':return self.json({'asset':library.restore_asset(asset_id)})
+                if path=='/api/library/purge':return self.json(library.purge_asset(asset_id))
+                return self.json({'error':'Not found'},404)
             if path=='/api/trash/restore':
                 from studio_trash import restore_item
                 return self.json(restore_item(DATA,value.get('id')))
@@ -1270,6 +1334,15 @@ if __name__=='__main__':
     from studio_workspaces import StudioHub
     server.hub=StudioHub(root=WORKSPACES)  # was implicit <app>/media-workspaces
     server.studio=server.hub.studio('free-work')
+    # Studio Library (PR #22): deployment sets up its SQLite here —
+    # created/migrated by the backend at startup, never a manual step.
+    # Guarded: a library failure must not stop the Studio starting.
+    try:
+        from studio_library import init_default
+        _library_info=init_default()
+        if _library_info:print(f"Studio Library: {_library_info['db']} ({_library_info['assets']} assets)",flush=True)
+    except Exception as _library_exc:
+        LOG.record('error','library',f'Studio Library init failed: {_library_exc}')
     server.hub.queue.start()
     if REMOTE_CONFIG_ERROR:
         # Misconfiguration: fail closed for remote only, local Studio runs.
