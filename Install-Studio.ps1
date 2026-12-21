@@ -45,6 +45,8 @@ $ErrorActionPreference = 'Stop'
 $script:DryRun = [bool]$WhatIfPreference
 $script:Warnings = New-Object System.Collections.Generic.List[string]
 $script:Failures = New-Object System.Collections.Generic.List[string]
+$script:Degraded = New-Object System.Collections.Generic.List[string]
+$script:DataRootFromConfig = $false
 $LASTEXITCODE = 0
 
 # --- Pinned downloads (official sources; SHA256 verified before use) -------
@@ -89,6 +91,73 @@ function Write-Fail([string]$Text) {
     Write-Host "   FAILED: $Text" -ForegroundColor Red
     $script:Failures.Add($Text)
 }
+function Add-Degraded([string]$Name, [string]$Remedy) {
+    # An OPTIONAL component failed or is missing. The install itself still
+    # succeeds; the component is named, with its one-line remedy, both here
+    # and again in the end-of-run summary (mid-scroll warnings get missed).
+    Write-Host "   DEGRADED: $Name -- $Remedy" -ForegroundColor Yellow
+    $script:Degraded.Add("$Name -- $Remedy")
+}
+
+# >>> path-repair functions (extracted by freevideo-trial/Test-InstallerPathRepair.ps1) >>>
+function Get-ConfigPathEntries($Config) {
+    # (Key, Path) pairs for the directory roots pinned in studio.local.json.
+    # The paths.* executable entries (electron/ffmpeg/node/voicePython) are
+    # derived from mediaRuntime and skipped: whether those files exist is
+    # the runtimes section's business, not path validation's.
+    $entries = @()
+    if (-not $Config) { return $entries }
+    foreach ($key in @('dataRoot', 'data_root', 'runtime_root', 'workspaces_root', 'studio_data_root')) {
+        if ($Config.PSObject.Properties[$key] -and ($Config.$key -is [string]) -and $Config.$key) {
+            $entries += [pscustomobject]@{ Key = $key; Path = [string]$Config.$key }
+        }
+    }
+    if ($Config.PSObject.Properties['paths'] -and $Config.paths) {
+        foreach ($prop in $Config.paths.PSObject.Properties) {
+            if ($prop.Name -in @('electron', 'ffmpeg', 'node', 'voicePython')) { continue }
+            if ($prop.Value -is [string] -and $prop.Value) {
+                $entries += [pscustomobject]@{ Key = "paths.$($prop.Name)"; Path = [string]$prop.Value }
+            }
+        }
+    }
+    return $entries
+}
+
+function Get-DeadPathCounterpart([string]$Path, [string]$OldRoot, [string]$NewRoot) {
+    # If $Path sits under $OldRoot, return the same tail under $NewRoot;
+    # otherwise $null (the path is not ours to reinterpret).
+    if (-not $OldRoot -or -not $NewRoot) { return $null }
+    $p = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $o = [IO.Path]::GetFullPath($OldRoot).TrimEnd('\')
+    if ($p -ieq $o) { return [IO.Path]::GetFullPath($NewRoot) }
+    if ($p.StartsWith($o + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        return [IO.Path]::Combine([IO.Path]::GetFullPath($NewRoot), $p.Substring($o.Length + 1))
+    }
+    return $null
+}
+
+function Get-ConfigPathAction([string]$Path, [string]$OldRoot, [string]$NewRoot) {
+    # 'live'   -- the path exists; respect it exactly as configured.
+    # 'repair' -- dead, but the counterpart under the effective root exists.
+    # 'dead'   -- dead and no counterpart; name it, never guess a target.
+    if (Test-Path -LiteralPath $Path) { return 'live' }
+    $counterpart = Get-DeadPathCounterpart $Path $OldRoot $NewRoot
+    if ($counterpart -and (Test-Path -LiteralPath $counterpart)) { return 'repair' }
+    return 'dead'
+}
+
+function Get-JunctionAction([string]$CurrentTarget, [string]$ExpectedPath, [bool]$ExpectedExisted) {
+    # 'correct'       -- junction already points at the expected target.
+    # 'respect'       -- target exists but differs; live data wins, warn only.
+    # 'repoint'       -- target is gone and the expected target has the data.
+    # 'repoint-empty' -- target is gone and the expected target has nothing
+    #                    either; point at expected and say so in the summary.
+    if ($CurrentTarget -and ($CurrentTarget.TrimEnd('\') -ieq $ExpectedPath.TrimEnd('\'))) { return 'correct' }
+    if ($CurrentTarget -and (Test-Path -LiteralPath $CurrentTarget)) { return 'respect' }
+    if ($ExpectedExisted) { return 'repoint' }
+    return 'repoint-empty'
+}
+# <<< path-repair functions <<<
 function Join-Many([string[]]$Parts) { return [IO.Path]::Combine($Parts) }
 function Test-File([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Leaf) }
 function Test-Dir([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Container) }
@@ -194,6 +263,7 @@ if ($LegacyLayout) {
     $DataRoot = 'D:\LEXI_App'
 } elseif (-not $DataRoot -and $ExistingConfig -and $ExistingConfig.PSObject.Properties['dataRoot']) {
     $DataRoot = [string]$ExistingConfig.dataRoot
+    $script:DataRootFromConfig = $true
 } elseif (-not $DataRoot) {
     $DataRoot = Join-Many @((Split-Path $RepoRoot -Parent), 'AiMediaStudio-data')  # sibling of clone, same drive; never C: by default
 }
@@ -279,6 +349,39 @@ if ($freeGB -lt $neededGB) {
     Write-Warn "Free space is workable but tight; model downloads in-app and generation output will need more."
 }
 
+# --- Validate existing studio.local.json paths --------------------------------
+# A config written by an older install can pin every path at a data root
+# that has since been deleted or replaced. The backend trusts this file
+# over the junctions, so a dead pointer here bricks startup behind a
+# misleading "run the migration" error. Detect dead pointers up front:
+# paths that exist are respected exactly as configured; dead ones with a
+# counterpart under the effective data root are rewritten by the config
+# write below (which preserves other keys and keeps a timestamped .bak),
+# with each repair logged loudly; dead ones with no counterpart are named
+# in the final summary instead of being silently guessed at.
+if ($ExistingConfig) {
+    Write-Step 'Validating studio.local.json paths'
+    $oldConfigRoot = if ($ExistingConfig.PSObject.Properties['dataRoot']) { [string]$ExistingConfig.dataRoot } else { $null }
+    $foundDead = $false
+    foreach ($entry in @(Get-ConfigPathEntries $ExistingConfig)) {
+        switch (Get-ConfigPathAction $entry.Path $oldConfigRoot $DataRoot) {
+            'repair' {
+                $counterpart = Get-DeadPathCounterpart $entry.Path $oldConfigRoot $DataRoot
+                Write-Warn "studio.local.json '$($entry.Key)' points at missing '$($entry.Path)'; it will be rewritten to '$counterpart' under the effective data root."
+                $foundDead = $true
+            }
+            'dead' {
+                Add-Degraded "studio.local.json path '$($entry.Key)'" "'$($entry.Path)' does not exist and no counterpart exists under $DataRoot; the rewritten config will use the effective layout. If your data lives elsewhere, re-run with -DataRoot <path>."
+                $foundDead = $true
+            }
+        }
+    }
+    if (-not $foundDead) { Write-Info 'No dead path pointers found in studio.local.json.' }
+}
+if ($script:DataRootFromConfig -and -not (Test-Path -LiteralPath $DataRoot)) {
+    Write-Warn "The data root named by studio.local.json ($DataRoot) does not exist; it will be created empty. If your existing Studio data lives somewhere else, stop now and re-run with -DataRoot <path> instead."
+}
+
 # --- Data root + junctions into the clone -----------------------------------
 Write-Step 'Preparing data root and layout'
 New-Dir $DataRoot
@@ -297,6 +400,7 @@ foreach ($rel in $layout.Keys) {
     $clonePath = Join-Many @($RepoRoot, $rel)
     $dataPath = Join-Many @($DataRoot, $layout[$rel])
     if ($InPlace) { New-Dir $clonePath; $effective[$rel] = $clonePath; continue }
+    $dataExisted = Test-Dir $dataPath
     New-Dir $dataPath
     $item = Get-Item -LiteralPath $clonePath -Force -ErrorAction SilentlyContinue
     if (-not $item) {
@@ -309,12 +413,39 @@ foreach ($rel in $layout.Keys) {
         $effective[$rel] = $dataPath
     } elseif ($item.LinkType -eq 'Junction') {
         $target = @($item.Target)[0]
-        if ($target -and ($target.TrimEnd('\') -ieq $dataPath.TrimEnd('\'))) {
-            Write-Info "Junction already correct: $rel"
-            $effective[$rel] = $dataPath
-        } else {
-            Write-Warn "$clonePath is a junction to '$target', not '$dataPath'. Leaving it untouched and using the existing target for this component. Remove the junction yourself if you want it repointed."
-            $effective[$rel] = $target
+        switch (Get-JunctionAction $target $dataPath $dataExisted) {
+            'correct' {
+                Write-Info "Junction already correct: $rel"
+                $effective[$rel] = $dataPath
+            }
+            'respect' {
+                Write-Warn "$clonePath is a junction to '$target', not '$dataPath'. Leaving it untouched and using the existing target for this component. Remove the junction yourself if you want it repointed."
+                $effective[$rel] = $target
+            }
+            'repoint' {
+                # The old target is GONE (deleted/moved install) and the
+                # expected target under the effective data root holds the
+                # data. Repointing the junction deletes nothing: the link
+                # is replaced, the dead target stays dead either way.
+                if ($script:DryRun) {
+                    Write-Info "[WhatIf] Would repair junction $clonePath (dead target '$target') -> $dataPath"
+                } else {
+                    $item.Delete()
+                    New-Item -ItemType Junction -Path $clonePath -Target $dataPath | Out-Null
+                    Write-Warn "REPAIRED junction $rel`: old target '$target' no longer exists; repointed to $dataPath, where this install's data lives."
+                }
+                $effective[$rel] = $dataPath
+            }
+            'repoint-empty' {
+                if ($script:DryRun) {
+                    Write-Info "[WhatIf] Would repoint junction $clonePath (dead target '$target') -> $dataPath (empty)"
+                } else {
+                    $item.Delete()
+                    New-Item -ItemType Junction -Path $clonePath -Target $dataPath | Out-Null
+                }
+                Add-Degraded "Layout junction $rel" "Old target '$target' no longer exists and nothing was found at $dataPath either; the junction now points at $dataPath (empty). If your data lived under '$target', restore it and re-run."
+                $effective[$rel] = $dataPath
+            }
         }
     } else {
         Write-Warn "$clonePath already exists as a real directory; using it in place (nothing moved or deleted). Its contents will not live under the data root."
@@ -652,7 +783,7 @@ if ($SkipPdf) {
     Write-Step 'PDF packages skipped (-SkipPdf)'
 } elseif (-not (Test-File $UnifiedPython)) {
     Write-Step 'PDF packages'
-    Write-Warn 'Unified Python env not present; PDF packages not installed. Re-run without -SkipEngine.'
+    Add-Degraded 'PDF packages' 'Unified Python env not present; not installed. Remedy: re-run Install-Studio.ps1 without -SkipEngine.'
 } elseif (Test-Dir (Join-Many @($MediaRuntime, 'pdf-python', 'rapidocr_onnxruntime'))) {
     Write-Step 'PDF packages already present'
 } else {
@@ -664,7 +795,7 @@ if ($SkipPdf) {
                  '--target', (Join-Many @($MediaRuntime, 'pdf-python')),
                  '-r', (Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-pdf.txt')))
     $code = Invoke-External $UnifiedPython $pdfArgs 'pip install PDF packages'
-    if ($code -ne 0) { Write-Fail "PDF package install exited $code. PDF attachments will not work until this succeeds; re-run to retry." }
+    if ($code -ne 0) { Add-Degraded 'PDF packages' "pip install exited $code; PDF chat attachments will not work. Remedy: & `"$UnifiedPython`" -m pip install --target `"$(Join-Many @($MediaRuntime, 'pdf-python'))`" -r `"$(Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-pdf.txt'))`", or re-run Install-Studio.ps1." }
 }
 
 # --- LoRA training runtime (AI-Toolkit, pinned by commit) ----------------------
@@ -675,14 +806,14 @@ if ($SkipPdf) {
 $trainingRoot = Join-Many @($Workspaces, 'lora-training')
 if (-not (Test-File $UnifiedPython)) {
     Write-Step 'LoRA training runtime'
-    Write-Warn 'Unified Python env not present; AI-Toolkit not installed. Re-run without -SkipEngine.'
+    Add-Degraded 'LoRA training runtime (AI-Toolkit)' 'Unified Python env not present; not installed. Remedy: re-run Install-Studio.ps1 without -SkipEngine.'
 } elseif (Test-File (Join-Many @($trainingRoot, 'toolkit', 'install-stamp.json'))) {
     Write-Step 'LoRA training runtime already present (stamp found; backend verifies it)'
 } else {
     Write-Step 'Installing LoRA training runtime (AI-Toolkit, pinned commit)'
     $trainArgs = @((Join-Many @($RepoRoot, 'freevideo-trial', 'studio_training.py')), 'install', '--root', $trainingRoot)
     $code = Invoke-External $UnifiedPython $trainArgs 'install AI-Toolkit training runtime'
-    if ($code -ne 0) { Write-Fail "AI-Toolkit install exited $code. LoRA training stays unavailable until this succeeds; re-run to retry." }
+    if ($code -ne 0) { Add-Degraded 'LoRA training runtime (AI-Toolkit)' "install exited $code; LoRA training stays unavailable. Remedy: re-run Install-Studio.ps1, or use POST /api/training/install from Studio." }
 }
 
 # --- Audit gate detector (optional, non-fatal) ----------------------------------
@@ -696,7 +827,7 @@ if (Test-File $UnifiedPython) {
 }
 if (-not (Test-File $UnifiedPython)) {
     Write-Step 'Audit gate detector'
-    Write-Warn 'Unified Python env not present; OpenCV not installed. The audit gate will report unavailable. Re-run without -SkipEngine.'
+    Add-Degraded 'Audit gate detector (OpenCV)' 'Unified Python env not present; not installed, so the audit gate will report unavailable. Remedy: re-run Install-Studio.ps1 without -SkipEngine.'
 } elseif ($auditHave) {
     Write-Step 'Audit gate detector already present (cv2 importable)'
 } else {
@@ -704,7 +835,7 @@ if (-not (Test-File $UnifiedPython)) {
     $auditArgs = @('-m', 'pip', 'install', '--disable-pip-version-check',
                    '-r', (Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-audit.txt')))
     $code = Invoke-External $UnifiedPython $auditArgs 'pip install audit gate detector'
-    if ($code -ne 0) { Write-Warn "Audit gate detector install exited $code. The audit gate will report unavailable until this succeeds; re-run to retry." }
+    if ($code -ne 0) { Add-Degraded 'Audit gate detector (OpenCV)' "pip install exited $code; the audit gate will report unavailable. Remedy: & `"$UnifiedPython`" -m pip install -r `"$(Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-audit.txt'))`", or re-run Install-Studio.ps1." }
 }
 
 # --- Identity scoring runtime (optional, non-fatal) ------------------------------
@@ -720,7 +851,7 @@ if (Test-File $UnifiedPython) {
 }
 if (-not (Test-File $UnifiedPython)) {
     Write-Step 'Identity scoring runtime'
-    Write-Warn 'Unified Python env not present; InsightFace not installed. Identity scoring will report unavailable. Re-run without -SkipEngine.'
+    Add-Degraded 'Identity scoring runtime (InsightFace)' 'Unified Python env not present; not installed, so identity scoring will report unavailable. Remedy: re-run Install-Studio.ps1 without -SkipEngine.'
 } elseif ($identityHave) {
     Write-Step 'Identity scoring runtime already present (insightface importable)'
 } else {
@@ -728,7 +859,7 @@ if (-not (Test-File $UnifiedPython)) {
     $identityArgs = @('-m', 'pip', 'install', '--disable-pip-version-check',
                       '-r', (Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-identity.txt')))
     $code = Invoke-External $UnifiedPython $identityArgs 'pip install identity scoring runtime'
-    if ($code -ne 0) { Write-Warn "Identity scoring install exited $code. Identity scoring will report unavailable until this succeeds; re-run to retry." }
+    if ($code -ne 0) { Add-Degraded 'Identity scoring runtime (InsightFace)' "pip install exited $code; identity scoring will report unavailable. Remedy: & `"$UnifiedPython`" -m pip install -r `"$(Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-identity.txt'))`", or re-run Install-Studio.ps1." }
 }
 
 # --- Voice runtime (honest gap) -------------------------------------------------
@@ -785,6 +916,10 @@ if ($NoShortcut) {
 
 # --- Summary ----------------------------------------------------------------------
 Write-Step 'Summary'
+if ($script:Degraded.Count -gt 0) {
+    Write-Host "Optional components needing attention ($($script:Degraded.Count)) -- the install itself succeeded:" -ForegroundColor Yellow
+    foreach ($d in $script:Degraded) { Write-Host "  - $d" }
+}
 if ($script:Warnings.Count -gt 0) {
     Write-Host "Warnings ($($script:Warnings.Count)):" -ForegroundColor Yellow
     foreach ($w in $script:Warnings) { Write-Host "  - $w" }

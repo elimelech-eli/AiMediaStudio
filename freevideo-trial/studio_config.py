@@ -112,7 +112,12 @@ def _load_config(path):
     if path is None:
         return {}
     try:
-        config = json.loads(path.read_text(encoding='utf-8'))
+        # utf-8-sig accepts plain UTF-8 AND a BOM: Windows PowerShell's
+        # Set-Content -Encoding UTF8 writes a BOM by default, so a config
+        # hand-edited in PowerShell must not brick startup with
+        # "Unexpected UTF-8 BOM". The installer itself writes BOM-less
+        # UTF-8 ([IO.File]::WriteAllText with UTF8Encoding($false)).
+        config = json.loads(path.read_text(encoding='utf-8-sig'))
     except (OSError, ValueError) as exc:
         # Fail loud: silently falling back to defaults could point Studio
         # at an empty data root and look like lost projects.
