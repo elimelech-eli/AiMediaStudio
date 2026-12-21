@@ -158,6 +158,57 @@ function Get-JunctionAction([string]$CurrentTarget, [string]$ExpectedPath, [bool
     return 'repoint-empty'
 }
 # <<< path-repair functions <<<
+
+# >>> probe functions (extracted by freevideo-trial/Test-InstallerProbes.ps1) >>>
+function Invoke-Probe([string]$File, [string[]]$Arguments) {
+    # Runs a native command as a PRESENCE probe and returns
+    # [pscustomobject]@{ Code; Output }: Code is the exit code (-1 when
+    # the command could not run at all), Output the first stdout line
+    # (or $null). stderr is discarded.
+    #
+    # A probe's failure is a legitimate answer ("absent"), never an
+    # error, so this helper cannot terminate the caller no matter what
+    # $ErrorActionPreference the caller runs under:
+    #   * PS 5.1 wraps redirected native stderr in ErrorRecords
+    #     (NativeCommandError); under the installer's script-wide
+    #     'Stop', the first traceback line turned terminating and
+    #     killed the whole install at the cv2 presence probe on
+    #     2026-12-21 -- the import failed precisely because cv2 was
+    #     not installed yet, which is what the probe exists to learn.
+    #   * PS 7.4+ raises on non-zero native exits by default
+    #     ($PSNativeCommandUseErrorActionPreference).
+    # Both are neutralized for the duration of the probe and restored
+    # afterwards, whatever happens inside it.
+    $code = -1
+    $output = $null
+    $prevPreference = $ErrorActionPreference
+    $nativeVar = Get-Variable -Name 'PSNativeCommandUseErrorActionPreference' -ErrorAction SilentlyContinue
+    $prevNative = if ($nativeVar) { $nativeVar.Value } else { $null }
+    try {
+        $ErrorActionPreference = 'Continue'
+        if ($nativeVar) { $PSNativeCommandUseErrorActionPreference = $false }
+        $lines = @(& $File @Arguments 2>$null)
+        if ($null -ne $LASTEXITCODE) { $code = $LASTEXITCODE }
+        if ($lines.Count -gt 0) { $output = [string]$lines[0] }
+    } catch {
+        $code = -1
+    } finally {
+        $ErrorActionPreference = $prevPreference
+        if ($nativeVar) { $PSNativeCommandUseErrorActionPreference = $prevNative }
+    }
+    return [pscustomobject]@{ Code = $code; Output = $output }
+}
+
+function Test-PythonImport([string]$Python, [string]$Module) {
+    # True when $Python can import $Module; false when it cannot (the
+    # normal "not installed yet" answer the optional-component sections
+    # branch on) or when the interpreter cannot run at all. Never
+    # throws: see Invoke-Probe.
+    if (-not $Python -or -not (Test-Path -LiteralPath $Python -PathType Leaf)) { return $false }
+    $probe = Invoke-Probe $Python @('-c', "import $Module")
+    return ($probe.Code -eq 0)
+}
+# <<< probe functions <<<
 function Join-Many([string[]]$Parts) { return [IO.Path]::Combine($Parts) }
 function Test-File([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Leaf) }
 function Test-Dir([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Container) }
@@ -171,11 +222,15 @@ function New-Dir([string]$Path) {
 function Get-ToolVersion([string]$Name, [string[]]$VersionArgs) {
     $cmd = Get-Command $Name -ErrorAction SilentlyContinue
     if (-not $cmd) { return $null }
-    try {
-        $out = & $cmd.Source @VersionArgs 2>&1 | Select-Object -First 1
-        if ($LASTEXITCODE -ne 0) { return $null }
-        if ($out) { return ([string]$out).Trim() }
-    } catch { return '(present, version probe failed)' }
+    # Via Invoke-Probe: a version probe must never terminate the
+    # install, and stderr noise from a working tool must not be
+    # mistaken for a failed probe (the old 2>&1 + try/catch reported
+    # '(present, version probe failed)' for healthy tools under
+    # $ErrorActionPreference='Stop').
+    $probe = Invoke-Probe $cmd.Source $VersionArgs
+    if ($probe.Code -eq -1) { return '(present, version probe failed)' }
+    if ($probe.Code -ne 0) { return $null }
+    if ($probe.Output) { return ([string]$probe.Output).Trim() }
     return '(present)'
 }
 
@@ -317,10 +372,8 @@ if (-not $nvidia) {
         'C:\Windows\System32\nvidia-smi.exe',
         'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe')) {
         if (-not (Test-File $candidate)) { continue }
-        try {
-            $out = & $candidate '--query-gpu=name,memory.total' '--format=csv,noheader' 2>&1 | Select-Object -First 1
-            if ($LASTEXITCODE -eq 0 -and $out) { $nvidia = ([string]$out).Trim(); break }
-        } catch { }
+        $probe = Invoke-Probe $candidate @('--query-gpu=name,memory.total', '--format=csv,noheader')
+        if ($probe.Code -eq 0 -and $probe.Output) { $nvidia = ([string]$probe.Output).Trim(); break }
     }
 }
 if ($nvidia) { Write-Info "GPU: $nvidia" }
@@ -822,8 +875,9 @@ if (-not (Test-File $UnifiedPython)) {
 # degrades to "unavailable" without it, so a failed install only warns.
 $auditHave = $false
 if (Test-File $UnifiedPython) {
-    & $UnifiedPython -c "import cv2" 2>$null
-    $auditHave = ($LASTEXITCODE -eq 0)
+    # Via Test-PythonImport: a bare `& $UnifiedPython -c "import cv2"`
+    # here killed the whole installer on 2026-12-21 (see Invoke-Probe).
+    $auditHave = Test-PythonImport $UnifiedPython 'cv2'
 }
 if (-not (Test-File $UnifiedPython)) {
     Write-Step 'Audit gate detector'
@@ -846,8 +900,7 @@ if (-not (Test-File $UnifiedPython)) {
 # enrollment (python studio_identity.py enroll), never at audit time.
 $identityHave = $false
 if (Test-File $UnifiedPython) {
-    & $UnifiedPython -c "import insightface" 2>$null
-    $identityHave = ($LASTEXITCODE -eq 0)
+    $identityHave = Test-PythonImport $UnifiedPython 'insightface'
 }
 if (-not (Test-File $UnifiedPython)) {
     Write-Step 'Identity scoring runtime'
