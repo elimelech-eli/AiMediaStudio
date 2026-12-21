@@ -1,0 +1,18 @@
+# Voice runtime (media-runtime\voice\.venv, CPython 3.11): voice_job.py
+# runs under this interpreter only, launched by voice_studio.py.
+# Direct imports in repo code: qwen_tts + torch (voice_job.py),
+# soundfile + numpy (voice_job.py), regex (voice_text.py).
+# qwen-tts 0.1.1 itself pins transformers==4.57.3 and
+# accelerate==1.12.0; both are repeated here so the resolved set is
+# explicit in the repo. torchaudio MUST match torch (qwen-tts leaves
+# it floating, and a mismatched torchaudio breaks the import).
+# Versions verified against PyPI 2026-12-21 (existence, and cp311
+# win_amd64 wheels for the binary packages).
+qwen-tts==0.1.1
+torch==2.9.1
+torchaudio==2.9.1
+transformers==4.57.3
+accelerate==1.12.0
+soundfile==0.13.1
+numpy==2.2.6
+regex==2025.11.3

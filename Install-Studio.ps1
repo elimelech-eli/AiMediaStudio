@@ -37,6 +37,7 @@ param(
     [switch]$SkipRuntimes,
     [switch]$SkipHermes,
     [switch]$SkipPdf,
+    [switch]$SkipVoice,
     [switch]$NoShortcut
 )
 
@@ -79,6 +80,15 @@ $script:LlamaHashes = @{
 $script:HermesUrl = 'https://huggingface.co/NousResearch/Hermes-3-Llama-3.1-8B-GGUF/resolve/307a5dfb59aa38d88b6cfd32f44b8ad7c1da9fb8/Hermes-3-Llama-3.1-8B.Q4_K_M.gguf'
 $script:HermesSha256 = 'd4403ce5a6e930f4c2509456388c20d633a15ff08dd52ef3b142ff1810ec3553'
 $script:HermesFile = 'Hermes-3-Llama-3.1-8B.Q4_K_M.gguf'
+# Voice runtime interpreter: CPython 3.11.18 from python-build-standalone
+# (astral-sh), install_only build. Hash taken from the release's own
+# SHA256SUMS file (verified 2026-12-21). Provisioned as
+# media-runtime\python311; the voice venv (media-runtime\voice\.venv)
+# is created from it -- this replaces the old manual folder-copy step.
+$script:VoicePythonVersion = '3.11.18'
+$script:VoicePythonFile    = 'cpython-3.11.18+20261215-x86_64-pc-windows-msvc-install_only.tar.gz'
+$script:VoicePythonUrl     = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.11.18+20261215-x86_64-pc-windows-msvc-install_only.tar.gz'
+$script:VoicePythonSha256  = '5a58e2f6b1dae96d8c6494b9d6452ef428498a6513a6097a157a6569f7aeb489'
 
 # --- Small helpers ----------------------------------------------------------
 function Write-Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
@@ -305,6 +315,70 @@ function Expand-PinnedZip([string]$ZipFile, [string]$StagingDir, [string]$Source
     Write-Info "Installed into $TargetDir"
     return $true
 }
+
+# >>> voice-runtime functions (extracted by freevideo-trial/Test-InstallerVoiceProvisioning.ps1) >>>
+function Get-VoiceVenvPython([string]$MediaRuntime) {
+    # The interpreter voice_studio.py launches for voice_job.py:
+    # media-runtime\voice\.venv\Scripts\python.exe (the studio.local.json
+    # voicePython path is built from the same tail in the config write).
+    return [IO.Path]::Combine($MediaRuntime, 'voice', '.venv', 'Scripts', 'python.exe')
+}
+
+function Test-VoiceRuntimePresent([string]$VoicePython) {
+    # Voice is usable when the venv interpreter imports the packages
+    # voice_job.py needs from qwen-tts' stack. Probes go through
+    # PR #25's Test-PythonImport, which can never terminate the
+    # installer: a missing package is the answer "absent", not an error.
+    if (-not (Test-PythonImport $VoicePython 'qwen_tts')) { return $false }
+    if (-not (Test-PythonImport $VoicePython 'soundfile')) { return $false }
+    return $true
+}
+
+function Expand-PinnedTarGz([string]$TarFile, [string]$StagingDir, [string]$SourceSubDir, [string]$TargetDir, [string]$MarkerFile) {
+    # tar.gz sibling of Expand-PinnedZip (python-build-standalone ships
+    # .tar.gz): extract once with the Windows-bundled tar.exe, then copy
+    # only files that do not already exist at the target. Nothing
+    # existing is overwritten or deleted.
+    if ($MarkerFile -and (Test-File (Join-Many @($TargetDir, $MarkerFile)))) {
+        Write-Info "Already present: $(Join-Many @($TargetDir, $MarkerFile))"; return $true
+    }
+    if ($script:DryRun) { Write-Info "[WhatIf] Would extract $TarFile and copy new files into $TargetDir"; return $true }
+    if (-not (Test-Dir $StagingDir)) {
+        New-Dir $StagingDir
+        & tar.exe -xzf $TarFile -C $StagingDir | Out-Host
+        if ($LASTEXITCODE -ne 0) { Write-Fail "tar extraction of $TarFile failed (exit $LASTEXITCODE)."; return $false }
+    }
+    $source = if ($SourceSubDir) { Join-Many @($StagingDir, $SourceSubDir) } else { $StagingDir }
+    if ($MarkerFile -and -not (Test-File (Join-Many @($source, $MarkerFile)))) {
+        $found = Get-ChildItem -LiteralPath $StagingDir -Recurse -Filter $MarkerFile -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $found) { Write-Fail "$MarkerFile not found inside $TarFile (looked in $StagingDir). Extract manually into $TargetDir."; return $false }
+        $source = $found.DirectoryName
+    }
+    New-Dir $TargetDir
+    & robocopy.exe $source $TargetDir /E /XC /XN /XO /NFL /NDL /NJH /NJS | Out-Null
+    if ($LASTEXITCODE -ge 8) { Write-Fail "robocopy into $TargetDir failed (exit $LASTEXITCODE)."; return $false }
+    if ($MarkerFile -and -not (Test-File (Join-Many @($TargetDir, $MarkerFile)))) {
+        Write-Fail "$MarkerFile still missing in $TargetDir after extraction."
+        return $false
+    }
+    Write-Info "Installed into $TargetDir"
+    return $true
+}
+
+function Install-VoicePython {
+    # Provisions media-runtime\python311 from the pinned
+    # python-build-standalone download. Returns $false on any failure;
+    # the caller degrades voice only.
+    $target = Join-Many @($MediaRuntime, 'python311')
+    if (Test-File (Join-Many @($target, 'python.exe'))) {
+        Write-Info "Voice Python already present: $(Join-Many @($target, 'python.exe'))"
+        return $true
+    }
+    $archive = Join-Many @($DownloadDir, $script:VoicePythonFile)
+    if (-not (Get-PinnedFile $script:VoicePythonUrl $script:VoicePythonSha256 $archive)) { return $false }
+    return (Expand-PinnedTarGz $archive (Join-Many @($ExtractDir, 'voice-python311')) 'python' $target 'python.exe')
+}
+# <<< voice-runtime functions <<<
 
 # --- Resolve roots ----------------------------------------------------------
 $RepoRoot = $PSScriptRoot
@@ -915,29 +989,48 @@ if (-not (Test-File $UnifiedPython)) {
     if ($code -ne 0) { Add-Degraded 'Identity scoring runtime (InsightFace)' "pip install exited $code; identity scoring will report unavailable. Remedy: & `"$UnifiedPython`" -m pip install -r `"$(Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-identity.txt'))`", or re-run Install-Studio.ps1." }
 }
 
-# --- Voice runtime (honest gap) -------------------------------------------------
-Write-Step 'Checking voice runtime'
-$voicePython = Join-Many @($MediaRuntime, 'voice', '.venv', 'Scripts', 'python.exe')
-$voiceBase = Join-Many @($MediaRuntime, 'voice', 'models', 'Base')
-$voiceDesign = Join-Many @($MediaRuntime, 'voice', 'models', 'VoiceDesign')
-if ((Test-File $voicePython) -and (Test-Dir $voiceBase) -and (Test-Dir $voiceDesign)) {
-    Write-Info 'Voice runtime and default Qwen3-TTS models present.'
+# --- Voice runtime (optional, non-fatal) -----------------------------------------
+# voice_studio.py launches media-runtime\voice\.venv\Scripts\python.exe
+# to run voice_job.py (imports: qwen_tts + torch, soundfile + numpy,
+# regex via voice_text.py). Provisioned reproducibly since PR #26: the
+# interpreter is the pinned python-build-standalone CPython 3.11 above
+# (media-runtime\python311) and the packages come from pinned
+# freevideo-trial\requirements-voice.txt -- no manual folder copy from
+# another install. Any failure degrades voice ONLY (Add-Degraded); the
+# install itself still succeeds. The two voice MODELS (voice-base-06 /
+# voice-design-17) still download in-app via Settings > Models.
+$voiceRoot = Join-Many @($MediaRuntime, 'voice')
+$voicePython = Get-VoiceVenvPython $MediaRuntime
+$voiceBase = Join-Many @($voiceRoot, 'models', 'Base')
+$voiceDesign = Join-Many @($voiceRoot, 'models', 'VoiceDesign')
+if ($SkipVoice) {
+    Write-Step 'Voice runtime skipped (-SkipVoice)'
+} elseif (Test-VoiceRuntimePresent $voicePython) {
+    Write-Step 'Voice runtime already present (qwen_tts + soundfile importable)'
+    if ((Test-Dir $voiceBase) -and (Test-Dir $voiceDesign)) {
+        Write-Info 'Voice runtime and default Qwen3-TTS models present.'
+    } else {
+        Write-Info 'Voice models not downloaded yet; get voice-base-06 and voice-design-17 in-app (Settings > Models).'
+    }
 } else {
-    # TODO(voice): no requirements/pins for the Python 3.11 qwen_tts env exist
-    # in the repo, so this cannot be provisioned reproducibly yet. Do not
-    # guess versions here; capture them from the working install first
-    # (pip freeze in media-runtime\voice\.venv) and pin them in the repo.
-    Write-Warn @"
-Voice runtime is NOT provisioned automatically (no pinned requirements in repo).
-Missing pieces are under $(Join-Many @($MediaRuntime, 'voice')).
-Manual step (exact): on a machine with the working install, copy the whole
-  media-runtime\voice and media-runtime\python311 folders into
-  $MediaRuntime
-or build it fresh: install Python 3.11, create media-runtime\voice\.venv,
-  pip install qwen-tts soundfile (versions unpinned -- unverified), then
-  download voice-base-06 and voice-design-17 in-app (Settings > Models).
-Everything except voice read/design works without this.
-"@
+    Write-Step 'Provisioning voice runtime (pinned Python 3.11 + requirements-voice.txt)'
+    $voiceOk = Install-VoicePython
+    if ($voiceOk -and -not (Test-File $voicePython)) {
+        $basePython = Join-Many @($MediaRuntime, 'python311', 'python.exe')
+        $code = Invoke-External $basePython @('-m', 'venv', (Join-Many @($voiceRoot, '.venv'))) 'create voice venv'
+        if ($code -ne 0) { $voiceOk = $false }
+    }
+    if ($voiceOk) {
+        $voiceArgs = @('-m', 'pip', 'install', '--disable-pip-version-check',
+                       '-r', (Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-voice.txt')))
+        $code = Invoke-External $voicePython $voiceArgs 'pip install voice runtime'
+        if ($code -ne 0) { $voiceOk = $false }
+    }
+    if ($voiceOk -and (Test-VoiceRuntimePresent $voicePython)) {
+        Write-Info 'Voice runtime provisioned; download voice-base-06 and voice-design-17 in-app (Settings > Models) to enable voice read/design.'
+    } else {
+        Add-Degraded 'Voice runtime' "provisioning failed; voice read/design will not work. Remedy: re-run Install-Studio.ps1, or manually: & `"$(Join-Many @($MediaRuntime, 'python311', 'python.exe'))`" -m venv `"$(Join-Many @($voiceRoot, '.venv'))`" then & `"$voicePython`" -m pip install -r `"$(Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-voice.txt'))`"."
+    }
 }
 
 # --- Desktop shortcut ------------------------------------------------------------
@@ -993,8 +1086,9 @@ Start Studio:
 
 Next steps:
   1. First launch: check Settings > Models; download any optional catalog
-     models you want (writing/vision/voice/SFX). Defaults are provisioned
-     except voice (see warning above if shown).
+     models you want (writing/vision/voice/SFX). Defaults are provisioned;
+     any optional component that could not be provisioned is named in the
+     summary above.
   2. Back up the data root ($DataRoot) -- projects, voices and media live
      there, not in git. See INSTALL.md.
   3. Update later with Update-Studio.ps1.

@@ -55,17 +55,20 @@ fallback: `freevideo-trial\Start-Studio.ps1`.
    FFmpeg 9.1 essentials (gyan.dev), Node 24.21.0 LTS, llama.cpp b11669
    (CPU + CUDA + cudart, hashes from `conversation-engine/installation.json`),
    and the Hermes 3 8B Q4_K_M default writing model. Installs the pinned
-   PDF/OCR packages from `freevideo-trial\requirements-pdf.txt`.
+   PDF/OCR packages from `freevideo-trial\requirements-pdf.txt`, and
+   provisions the voice runtime (pinned CPython 3.11 + pinned
+   `freevideo-trial\requirements-voice.txt`).
 7. Creates the desktop shortcut and prints next steps. Optional catalog
    models (other writing/vision/voice/SFX variants) download in-app from
    **Settings → Models** once Studio runs.
 
-**Voice is the one honest gap:** the Python 3.11 Qwen3-TTS environment has no
-pinned requirements in the repo, so the installer cannot provision it
-reproducibly yet. It prints the exact manual step (copy `media-runtime\voice`
-+ `media-runtime\python311` from a working install, or build the venv and
-download the voice models in-app). Everything except voice read/design works
-without it.
+**Voice is provisioned too (PR #26):** the installer downloads a pinned,
+SHA256-verified CPython 3.11 (python-build-standalone) into
+`media-runtime\python311`, creates `media-runtime\voice\.venv` from it and
+installs the pinned `freevideo-trial\requirements-voice.txt`. A failure
+degrades voice only (named in the install summary with its remedy); the two
+voice models (voice-base-06, voice-design-17) still download in-app from
+**Settings \u2192 Models**. Skip it with `-SkipVoice`.
 
 ## Prerequisites
 
