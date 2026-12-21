@@ -75,6 +75,20 @@ try {
         Assert-True ($keys -notcontains 'paths.node') 'entries skip derived executable paths.node'
         Assert-Equal @(Get-ConfigPathEntries $null).Count 0 'null config yields no entries'
 
+        # --- Get-DataRootReconciliation (INSTALL_FIXLIST #13) -------------
+        # The top-level root was never reconciled: paths.* were
+        # repaired per-entry while dataRoot kept naming a retired
+        # root, and root resolution trusted it first.
+        $splitConfig = [pscustomobject]@{ dataRoot = $oldRoot; data_root = $oldRoot }
+        $verdicts = @(Get-DataRootReconciliation $splitConfig $newRoot)
+        Assert-Equal ($verdicts | Where-Object Key -eq 'dataRoot').Action 'reconcile' 'dataRoot naming a retired root reconciles'
+        Assert-Equal ($verdicts | Where-Object Key -eq 'data_root').Action 'reconcile' 'data_root naming a retired root reconciles'
+        $matchConfig = [pscustomobject]@{ dataRoot = "$newRoot\" }
+        $verdicts = @(Get-DataRootReconciliation $matchConfig $newRoot)
+        Assert-Equal ($verdicts | Where-Object Key -eq 'dataRoot').Action 'match' 'dataRoot equal to the effective root (trailing slash) matches'
+        Assert-Equal ($verdicts | Where-Object Key -eq 'data_root').Action 'absent' 'missing data_root is absent, not a mismatch'
+        Assert-Equal @(Get-DataRootReconciliation $null $newRoot).Count 0 'null config yields no verdicts'
+
         Write-Host "PASS: $script:Passed assertions"
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue

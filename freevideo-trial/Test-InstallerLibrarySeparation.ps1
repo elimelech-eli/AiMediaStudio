@@ -74,6 +74,61 @@ try {
         Assert-True (Test-Path -LiteralPath (Join-Path $conflated 'library.db') -PathType Leaf) 'library.db stayed behind'
         Assert-Equal (Get-ConflatedLayout $conflated $conflated) $null 'post-migration root is no longer conflated'
 
+        # Regression (INSTALL_FIXLIST #13): the moved trees still
+        # name the OLD root inside their own text configs. Fixture
+        # the files tonight's install broke on: a venv pyvenv.cfg
+        # (plain form), the engine's machine.json (JSON-escaped
+        # form), an editable-install .pth (plain form). The repair
+        # must repoint all three, leave binary and unrelated files
+        # byte-identical, and the repaired JSON must still PARSE --
+        # a naive plain replace turns the escaped form into an
+        # invalid \d escape, which is the corruption that cost an
+        # hour of manual diagnosis on 2026-12-21.
+        # Nested Join-Path throughout: a single 'a\b' child is one
+        # literal name off Windows, and the fixture must build the
+        # same tree on every platform the harness runs on.
+        $venvDir = Join-Path (Join-Path (Join-Path $newRoot 'media-runtime') 'voice') '.venv'
+        New-Item -ItemType Directory -Path $venvDir -Force | Out-Null
+        $venvCfg = Join-Path $venvDir 'pyvenv.cfg'
+        $oldPythonHome = Join-Path (Join-Path $conflated 'media-runtime') 'python311'
+        [IO.File]::WriteAllText($venvCfg, "home = $oldPythonHome`ninclude-system-site-packages = false`n")
+        $machineDir = Join-Path (Join-Path $newRoot 'freevideo-trial') 'runtime'
+        New-Item -ItemType Directory -Path $machineDir -Force | Out-Null
+        $machineJson = Join-Path $machineDir 'machine.json'
+        $oldSetupRun = Join-Path (Join-Path (Join-Path (Join-Path $conflated 'freevideo-trial') 'runtime') 'setup-runs') 'run1'
+        $machine = [pscustomobject]@{ setup_run = $oldSetupRun; network = [pscustomobject]@{ source = 'official' } }
+        [IO.File]::WriteAllText($machineJson, ($machine | ConvertTo-Json))
+        $pthDir = Join-Path (Join-Path (Join-Path (Join-Path $machineDir 'envs') 'unified') 'Lib') 'site-packages'
+        New-Item -ItemType Directory -Path $pthDir -Force | Out-Null
+        $pthFile = Join-Path $pthDir '__editable__.demo.pth'
+        [IO.File]::WriteAllText($pthFile, "$oldSetupRun`n")
+        $binFile = Join-Path $machineDir 'blob.bin'
+        $binBytes = [Text.Encoding]::UTF8.GetBytes("PK`0$oldPythonHome")
+        [IO.File]::WriteAllBytes($binFile, $binBytes)
+        $unrelatedJson = Join-Path $newRoot 'media-runtime\unrelated.json'
+        [IO.File]::WriteAllText($unrelatedJson, '{"note":"no roots here"}')
+
+        $repaired = @()
+        foreach ($tree in $trees) { $repaired += @(Repair-MovedTreePaths (Join-Path $newRoot $tree) $conflated $newRoot) }
+        Assert-True ($repaired -contains $venvCfg) 'pyvenv.cfg repaired'
+        Assert-True ($repaired -contains $machineJson) 'machine.json repaired'
+        Assert-True ($repaired -contains $pthFile) '.pth file repaired'
+        Assert-True ($repaired -notcontains $binFile) 'binary file left untouched'
+        Assert-True ($repaired -notcontains $unrelatedJson) 'file without the old root left untouched'
+        $cfgText = [IO.File]::ReadAllText($venvCfg)
+        Assert-True ($cfgText.Contains((Join-Path (Join-Path $newRoot 'media-runtime') 'python311'))) 'pyvenv.cfg home now names the new root'
+        Assert-True (-not $cfgText.Contains($conflated)) 'pyvenv.cfg no longer names the old root'
+        $machineRaw = [IO.File]::ReadAllText($machineJson)
+        $machineParsed = $machineRaw | ConvertFrom-Json
+        Assert-Equal $machineParsed.setup_run (Join-Path (Join-Path (Join-Path (Join-Path $newRoot 'freevideo-trial') 'runtime') 'setup-runs') 'run1') 'machine.json still parses and its path names the new root'
+        if ($newRoot.Contains('\')) {
+            Assert-True ($machineRaw.Contains($newRoot.Replace('\', '\\'))) 'machine.json raw text carries the escaped (doubled-slash) new root, not a \d corruption'
+        }
+        Assert-True ([IO.File]::ReadAllText($binFile).Contains($conflated)) 'binary file content unchanged'
+        $repairedAgain = @()
+        foreach ($tree in $trees) { $repairedAgain += @(Repair-MovedTreePaths (Join-Path $newRoot $tree) $conflated $newRoot) }
+        Assert-Equal $repairedAgain.Count 0 'path repair is idempotent'
+
         # Verification catches a half-move: tree back in the library root.
         New-Item -ItemType Directory -Path (Join-Path $conflated 'downloads') -Force | Out-Null
         Assert-Equal (Test-SeparatedLayout $newRoot $conflated $trees) $false 'tree still in the library root fails verification'

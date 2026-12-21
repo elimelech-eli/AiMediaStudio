@@ -167,6 +167,36 @@ function Get-ConfigPathAction([string]$Path, [string]$OldRoot, [string]$NewRoot)
     return 'dead'
 }
 
+function Get-DataRootReconciliation($Config, [string]$EffectiveRoot) {
+    # Verdicts for the TOP-LEVEL roots (dataRoot / data_root)
+    # against the effective data root. paths.* entries got loud
+    # per-entry warnings from the start, but the top-level root --
+    # the value root resolution itself trusts first -- was never
+    # reconciled: a config could keep naming a retired root
+    # (D:\LEXI_App) while every paths.* entry was rewritten under
+    # the effective root, a split-brain the backend then resolved
+    # unpredictably (INSTALL_FIXLIST #13). Actions:
+    #   'absent'    -- key missing/empty; nothing to reconcile.
+    #   'match'     -- names the effective root; fine as written.
+    #   'reconcile' -- names somewhere else; the config write
+    #                  overwrites both keys with the effective
+    #                  root, and validation says so out loud.
+    $verdicts = @()
+    if (-not $Config -or -not $EffectiveRoot) { return $verdicts }
+    $effective = [IO.Path]::GetFullPath($EffectiveRoot).TrimEnd('\')
+    foreach ($key in @('dataRoot', 'data_root')) {
+        if (-not $Config.PSObject.Properties[$key] -or -not ($Config.$key -is [string]) -or -not $Config.$key) {
+            $verdicts += [pscustomobject]@{ Key = $key; Configured = $null; Action = 'absent' }
+            continue
+        }
+        $configured = $null
+        try { $configured = [IO.Path]::GetFullPath([string]$Config.$key).TrimEnd('\') } catch { $configured = $null }
+        $action = if ($configured -and ($configured -ieq $effective)) { 'match' } else { 'reconcile' }
+        $verdicts += [pscustomobject]@{ Key = $key; Configured = [string]$Config.$key; Action = $action }
+    }
+    return $verdicts
+}
+
 function Get-JunctionAction([string]$CurrentTarget, [string]$ExpectedPath, [bool]$ExpectedExisted) {
     # 'correct'       -- junction already points at the expected target.
     # 'respect'       -- target exists but differs; live data wins, warn only.
@@ -325,6 +355,72 @@ function Test-SeparatedLayout([string]$NewDataRoot, [string]$LibraryRoot, [strin
         if (Test-Path -LiteralPath (Join-Many @($LibraryRoot, $name)) -PathType Container) { return $false }
     }
     return $true
+}
+
+function Replace-RootText([string]$Text, [string]$Old, [string]$New) {
+    # Ordinal case-insensitive literal replace. Windows paths are
+    # case-insensitive, and the roots baked into moved configs are
+    # not always written with the installer's casing; string.Replace
+    # is case-sensitive and -replace would read the backslashes as
+    # regex/replacement escapes.
+    if (-not $Old -or $Old -eq $New) { return $Text }
+    $builder = New-Object Text.StringBuilder
+    $index = 0
+    while ($true) {
+        $hit = $Text.IndexOf($Old, $index, [StringComparison]::OrdinalIgnoreCase)
+        if ($hit -lt 0) { break }
+        [void]$builder.Append($Text, $index, $hit - $index)
+        [void]$builder.Append($New)
+        $index = $hit + $Old.Length
+    }
+    [void]$builder.Append($Text, $index, $Text.Length - $index)
+    return $builder.ToString()
+}
+
+function Repair-MovedTreePaths([string]$TreeRoot, [string]$OldRoot, [string]$NewRoot) {
+    # INSTALL_FIXLIST #13: after a tree moves OldRoot -> NewRoot,
+    # the text configs inside it still name the old root, and the
+    # moved runtimes trust those strings verbatim -- pyvenv.cfg's
+    # home sent every venv shim to the retired root ("No Python
+    # at 'D:\AiStudioMedia\...'", exit 103) and machine.json's
+    # stale paths broke the image pack's plan load. Rewrite the
+    # old root to the new root in the tree's small text configs
+    # and return the list of files changed.
+    #
+    # Two spellings, in this order:
+    #   escaped  D:\\OldRoot   (JSON string values double the slash)
+    #   plain    D:\OldRoot    (pyvenv.cfg, *.pth, env files)
+    # The escaped form is replaced FIRST, as a unit: a plain-only
+    # replace inside a JSON file turns "D:\\Old\data" into
+    # "D:\Old\data" -- an invalid \d escape that leaves the JSON
+    # unparseable (exactly the corruption a by-hand sweep
+    # inflicted on machine.json on 2026-12-21). The plain pass
+    # afterwards cannot match inside an already-repaired escaped
+    # path (the doubled slashes break the single-slash pattern),
+    # and a valid JSON file contains no plain-form paths anyway.
+    # Enumeration uses -Force: the prime targets live under
+    # dot-named folders (.venv), which a plain recursive listing
+    # skips wherever dot means hidden.
+    $changed = @()
+    if (-not $OldRoot -or -not $NewRoot -or -not (Test-Path -LiteralPath $TreeRoot -PathType Container)) { return $changed }
+    $oldPlain = $OldRoot.TrimEnd('\')
+    $newPlain = $NewRoot.TrimEnd('\')
+    if ($oldPlain -ieq $newPlain) { return $changed }
+    $oldEscaped = $oldPlain.Replace('\', '\\')
+    $newEscaped = $newPlain.Replace('\', '\\')
+    $extensions = @('.cfg', '.json', '.pth', '.txt', '.ps1', '.env', '.ini')
+    $files = @(Get-ChildItem -LiteralPath $TreeRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { ($extensions -contains $_.Extension.ToLowerInvariant()) -and $_.Length -le 5MB })
+    foreach ($file in $files) {
+        try { $text = [IO.File]::ReadAllText($file.FullName) } catch { continue }
+        if ($text.Contains([char]0)) { continue }  # binary in disguise; never rewrite it
+        $repaired = Replace-RootText (Replace-RootText $text $oldEscaped $newEscaped) $oldPlain $newPlain
+        if ($repaired -cne $text) {
+            [IO.File]::WriteAllText($file.FullName, $repaired)
+            $changed += $file.FullName
+        }
+    }
+    return $changed
 }
 # <<< library-separation functions <<<
 # >>> install-decision functions (extracted by freevideo-trial/Test-InstallerDecisions.ps1) >>>
@@ -545,6 +641,12 @@ if ($LegacyLayout) {
 } elseif (-not $DataRoot -and $ExistingConfig -and $ExistingConfig.PSObject.Properties['dataRoot']) {
     $DataRoot = [string]$ExistingConfig.dataRoot
     $script:DataRootFromConfig = $true
+} elseif (-not $DataRoot -and $ExistingConfig -and $ExistingConfig.PSObject.Properties['data_root']) {
+    # studio_config.py accepts the snake_case twin; a config that
+    # only pins data_root must not be read as 'no remembered root'
+    # (its paths.* would then reconcile against the wrong base).
+    $DataRoot = [string]$ExistingConfig.data_root
+    $script:DataRootFromConfig = $true
 } elseif (-not $DataRoot) {
     $DataRoot = Join-Many @($RepoRoot, 'data')  # <clone>\data: engine data under the app; the media library is the sibling AiStudioMedia folder
 }
@@ -591,6 +693,15 @@ if (-not $script:DataRootGiven -and -not $LegacyLayout) {
                 throw 'Library/data separation could not be verified: a moved tree is missing from the new data root or still present in the library root. Nothing was deleted; inspect both roots and re-run.'
             }
             Write-Info 'Separation verified: engine trees under the new data root; the library is untouched.'
+            # The moved trees still name the OLD root inside their
+            # own text configs (venv homes, engine state JSON);
+            # left alone, every moved runtime resolves to the
+            # retired root (INSTALL_FIXLIST #13). Repair in place.
+            foreach ($tree in $conflatedTrees) {
+                if ([string]::IsNullOrWhiteSpace($tree)) { continue }
+                $repaired = @(Repair-MovedTreePaths (Join-Many @($newDataRoot, $tree)) $DataRoot $newDataRoot)
+                if ($repaired.Count -gt 0) { Write-Info "Repaired $($repaired.Count) file(s) under $tree that still named the old root ($DataRoot)." }
+            }
             $DataRoot = $newDataRoot
             $script:DataRootFromConfig = $false
         }
@@ -735,6 +846,17 @@ if ($ExistingConfig) {
     Write-Step 'Validating studio.local.json paths'
     $oldConfigRoot = if ($ExistingConfig.PSObject.Properties['dataRoot']) { [string]$ExistingConfig.dataRoot } else { $null }
     $foundDead = $false
+    # The top-level root itself (INSTALL_FIXLIST #13): when it
+    # names somewhere other than the effective data root, say so
+    # by name -- the config write below overwrites both keys with
+    # the effective root, and a silent flip here is how a retired
+    # root kept governing installs while paths.* were repaired.
+    foreach ($verdict in @(Get-DataRootReconciliation $ExistingConfig $DataRoot)) {
+        if ($verdict.Action -eq 'reconcile') {
+            Write-Warn "studio.local.json '$($verdict.Key)' names '$($verdict.Configured)' but the effective data root is '$DataRoot'; the rewritten config will reconcile it to the effective data root."
+            $foundDead = $true
+        }
+    }
     foreach ($entry in @(Get-ConfigPathEntries $ExistingConfig)) {
         switch (Get-ConfigPathAction $entry.Path $oldConfigRoot $DataRoot) {
             'repair' {
