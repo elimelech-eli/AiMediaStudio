@@ -85,9 +85,9 @@ if REMOTE_ENABLE:
 # Eli 2026-12-19: full remote capability. Every GET route Studio serves
 # is remote, behind bearer token + tailnet IP allowlist + rate limit.
 # '/' is served with the local mutation token redacted (see workspace_GET).
-REMOTE_GET_PATHS={'/','/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional','/api/logs','/api/tree','/api/settings','/api/settings/instructions','/api/chat/runtime','/api/chat/state','/api/health','/api/settings/thermal','/api/training','/api/library','/studio-training.js',
+REMOTE_GET_PATHS={'/','/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional','/api/logs','/api/tree','/api/settings','/api/settings/instructions','/api/chat/runtime','/api/chat/state','/api/health','/api/settings/thermal','/api/training','/api/library','/studio-training.js','/studio-library.js',
 '/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js'}
-REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/','/project-export/','/training-sample/')
+REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/','/project-export/','/training-sample/','/library-file/')
 # Join/frame (video stitching / last-frame export) are remote by default at
 # Eli's direction (2026-12-19), no opt-in flag; bearer token, tailnet IP
 # allowlist and workspace pinning still apply unchanged. Cancels stop
@@ -349,6 +349,18 @@ def phase(folder):
     if name=='encoder_phase':
         return 'Encoding reference and prompt: '+event.get('stage','').replace('_',' '), None
     return event.get('phase', 'Loading video model' if name in ('video_start','prepared_blocks') else 'Encoding reference and prompt'), None
+
+def _library_state():
+    # The library section of /api/state (PR #23): the sync payload the
+    # Space gallery renders. Guarded like every library hook — a library
+    # failure must never break /api/state; disabled reports as disabled.
+    try:
+        from studio_library import default_library,enabled as library_enabled
+        if not library_enabled():return {'enabled':False}
+        library=default_library();library.init()
+        return {'enabled':True,**library.summary()}
+    except Exception as exc:
+        return {'enabled':False,'error':str(exc)}
 
 class Studio:
     def __init__(self,directory=None,shared_profiles=None):
@@ -803,7 +815,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host():
             return self.json({'error':'Invalid host'},403)
         path=urlparse(self.path).path
-        if path in ('/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js','/studio-training.js'):
+        if path in ('/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js','/studio-training.js','/studio-library.js'):
             data=(ROOT/path[1:]).read_bytes();self.send_response(200);self.send_header('Content-Type','text/css; charset=utf-8' if path.endswith('.css') else 'text/javascript; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.end_headers();return self.wfile.write(data)
         if path=='/api/logs':
             return self.json(LOG.view(getattr(self.server,'hub',None).store if getattr(self.server,'hub',None) else None,parse_qs(urlparse(self.path).query).get('source',['events'])[0]))
@@ -876,6 +888,23 @@ class Handler(BaseHTTPRequestHandler):
             if not file.is_file():return self.json({'error':'Sample not found'},404)
             import mimetypes
             return self.send_file(file,mimetypes.guess_type(str(file))[0] or 'application/octet-stream')
+        if path.startswith('/library-file/'):
+            # Serves one library file by its root-relative path so the
+            # app Library panel and remote callers can render thumbnails
+            # and previews straight from the index (PR #23). Contained
+            # under the library root; disabled library serves nothing.
+            from studio_library import default_library,enabled as library_enabled
+            if not library_enabled():return self.json({'error':'Studio Library is disabled'},404)
+            from urllib.parse import unquote as _unquote
+            from workspace_store import contained
+            library=default_library()
+            rel=_unquote(path[len('/library-file/'):])
+            if not rel or rel.startswith(('/', '\\')) or ':' in rel.split('/')[0]:return self.json({'error':'Invalid library path'},400)
+            try:file=contained(library.root,library.root/rel)
+            except ValueError:return self.json({'error':'Invalid library path'},400)
+            if not file.is_file():return self.json({'error':'Library file not found'},404)
+            import mimetypes
+            return self.send_file(file,mimetypes.guess_type(str(file))[0] or 'application/octet-stream')
         if path=='/api/health':
             # Lightweight liveness for the Electron launcher: no state
             # aggregation, cannot fail on fresh-install gaps.
@@ -883,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/state':
             hub=getattr(self.server,'hub',None)
             extra=hub.workspace_state(self.headers.get('X-Studio-Workspace') or self.studio.workspace_id) if hub else {}
-            return self.json({'jobs':self.studio.history(),'images':self.studio.images(),'image_model':self.studio.image_info(),'voices':self.studio.voice.state(),'active':self.studio.current or self.studio.image_current or self.studio.voice.current or (hub.active()['id'] if hub and hub.active() else None),'video_active':self.studio.current,'image_active':self.studio.image_current,'chat':(hub.conversations.instance(self.studio.workspace_id,self.headers.get('X-Studio-Chat')).state() if hub and self.headers.get('X-Studio-Chat') else self.studio.chat.state()),'thermal':hub.queue.thermal.state() if hub else None,'version':52,**extra})
+            return self.json({'jobs':self.studio.history(),'images':self.studio.images(),'image_model':self.studio.image_info(),'voices':self.studio.voice.state(),'active':self.studio.current or self.studio.image_current or self.studio.voice.current or (hub.active()['id'] if hub and hub.active() else None),'video_active':self.studio.current,'image_active':self.studio.image_current,'chat':(hub.conversations.instance(self.studio.workspace_id,self.headers.get('X-Studio-Chat')).state() if hub and self.headers.get('X-Studio-Chat') else self.studio.chat.state()),'thermal':hub.queue.thermal.state() if hub else None,'version':52,'library':_library_state(),**extra})
         if path.startswith('/audio/') or path.startswith('/audio-chain/') or path.startswith('/voice-reference/'):
             parts=path.split('/')
             try:file=self.studio.voice.file('profiles',parts[2],'reference.wav') if path.startswith('/voice-reference/') and len(parts)==3 else self.studio.voice.file('jobs',parts[2],'combined.wav' if path.startswith('/audio-chain/') else 'audio.wav') if len(parts)==3 else None

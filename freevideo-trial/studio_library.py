@@ -519,8 +519,55 @@ class Library:
             rows = conn.execute(
                 f'SELECT * FROM assets{where} ORDER BY id DESC LIMIT ? '
                 'OFFSET ?', (*params, int(limit), int(offset))).fetchall()
-            return {'total': total,
-                    'assets': [self._asset_dict(r) for r in rows]}
+            assets = [self._asset_dict(r) for r in rows]
+            # Enrich with the primary present location so renderers (app
+            # panel, Space gallery) can show the file without a second
+            # query per asset. `rel_path` is root-relative (posix) and is
+            # what the /library-file/ route serves.
+            if assets:
+                ids = [a['id'] for a in assets]
+                marks = ','.join('?' * len(ids))
+                best = {}
+                for loc in conn.execute(
+                        'SELECT asset_id,path FROM locations WHERE '
+                        f'asset_id IN ({marks}) AND present=1 '
+                        'ORDER BY id', ids):
+                    best.setdefault(loc['asset_id'], loc['path'])
+                for asset in assets:
+                    path = best.get(asset['id'])
+                    asset['path'] = path
+                    asset['rel_path'] = None
+                    if path:
+                        try:
+                            asset['rel_path'] = Path(path).resolve().relative_to(
+                                self.root.resolve()).as_posix()
+                        except ValueError:
+                            asset['rel_path'] = None
+            return {'total': total, 'assets': assets}
+
+    def summary(self, limit=200):
+        """Compact index snapshot for sync payloads (PR #23).
+
+        This is what /api/state carries and what the Space Sync saves:
+        counts/facets plus the newest `limit` assets (each enriched with
+        its primary path by list_assets). The Space gallery renders THIS
+        — the gallery is the index, rendered — so it can never drift
+        from what is actually filed.
+        """
+        with self._lock:
+            conn = self._connect()
+            def counts(column):
+                return {row[0] or '': row[1] for row in conn.execute(
+                    f'SELECT {column},COUNT(*) FROM assets GROUP BY {column}')}
+            characters = sorted(k for k in counts('character') if k)
+            datasets = sorted(k for k in counts('dataset') if k)
+            result = self.list_assets(limit=int(limit), offset=0)
+            return {'info': self.info(), 'total': result['total'],
+                    'by_kind': counts('kind'),
+                    'by_character': counts('character'),
+                    'by_state': counts('state'),
+                    'characters': characters, 'datasets': datasets,
+                    'assets': result['assets']}
 
 
 # -- process-wide default instance ---------------------------------------
