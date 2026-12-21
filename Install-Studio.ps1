@@ -15,9 +15,15 @@
   -LegacyLayout points the data root at the existing D:\LEXI_App install so
   its runtimes/models/projects are reused in place, with no move required.
 
-  System software (Git/Python/Node) is only reported, with winget commands
-  printed, unless -InstallPrereqs is given. Downloaded runtimes are pinned
-  versions from official sources and SHA256-verified before extraction.
+  Run with no parameters for the standard layout: missing system
+  software (Git/Python/Node) and model-license acceptance are asked
+  about once, in-flow, and the answers are remembered in
+  studio.local.json (installer.installPrereqs /
+  installer.acceptModelLicenses) so later runs never re-ask.
+  -InstallPrereqs / -AcceptModelLicenses still force those choices
+  without prompting; non-interactive runs never prompt and keep the
+  report-only behaviour. Downloaded runtimes are pinned versions
+  from official sources and SHA256-verified before extraction.
 
 .EXAMPLE
   .\Install-Studio.ps1 -WhatIf
@@ -48,6 +54,10 @@ $script:Warnings = New-Object System.Collections.Generic.List[string]
 $script:Failures = New-Object System.Collections.Generic.List[string]
 $script:Degraded = New-Object System.Collections.Generic.List[string]
 $script:DataRootFromConfig = $false
+$script:EffectiveInstallPrereqs = $false
+$script:EffectiveAcceptLicenses = $false
+$script:PrefsInstallPrereqs = $null
+$script:PrefsAcceptLicenses = $null
 $LASTEXITCODE = 0
 
 # --- Pinned downloads (official sources; SHA256 verified before use) -------
@@ -219,6 +229,34 @@ function Test-PythonImport([string]$Python, [string]$Module) {
     return ($probe.Code -eq 0)
 }
 # <<< probe functions <<<
+
+# >>> install-decision functions (extracted by freevideo-trial/Test-InstallerDecisions.ps1) >>>
+function Test-InteractiveSession {
+    # Prompts are only possible in a real interactive console: not
+    # under -WhatIf, not with redirected input (pipes, CI, scheduled
+    # runs). Non-interactive runs keep the report-only behaviour.
+    if ($script:DryRun) { return $false }
+    if (-not [Environment]::UserInteractive) { return $false }
+    if ([Console]::IsInputRedirected) { return $false }
+    return $true
+}
+
+function Resolve-InstallDecision([bool]$SwitchValue, $RememberedValue, [string]$Question) {
+    # One-command install (INSTALL_FIXLIST #3): an explicit switch
+    # always wins; a remembered answer (persisted in
+    # studio.local.json by a previous run) wins next; otherwise the
+    # user is asked ONCE, interactively. Returns
+    # [pscustomobject]@{ Value; Asked } -- callers persist Value only
+    # when the decision was actually made (switch, memory, or an
+    # answered prompt), never for the non-interactive default.
+    if ($SwitchValue) { return [pscustomobject]@{ Value = $true; Asked = $false } }
+    if ($null -ne $RememberedValue) { return [pscustomobject]@{ Value = [bool]$RememberedValue; Asked = $false } }
+    if (-not (Test-InteractiveSession)) { return [pscustomobject]@{ Value = $false; Asked = $false } }
+    $answer = Read-Host "$Question [Y/n]"
+    $value = (-not $answer) -or ($answer -match '^(y|yes)$')
+    return [pscustomobject]@{ Value = $value; Asked = $true }
+}
+# <<< install-decision functions <<<
 function Join-Many([string[]]$Parts) { return [IO.Path]::Combine($Parts) }
 function Test-File([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Leaf) }
 function Test-Dir([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Container) }
@@ -388,6 +426,13 @@ if (Test-File $ConfigPath) {
     try { $ExistingConfig = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { Write-Warn "studio.local.json exists but is not valid JSON; it will be backed up and rewritten." }
 }
+$script:RememberedInstallPrereqs = $null
+$script:RememberedAcceptLicenses = $null
+if ($ExistingConfig -and $ExistingConfig.PSObject.Properties['installer']) {
+    $prefs = $ExistingConfig.installer
+    if ($prefs.PSObject.Properties['installPrereqs']) { $script:RememberedInstallPrereqs = [bool]$prefs.installPrereqs }
+    if ($prefs.PSObject.Properties['acceptModelLicenses']) { $script:RememberedAcceptLicenses = [bool]$prefs.acceptModelLicenses }
+}
 if ($LegacyLayout) {
     $DataRoot = 'D:\LEXI_App'
 } elseif (-not $DataRoot -and $ExistingConfig -and $ExistingConfig.PSObject.Properties['dataRoot']) {
@@ -419,11 +464,26 @@ $prereqs = @(
     @{ Name = 'Python 3.12'; Cmd = 'py';    Args = @('-3.12', '--version'); Winget = 'Python.Python.3.12'; Needed = 'optional: FreeVideo setup bootstraps its own pinned Python 3.12.3 if absent' },
     @{ Name = 'Node.js';    Cmd = 'node';   Args = @('--version');       Winget = 'OpenJS.NodeJS.LTS';   Needed = 'writing/chat worker (a pinned local copy is also provisioned below)' }
 )
+$prereqResults = @()
 foreach ($p in $prereqs) {
-    $version = Get-ToolVersion $p.Cmd $p.Args
+    $prereqResults += [pscustomobject]@{ P = $p; Version = (Get-ToolVersion $p.Cmd $p.Args) }
+}
+$missingPrereqs = @($prereqResults | Where-Object { -not $_.Version })
+$script:EffectiveInstallPrereqs = [bool]$InstallPrereqs
+if ($InstallPrereqs) {
+    $script:PrefsInstallPrereqs = $true
+} elseif ($missingPrereqs.Count -gt 0) {
+    $names = ($missingPrereqs | ForEach-Object { $_.P.Name }) -join ', '
+    $decision = Resolve-InstallDecision $false $script:RememberedInstallPrereqs "Some prerequisites are missing ($names). Install them now with winget?"
+    $script:EffectiveInstallPrereqs = $decision.Value
+    if ($decision.Asked -or $null -ne $script:RememberedInstallPrereqs) { $script:PrefsInstallPrereqs = $decision.Value }
+}
+foreach ($entry in $prereqResults) {
+    $p = $entry.P
+    $version = $entry.Version
     if ($version) {
         Write-Info "$($p.Name): $version"
-    } elseif ($InstallPrereqs) {
+    } elseif ($script:EffectiveInstallPrereqs) {
         $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
         if (-not $winget) { Write-Fail "$($p.Name) is missing and winget.exe was not found. Install $($p.Name) manually, then re-run."; continue }
         $code = Invoke-External $winget.Source @('install', '-e', '--id', $p.Winget, '--accept-source-agreements', '--accept-package-agreements') "winget install $($p.Winget)"
@@ -436,6 +496,17 @@ foreach ($p in $prereqs) {
     } else {
         Write-Warn "$($p.Name) not found ($($p.Needed)). Install it yourself with:  winget install -e --id $($p.Winget)   (or re-run with -InstallPrereqs)"
     }
+}
+# Model-license acceptance is decided here, once, so it can be
+# remembered in studio.local.json below; the engine section just
+# consumes $script:EffectiveAcceptLicenses.
+$script:EffectiveAcceptLicenses = [bool]$AcceptModelLicenses
+if ($AcceptModelLicenses) {
+    $script:PrefsAcceptLicenses = $true
+} elseif (-not $SkipEngine) {
+    $decision = Resolve-InstallDecision $false $script:RememberedAcceptLicenses 'FreeVideo setup downloads models under their licenses. Accept the model licenses now so setup runs unattended? (No = review them interactively inside setup instead)'
+    $script:EffectiveAcceptLicenses = $decision.Value
+    if ($decision.Asked -or $null -ne $script:RememberedAcceptLicenses) { $script:PrefsAcceptLicenses = $decision.Value }
 }
 # nvidia-smi is often installed but not on PATH: probe the driver locations
 # before warning (System32 on current drivers, NVSMI folder on older ones).
@@ -618,6 +689,11 @@ if ($ExistingConfig) {
 $config['version'] = 1
 $config['dataRoot'] = $DataRoot
 $config['legacyLayout'] = [bool]$LegacyLayout
+$installerPrefs = [ordered]@{}
+if ($null -ne $script:PrefsInstallPrereqs) { $installerPrefs['installPrereqs'] = [bool]$script:PrefsInstallPrereqs }
+if ($null -ne $script:PrefsAcceptLicenses) { $installerPrefs['acceptModelLicenses'] = [bool]$script:PrefsAcceptLicenses }
+if ($installerPrefs.Count -gt 0) { $config['installer'] = $installerPrefs }
+elseif ($ExistingConfig -and $ExistingConfig.PSObject.Properties['installer']) { $config['installer'] = $ExistingConfig.installer }
 $config['paths'] = [ordered]@{
     workspaces       = $Workspaces
     mediaRuntime     = $MediaRuntime
@@ -719,13 +795,13 @@ if ($SkipEngine) {
 } else {
     Write-Step 'Provisioning FreeVideo engine (Python env, torch/CUDA, video model)'
     Write-Info 'This is the long step on a fresh machine (tens of GB). It is resumable: interrupt and re-run this installer.'
-    if (-not $AcceptModelLicenses) {
+    if (-not $script:EffectiveAcceptLicenses) {
         Write-Info 'Engine setup will review hardware/licenses interactively; answer its prompts. (-AcceptModelLicenses passes --yes --accept-model-license instead.)'
     }
     $setupArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
                    (Join-Many @($RepoRoot, 'freevideo-trial', 'FreeVideo', 'freevideo.ps1')),
                    'setup', '--root', $RuntimeRoot, '--environment', 'unified')
-    if ($AcceptModelLicenses) { $setupArgs += @('--yes', '--accept-model-license') }
+    if ($script:EffectiveAcceptLicenses) { $setupArgs += @('--yes', '--accept-model-license') }
     # Child process: freevideo.ps1 ends with `exit`, which would kill us.
     $code = Invoke-External 'powershell.exe' $setupArgs 'FreeVideo setup'
     if ($code -ne 0) {
