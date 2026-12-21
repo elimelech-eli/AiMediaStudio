@@ -53,6 +53,23 @@ class PackError(Exception):
         self.details = details
 
 
+def _chained_cause(error):
+    """'TypeName: message' for the exception chained under `error`, else None.
+
+    install() wraps every unexpected failure in
+    PackError('download_failed') from error; the Installer thread
+    records only PackError.details in the status file, so the chained
+    exception -- the actual diagnosis -- never reached it: a corrupt
+    machine.json (JSONDecodeError in the AdaLN plan load) reported
+    bare reason 'download_failed' and cost an hour of manual
+    diagnosis on 2026-12-21 (INSTALL_FIXLIST #13).
+    """
+    cause = getattr(error, '__cause__', None)
+    if cause is None:
+        return None
+    return f'{type(cause).__name__}: {cause}'
+
+
 class _GenerationPause(Exception):
     """Unwind the transfer so curl is stopped before waiting for generation."""
 
@@ -651,9 +668,14 @@ class Installer:
             reason = error.reason
             if background and reason not in ('disk_space', 'offline', 'source_failed', 'busy_video', 'failed'):
                 reason = 'source_failed' if reason == 'download_failed' else 'failed'
-            self._set(state='failed', reason=reason, **error.details)
-        except Exception:
-            self._set(state='failed', reason='failed')
+            details = dict(error.details)
+            cause = _chained_cause(error)
+            if cause is not None:
+                details.setdefault('cause', cause)
+            self._set(state='failed', reason=reason, **details)
+        except Exception as error:
+            self._set(state='failed', reason='failed',
+                      cause=f'{type(error).__name__}: {error}')
 
 
 def main(argv=None):
