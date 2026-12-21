@@ -218,6 +218,65 @@ function Test-PythonImport([string]$Python, [string]$Module) {
     $probe = Invoke-Probe $Python @('-c', "import $Module")
     return ($probe.Code -eq 0)
 }
+function Get-ProbedVersion([string]$File, [string[]]$Prefix) {
+    # '--version' of an interpreter candidate as a [version], via
+    # Invoke-Probe; $null when the candidate cannot run or its output
+    # carries no version. Never throws (see Invoke-Probe).
+    $probe = Invoke-Probe $File (@($Prefix) + @('--version'))
+    if ($probe.Code -ne 0 -or -not $probe.Output) { return $null }
+    if (([string]$probe.Output) -match '(\d+)\.(\d+)\.(\d+)') {
+        return [version]("$($Matches[1]).$($Matches[2]).$($Matches[3])")
+    }
+    return $null
+}
+
+function Get-PythonCandidates {
+    # Candidate interpreter invocations in the order FreeVideo setup
+    # (freevideo.ps1) tries them: $env:FREEVIDEO_PYTHON, then
+    # `py -3`, then python.exe / python3.exe on PATH (Microsoft Store
+    # stubs excluded). Each candidate is an array: element 0 is the
+    # executable, the rest are prefix arguments. Tests may substitute
+    # the list via $script:PythonCandidatesOverride.
+    $override = Get-Variable -Name 'PythonCandidatesOverride' -Scope Script -ErrorAction SilentlyContinue
+    if ($override -and $override.Value) { return ,$override.Value }
+    $candidates = @()
+    if ($env:FREEVIDEO_PYTHON) { $candidates += ,@($env:FREEVIDEO_PYTHON) }
+    $py = Get-Command py.exe -ErrorAction SilentlyContinue
+    if (-not $py) { $py = Get-Command py -ErrorAction SilentlyContinue }
+    if ($py) { $candidates += ,@($py.Source, '-3') }
+    foreach ($name in @('python.exe', 'python3.exe')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source -notlike '*\Microsoft\WindowsApps\*') { $candidates += ,@($cmd.Source) }
+    }
+    return ,$candidates
+}
+
+function Resolve-PythonInterpreter {
+    # The interpreter FreeVideo setup will actually run under,
+    # resolved the same way setup resolves it (INSTALL_FIXLIST #5).
+    # The old prereq probe ran `py -3.12 --version` -- a combination
+    # setup never uses -- and reported '(present, version probe
+    # failed)' while setup quietly ran under C:\Python314. Each
+    # candidate must prove it is >= 3.9, the same gate freevideo.ps1
+    # applies, by printing its own sys.executable and --version.
+    # Returns [pscustomobject]@{ Path; Version; Via } or $null when
+    # no candidate qualifies (setup then bootstraps its own pinned
+    # Python 3.12.3).
+    foreach ($candidate in (Get-PythonCandidates)) {
+        $file = [string]$candidate[0]
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        $prefix = @($candidate | Select-Object -Skip 1)
+        $probe = Invoke-Probe $file (@($prefix) + @('-B', '-c', 'import sys; print(sys.executable)'))
+        if ($probe.Code -ne 0 -or -not $probe.Output) { continue }
+        $exePath = ([string]$probe.Output).Trim()
+        if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { continue }
+        $version = Get-ProbedVersion $exePath @()
+        if (-not $version -or $version -lt [version]'3.9') { continue }
+        $via = if ($prefix.Count) { "$file $($prefix -join ' ')" } else { $file }
+        return [pscustomobject]@{ Path = $exePath; Version = $version; Via = $via }
+    }
+    return $null
+}
 # <<< probe functions <<<
 function Join-Many([string[]]$Parts) { return [IO.Path]::Combine($Parts) }
 function Test-File([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Leaf) }
@@ -416,7 +475,6 @@ if (-not (Test-File (Join-Many @($RepoRoot, 'freevideo-trial', 'studio.py')))) {
 Write-Step 'Checking prerequisites'
 $prereqs = @(
     @{ Name = 'Git';        Cmd = 'git';    Args = @('--version');       Winget = 'Git.Git';             Needed = 'cloning/updating (Update-Studio.ps1)' },
-    @{ Name = 'Python 3.12'; Cmd = 'py';    Args = @('-3.12', '--version'); Winget = 'Python.Python.3.12'; Needed = 'optional: FreeVideo setup bootstraps its own pinned Python 3.12.3 if absent' },
     @{ Name = 'Node.js';    Cmd = 'node';   Args = @('--version');       Winget = 'OpenJS.NodeJS.LTS';   Needed = 'writing/chat worker (a pinned local copy is also provisioned below)' }
 )
 foreach ($p in $prereqs) {
@@ -436,6 +494,27 @@ foreach ($p in $prereqs) {
     } else {
         Write-Warn "$($p.Name) not found ($($p.Needed)). Install it yourself with:  winget install -e --id $($p.Winget)   (or re-run with -InstallPrereqs)"
     }
+}
+# Python is resolved the way FreeVideo setup resolves it (see
+# Resolve-PythonInterpreter in the probe functions): report the
+# interpreter setup will actually use, and pin it via
+# FREEVIDEO_PYTHON -- which freevideo.ps1 checks first -- so the
+# report and the run can never drift apart again.
+$python = Resolve-PythonInterpreter
+if ($python) {
+    Write-Info "Python: $($python.Version) ($($python.Path), via $($python.Via)) -- FreeVideo setup will use this interpreter"
+    $env:FREEVIDEO_PYTHON = $python.Path
+} elseif ($InstallPrereqs) {
+    $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        Write-Warn 'Python not found and winget.exe was not found. FreeVideo setup bootstraps its own pinned Python 3.12.3 if absent; install Python 3.12 manually only if that fails.'
+    } else {
+        $code = Invoke-External $winget.Source @('install', '-e', '--id', 'Python.Python.3.12', '--accept-source-agreements', '--accept-package-agreements') 'winget install Python.Python.3.12'
+        if ($code -ne 0) { Write-Warn "winget install Python.Python.3.12 exited $code. FreeVideo setup bootstraps its own pinned Python 3.12.3 if absent." }
+        else { Write-Warn 'Python 3.12 installed via winget; open a new terminal so PATH refreshes before relying on it.' }
+    }
+} else {
+    Write-Warn "Python not found (optional: FreeVideo setup bootstraps its own pinned Python 3.12.3 if absent). Install it yourself with:  winget install -e --id Python.Python.3.12   (or re-run with -InstallPrereqs)"
 }
 # nvidia-smi is often installed but not on PATH: probe the driver locations
 # before warning (System32 on current drivers, NVSMI folder on older ones).

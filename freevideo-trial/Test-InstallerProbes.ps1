@@ -86,6 +86,64 @@ try {
         $missing = Invoke-Probe (Join-Path $tmp 'no-such-tool.exe') @('--version')
         Assert-Equal $missing.Code -1 'Invoke-Probe on a missing exe returns -1 and continues'
 
+        # --- Python interpreter resolution (INSTALL_FIXLIST #5) ---------
+        # Fake `py -3` shim: answers the sys.executable probe with the
+        # path of the fake interpreter, like the real launcher.
+        $fakePython = Join-Path $tmp 'fake-python.cmd'
+        $fakePythonBody = @(
+            '@echo off'
+            'echo %* | findstr /C:"executable" >nul 2>&1'
+            'if %ERRORLEVEL%==0 (',
+            "  echo $fakePython"
+            '  exit /b 0'
+            ')'
+            'if "%~1"=="--version" (',
+            '  echo Python 3.12.7'
+            '  exit /b 0'
+            ')'
+            'exit /b 1'
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($fakePython, $fakePythonBody)
+
+        $fakePy = Join-Path $tmp 'fake-py.cmd'
+        $fakePyBody = @(
+            '@echo off'
+            'echo %* | findstr /C:"executable" >nul 2>&1'
+            'if %ERRORLEVEL%==0 (',
+            "  echo $fakePython"
+            '  exit /b 0'
+            ')'
+            'exit /b 1'
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($fakePy, $fakePyBody)
+
+        $oldPython = Join-Path $tmp 'old-python.cmd'
+        $oldPythonBody = @(
+            '@echo off'
+            'echo %* | findstr /C:"executable" >nul 2>&1'
+            'if %ERRORLEVEL%==0 (',
+            "  echo $oldPython"
+            '  exit /b 0'
+            ')'
+            'if "%~1"=="--version" (',
+            '  echo Python 3.8.10'
+            '  exit /b 0'
+            ')'
+            'exit /b 1'
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($oldPython, $oldPythonBody)
+
+        Assert-Equal (Get-ProbedVersion $fakePython @()).ToString() '3.12.7' 'Get-ProbedVersion parses --version output'
+        $script:PythonCandidatesOverride = @(,@($fakePy, '-3'))
+        $resolved = Resolve-PythonInterpreter
+        Assert-True ($null -ne $resolved) 'resolver finds an interpreter via the py -3 shim'
+        Assert-Equal $resolved.Path $fakePython 'resolver reports the real executable behind the shim'
+        Assert-Equal ([string]$resolved.Version) '3.12.7' 'resolver reports the probed version, not a guess'
+        $script:PythonCandidatesOverride = @(,@($oldPython))
+        Assert-Equal (Resolve-PythonInterpreter) $null 'python older than 3.9 is rejected (the setup gate)'
+        $script:PythonCandidatesOverride = @(,@($oldPython), ,@($fakePython))
+        Assert-Equal (Resolve-PythonInterpreter).Path $fakePython 'resolver falls through to the next candidate'
+        $script:PythonCandidatesOverride = $null
         # --- Caller state is untouched ----------------------------------
         Assert-Equal $ErrorActionPreference 'Stop' 'caller ErrorActionPreference restored after probes'
 
