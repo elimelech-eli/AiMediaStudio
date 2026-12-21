@@ -112,7 +112,11 @@ class TrainingTests(unittest.TestCase):
         ck.write_bytes(b'different')
         with self.assertRaisesRegex(ValueError, 'already uses this catalog name'):
             tr.promote(self.root, str(ck), 'nyxie-v1')
-        outside = Path('/tmp/studio-training-outside.safetensors'); outside.write_bytes(b'x')
+        # A checkpoint outside the Studio data tree is refused. Use a real
+        # second temp dir: a hard-coded '/tmp/...' path does not exist on
+        # Windows runners and made this test error instead of pass there.
+        other = tempfile.TemporaryDirectory(); self.addCleanup(other.cleanup)
+        outside = Path(other.name) / 'studio-training-outside.safetensors'; outside.write_bytes(b'x')
         with self.assertRaisesRegex(ValueError, 'training job'):
             tr.promote(self.root, str(outside), 'x')
 
@@ -130,6 +134,13 @@ class TrainingTests(unittest.TestCase):
             time.sleep(0.1)
         raise AssertionError(f'job never reached {want}: {row}')
 
+    def wait_drained(self, service, timeout=10):
+        # _finish pops the job only after its final write; waiting for the
+        # pop keeps TemporaryDirectory cleanup from racing the watcher /
+        # reader threads on Windows, where open files cannot be deleted.
+        deadline = time.time() + timeout
+        while service.jobs and time.time() < deadline: time.sleep(0.05)
+
     def test_service_runs_and_reports_smoke(self):
         service = self.fake_service("print('step 10/20', flush=True); print('step 20/20', flush=True)")
         folder = self.root.parent / 'ws' / 'job1'; folder.mkdir(parents=True)
@@ -144,6 +155,7 @@ class TrainingTests(unittest.TestCase):
         self.assertGreater(report['sec_per_step'], 0)
         self.assertTrue((folder / 'config.yaml').is_file())
         self.assertIn('steps: 20', (folder / 'config.yaml').read_text(encoding='utf-8'))
+        self.wait_drained(service)
 
     def test_service_refuses_to_start_without_sensor(self):
         service = self.fake_service("print('never')", temp=None)
@@ -167,6 +179,7 @@ class TrainingTests(unittest.TestCase):
         service.start(dict(id='d' * 32), dict(dataset='nyxie'), job_file)
         time.sleep(0.5); service.cancel('d' * 32)
         self.assertEqual(self.wait_status(job_file, {'cancelled'})['status'], 'cancelled')
+        self.wait_drained(service)
 
     def test_thermal_suspend_resume_uses_process_tree(self):
         events = []
@@ -185,6 +198,7 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(events, ['suspend', 'resume'])
         service.psutil = None  # fake tree has no kill(); cancel via the real proc
         service.cancel('e' * 32); self.wait_status(job_file, {'cancelled'})
+        self.wait_drained(service)
 
 
 if __name__ == '__main__':
