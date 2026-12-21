@@ -60,5 +60,54 @@ class LoadConfigTests(unittest.TestCase):
                 studio_config._load_config(path)
 
 
+class ResolveDefaultsTests(unittest.TestCase):
+    """INSTALL_FIXLIST #11: the separated standard layout.
+
+    Fresh install (no env, no config, no legacy marker): engine data
+    defaults to <app>/data, and the library root defaults to the
+    sibling AiStudioMedia folder -- two different roots, so a
+    library rescan walks media only. A configured data_root is still
+    respected exactly, and the legacy in-tree marker still wins.
+    """
+
+    def _resolve(self, app):
+        return studio_config.resolve_paths(
+            env={}, app_hint=app, config={}, config_path=None,
+            is_dir=lambda p: False)
+
+    def test_fresh_default_data_root_is_under_the_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / 'AiStudio'
+            resolved = self._resolve(app)
+            self.assertEqual(Path(resolved.data_root), app / 'data')
+
+    def test_fresh_default_library_root_is_the_sibling_media_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / 'AiStudio'
+            resolved = self._resolve(app)
+            self.assertEqual(Path(resolved.resolved_library_root),
+                             Path(tmp) / 'AiStudioMedia')
+            self.assertNotEqual(Path(resolved.data_root),
+                                Path(resolved.resolved_library_root))
+
+    def test_configured_data_root_still_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / 'AiStudio'
+            custom = Path(tmp) / 'Elsewhere'
+            resolved = studio_config.resolve_paths(
+                env={}, app_hint=app, config={'data_root': str(custom)},
+                config_path=None, is_dir=lambda p: False)
+            self.assertEqual(Path(resolved.data_root), custom)
+
+    def test_legacy_marker_still_selects_in_tree_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / 'AiStudio'
+            resolved = studio_config.resolve_paths(
+                env={}, app_hint=app, config={}, config_path=None,
+                is_dir=lambda p: Path(p) == app / 'media-workspaces')
+            self.assertEqual(Path(resolved.data_root), app)
+            self.assertTrue(resolved.legacy_data)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -102,7 +102,7 @@ can't cover it.
 
 - **Clone** (git): source code, `studio.local.json`, generated `env.ps1`,
   junctions into the data root.
-- **Data root** (default `AiMediaStudio-data` beside the clone, same drive — never your Windows profile drive):
+- **Data root** (default `<clone>\data` — engine data under the app; the media library is separate, in the sibling `AiStudioMedia` folder):
   `media-workspaces\` (projects, Free work, assets, conversations, shared
   voices, model registry/downloads), `media-runtime\` (Electron, FFmpeg,
   Node, voice, PDF packages), `freevideo-trial\runtime\` (engine env +

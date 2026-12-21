@@ -22,8 +22,10 @@ backend first starts, so treating it as one would flip a fresh install
 back to in-tree data. Pointing STUDIO_DATA_ROOT (or config data_root) at
 the app root also selects the legacy sub-layout explicitly.
 
-Fresh-install default data_root: sibling <app-parent>/AiMediaStudio-data
-(same drive as the clone, never the Windows profile drive). The installer
+Fresh-install default data_root: <app>/data -- engine data under the
+app (INSTALL_FIXLIST #11). The media library is separate: its root
+defaults to the sibling <app-parent>/AiStudioMedia folder, media only.
+The installer
 writes studio.local.json beside the app (app root) pinning all three
 roots, so defaults only matter for unconfigured runs. Nothing here
 creates, moves or copies data; it only resolves paths.
@@ -195,9 +197,11 @@ def resolve_paths(env=None, *, app_hint=None, config=None, config_path=None,
         if probe(app_root / 'media-workspaces'):
             data_root, legacy = app_root, True
         else:
-            # Sibling of the clone, same drive. Never default to the
-            # Windows profile drive: data is tens of GB.
-            data_root = app_root.parent / 'AiMediaStudio-data'
+            # Engine data under the app itself (<clone>\data). The
+            # media library is NOT here: it lives in the sibling
+            # AiStudioMedia folder (see library root below), so a
+            # library rescan walks media only.
+            data_root = app_root / 'data'
     elif os.path.normcase(str(data_root)) == os.path.normcase(str(app_root)):
         legacy = True  # explicitly pointed at the app: legacy sub-layout
     if config.get('legacyLayout') is True:

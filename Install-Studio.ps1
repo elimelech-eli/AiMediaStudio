@@ -8,7 +8,8 @@
   kept; a component that already exists in the clone is used in place.
 
   Layout: code stays in this clone; bulk data/runtimes live under -DataRoot
-  (default: AiMediaStudio-data beside the clone, same drive). Where current Studio code
+  (default: <clone>\data). The media library is separate: the sibling
+  AiStudioMedia folder (library_root in studio.local.json). Where Studio code
   expects in-tree paths (media-workspaces, media-runtime, ...), the installer
   creates directory junctions into the data root -- only when the in-tree
   path is absent -- and records the layout in studio.local.json.
@@ -278,6 +279,39 @@ function Resolve-PythonInterpreter {
     return $null
 }
 # <<< probe functions <<<
+
+# >>> library-separation functions (extracted by freevideo-trial/Test-InstallerLibrarySeparation.ps1) >>>
+function Get-ConflatedLayout([string]$DataRoot, [string]$LibraryRoot) {
+    # The engine trees found under a CONFLATED root, or $null when the
+    # layout is not conflated. Conflated (INSTALL_FIXLIST #11) means:
+    # the data root IS the library root, library markers (library.db
+    # or library\) live there, and at least one engine tree lives
+    # there too -- one folder acting as both engine room and media
+    # archive, so a library rescan walks the whole workshop.
+    if (-not $DataRoot -or -not $LibraryRoot) { return $null }
+    if ($DataRoot.TrimEnd('\') -ine $LibraryRoot.TrimEnd('\')) { return $null }
+    $hasLibrary = (Test-Path -LiteralPath (Join-Many @($DataRoot, 'library.db')) -PathType Leaf) -or
+                  (Test-Path -LiteralPath (Join-Many @($DataRoot, 'library')) -PathType Container)
+    if (-not $hasLibrary) { return $null }
+    $trees = @()
+    foreach ($name in @('freevideo-trial', 'media-runtime', 'media-workspaces', 'conversation-engine', 'downloads')) {
+        if (Test-Path -LiteralPath (Join-Many @($DataRoot, $name)) -PathType Container) { $trees += $name }
+    }
+    if ($trees.Count -eq 0) { return $null }
+    return $trees
+}
+
+function Test-SeparatedLayout([string]$NewDataRoot, [string]$LibraryRoot, [string[]]$Trees) {
+    # Post-migration verification: every moved tree exists under the
+    # new data root and is gone from the library root. Anything else
+    # is a half-moved layout and must not be called success.
+    foreach ($name in $Trees) {
+        if (-not (Test-Path -LiteralPath (Join-Many @($NewDataRoot, $name)) -PathType Container)) { return $false }
+        if (Test-Path -LiteralPath (Join-Many @($LibraryRoot, $name)) -PathType Container) { return $false }
+    }
+    return $true
+}
+# <<< library-separation functions <<<
 function Join-Many([string[]]$Parts) { return [IO.Path]::Combine($Parts) }
 function Test-File([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Leaf) }
 function Test-Dir([string]$Path) { return (Test-Path -LiteralPath $Path -PathType Container) }
@@ -447,15 +481,68 @@ if (Test-File $ConfigPath) {
     try { $ExistingConfig = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { Write-Warn "studio.local.json exists but is not valid JSON; it will be backed up and rewritten." }
 }
+$script:DataRootGiven = [bool]$DataRoot
+# Library root (PR #22's own config key): env > config > sibling
+# AiStudioMedia folder. It is the media archive only -- never the
+# engine data root (INSTALL_FIXLIST #11).
+$LibraryRoot = $null
+if ($env:STUDIO_LIBRARY_ROOT) { $LibraryRoot = $env:STUDIO_LIBRARY_ROOT }
+elseif ($ExistingConfig -and $ExistingConfig.PSObject.Properties['library_root']) { $LibraryRoot = [string]$ExistingConfig.library_root }
+elseif ($ExistingConfig -and $ExistingConfig.PSObject.Properties['libraryRoot']) { $LibraryRoot = [string]$ExistingConfig.libraryRoot }
+else { $LibraryRoot = Join-Many @((Split-Path $RepoRoot -Parent), 'AiStudioMedia') }
+$script:LibraryRoot = [IO.Path]::GetFullPath($LibraryRoot)
 if ($LegacyLayout) {
     $DataRoot = 'D:\LEXI_App'
 } elseif (-not $DataRoot -and $ExistingConfig -and $ExistingConfig.PSObject.Properties['dataRoot']) {
     $DataRoot = [string]$ExistingConfig.dataRoot
     $script:DataRootFromConfig = $true
 } elseif (-not $DataRoot) {
-    $DataRoot = Join-Many @((Split-Path $RepoRoot -Parent), 'AiMediaStudio-data')  # sibling of clone, same drive; never C: by default
+    $DataRoot = Join-Many @($RepoRoot, 'data')  # <clone>\data: engine data under the app; the media library is the sibling AiStudioMedia folder
 }
 $DataRoot = [IO.Path]::GetFullPath($DataRoot)
+# --- Library/data separation migration (INSTALL_FIXLIST #11) -----------------
+# A first-generation clean install could inherit a CONFLATED root
+# from studio.local.json: one folder (the sibling AiStudioMedia)
+# acting as both data root and library root, engine trees and media
+# side by side. Separate it before anything else runs: the engine
+# trees move to <clone>\data (same drive, so renames, not copies),
+# library\ and library.db stay behind, and the rest of this
+# installer (config write, junction repair) repoints everything at
+# the new root. Verified before proceeding; a failed move deletes
+# nothing and the next run resumes the separation.
+if (-not $script:DataRootGiven -and -not $LegacyLayout) {
+    $conflatedTrees = @(Get-ConflatedLayout $DataRoot $script:LibraryRoot)
+    if ($conflatedTrees.Count -gt 0) {
+        $newDataRoot = Join-Many @($RepoRoot, 'data')
+        Write-Step 'Separating the media library from the engine data root'
+        Write-Info "Conflated layout: $DataRoot holds the library AND the engine trees ($($conflatedTrees -join ', '))."
+        Write-Info "Engine trees move to $newDataRoot; library\ and library.db stay in $($script:LibraryRoot)."
+        if ($script:DryRun) {
+            Write-Info '[WhatIf] Would move the engine trees and continue with the separated layout; nothing moved.'
+        } else {
+            New-Dir $newDataRoot
+            $moveFailed = $false
+            foreach ($tree in $conflatedTrees) {
+                $src = Join-Many @($DataRoot, $tree)
+                $dst = Join-Many @($newDataRoot, $tree)
+                if (Test-Path -LiteralPath $dst) {
+                    Write-Fail "Migration target already exists: $dst -- not overwriting it. Move it aside yourself, then re-run."
+                    $moveFailed = $true
+                    continue
+                }
+                try { Move-Item -LiteralPath $src -Destination $dst }
+                catch { Write-Fail "Moving $src to $dst failed: $($_.Exception.Message)"; $moveFailed = $true }
+            }
+            if ($moveFailed) { throw 'Library/data separation failed (see above). Nothing was deleted; fix the named problem and re-run -- the separation resumes where it stopped.' }
+            if (-not (Test-SeparatedLayout $newDataRoot $script:LibraryRoot $conflatedTrees)) {
+                throw 'Library/data separation could not be verified: a moved tree is missing from the new data root or still present in the library root. Nothing was deleted; inspect both roots and re-run.'
+            }
+            Write-Info 'Separation verified: engine trees under the new data root; the library is untouched.'
+            $DataRoot = $newDataRoot
+            $script:DataRootFromConfig = $false
+        }
+    }
+}
 $InPlace = ($DataRoot.TrimEnd('\') -ieq $RepoRoot.TrimEnd('\'))
 $DownloadDir = Join-Many @($DataRoot, 'downloads')
 $ExtractDir = Join-Many @($DownloadDir, 'extract')
@@ -697,6 +784,8 @@ if ($ExistingConfig) {
 $config['version'] = 1
 $config['dataRoot'] = $DataRoot
 $config['legacyLayout'] = [bool]$LegacyLayout
+$config['libraryRoot'] = $script:LibraryRoot
+$config['library_root'] = $script:LibraryRoot
 $config['paths'] = [ordered]@{
     workspaces       = $Workspaces
     mediaRuntime     = $MediaRuntime

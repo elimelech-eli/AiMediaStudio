@@ -63,8 +63,10 @@ venv/
 # env.ps1 is generated per-machine by the installer (template lives in
 # studio_config.ENV_TEMPLATE); untracked from git, regenerated on install.
 /freevideo-trial/env.ps1
-# Data root if placed inside the clone (default is outside it:
-# %USERPROFILE%\AiMediaStudio-data or a sibling AiMediaStudio-data/).
+# Data root: the standard layout puts engine data in <clone>\data
+# (INSTALL_FIXLIST #11); the media library is the sibling AiStudioMedia
+# folder, outside the clone. A legacy sibling data root is ignored too.
+/data/
 /AiMediaStudio-data/
 /studio-data/
 # Runtime root if relocated inside the clone under another name is the
