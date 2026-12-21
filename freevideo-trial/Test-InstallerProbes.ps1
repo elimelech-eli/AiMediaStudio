@@ -45,12 +45,16 @@ try {
 
         # Fake interpreter: imports succeed only for 'okmod'; anything
         # else spews a traceback on stderr and exits 1, exactly like a
-        # real python.exe facing a missing package.
+        # real python.exe facing a missing package. The module check
+        # pipes %* through findstr instead of a quoted comparison:
+        # PowerShell quotes the space-containing 'import <module>'
+        # argument, and the embedded double quotes in %* would break
+        # a naive "%ARGS%" string comparison in cmd.exe.
         $fake = Join-Path $tmp 'fake-python.cmd'
         $fakeBody = @(
             '@echo off'
-            'set "ARGS=%*"'
-            'if not "%ARGS:okmod=%"=="%ARGS%" exit /b 0'
+            'echo %* | findstr /C:"okmod" >nul 2>&1'
+            'if %ERRORLEVEL%==0 exit /b 0'
             'echo Traceback (most recent call last): 1>&2'
             'echo ModuleNotFoundError: No module named 1>&2'
             'exit /b 1'
