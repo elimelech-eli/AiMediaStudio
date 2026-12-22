@@ -51,6 +51,19 @@ RealEncoderConstructionTests runs the production loader against the
 real transformers whenever it is importable, so a version-shaped
 mismatch fails here instead of live.
 
+Round 6 (2026-12-22): stage 1 then died at the strict key check on
+the first canary after the recycle: the pinned clip_l.safetensors is
+a full-CLIP checkpoint whose 196 keys all carry the `text_model.`
+wrapper prefix, and the bare CLIPTextModel expects them unprefixed.
+The round-3 audit had compared key SETS (196/196) without modelling
+the prefix, and the load path never remapped it. The CLIP load now
+strips CLIP_TEXT_PREFIX before the strict check; the pinned T5 file
+was audited the same way and needs no remap (220/220 exact against
+the real header). PinnedEncoderKeyTests asserts both against the
+REAL pinned files' safetensors headers -- header reads only, no
+weights loaded -- whenever a pack is present (CHROMA_TEST_PACK_DIR);
+a synthetic key set would not have caught this, so none is offered.
+
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
 the engine siblings stubbed and the GPU modules faked at the worker
@@ -59,6 +72,7 @@ factory seam -- stdlib only, no torch, no GPU.
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -720,6 +734,71 @@ class ServiceErrorDetailTests(unittest.TestCase):
         self.assertNotIn('error_detail', state)
 
 
+class LeaseHonestyTests(unittest.TestCase):
+    """The first image job after a deploy/restart died as 'busy_video'
+    with no video job in existence (2026-12-22, twice): the worker
+    thread mapped EVERY BlockingIOError to busy_video, including the
+    runtime lease's 'Another process holds the installation lease'
+    from a straggler of the restart itself. The failure must be named
+    for what held the machine, and the lease take gets a bounded wait
+    for the straggler to clear instead of a dead job."""
+
+    def test_deliberate_busy_video_keeps_its_name(self):
+        self.assertEqual(
+            service_module._blocking_failure(BlockingIOError('busy_video')),
+            'busy_video')
+
+    def test_lease_contention_is_not_called_busy_video(self):
+        error = BlockingIOError('Another process holds the installation lease')
+        self.assertEqual(service_module._blocking_failure(error), 'lease_held')
+        self.assertEqual(service_module._blocking_failure(BlockingIOError()),
+                         'lease_held')
+
+    def _fake_locking(self, failures):
+        """A runtime_lock stand-in whose take refuses `failures` times
+        (or forever when failures is None) before yielding a lease."""
+        attempts = []
+
+        class FakeLease:
+            def __enter__(self):
+                attempts.append(1)
+                if failures is None or len(attempts) <= failures:
+                    raise BlockingIOError(
+                        'Another process holds the installation lease')
+                return 'descriptor'
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_runtime_lock(path, inherit=False):
+            return FakeLease()
+
+        locking = sys.modules['refinetest.locking']
+        previous = locking.runtime_lock
+        locking.runtime_lock = fake_runtime_lock
+        self.addCleanup(setattr, locking, 'runtime_lock', previous)
+        return attempts
+
+    def test_lease_wait_rides_out_a_transient_holder(self):
+        attempts = self._fake_locking(failures=2)
+        with service_module._runtime_lease('root', wait_seconds=30.) as lease:
+            self.assertEqual(lease, 'descriptor')
+        self.assertEqual(len(attempts), 3)
+
+    def test_lease_wait_gives_up_after_the_deadline(self):
+        self._fake_locking(failures=None)
+        with self.assertRaises(BlockingIOError):
+            with service_module._runtime_lease('root', wait_seconds=0.):
+                pass
+
+    def test_lease_body_refusal_is_never_retried(self):
+        attempts = self._fake_locking(failures=0)
+        with self.assertRaises(BlockingIOError):
+            with service_module._runtime_lease('root', wait_seconds=30.):
+                raise BlockingIOError('busy_video')
+        self.assertEqual(len(attempts), 1)
+
+
 class SkeletonInstallTests(unittest.TestCase):
     """The vendored skeleton is part of the refine install contract:
     admission must refuse without it, and every skeleton file must be
@@ -1068,22 +1147,23 @@ class RealEncoderConstructionTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def _write_checkpoint(self, model_cls, config):
+    def _write_checkpoint(self, model_cls, config, prefix=''):
         fixture = model_cls(config)
         state = {}
         for key, tensor in fixture.state_dict().items():
             tensor = tensor.detach().clone()
             if tensor.is_floating_point():
                 tensor = tensor.to(self.torch.float8_e4m3fn)
-            state[key] = tensor
+            state[prefix + key] = tensor
         path = Path(self.tmp.name) / 'encoder.safetensors'
         self.save_file(state, str(path), metadata={'format': 'pt'})
         return path
 
-    def _check(self, model_cls, config):
-        path = self._write_checkpoint(model_cls, config)
+    def _check(self, model_cls, config, prefix='', strip_prefix=None):
+        path = self._write_checkpoint(model_cls, config, prefix=prefix)
         model = chroma._load_text_encoder(model_cls, config, path,
-                                          self.torch.bfloat16)
+                                          self.torch.bfloat16,
+                                          strip_prefix=strip_prefix)
         params = list(model.parameters())
         self.assertTrue(params)
         for param in params:
@@ -1096,11 +1176,105 @@ class RealEncoderConstructionTests(unittest.TestCase):
             max_position_embeddings=32)
         self._check(self.transformers.CLIPTextModel, config)
 
+    def test_clip_checkpoint_with_wrapper_prefix_loads(self):
+        # The pinned CLIP-L file carries the full-CLIP `text_model.`
+        # prefix on every key; a checkpoint written that way must load
+        # through the loader's strip_prefix path, strict check intact
+        # (PinnedEncoderKeyTests proves the same against the real file).
+        config = self.transformers.CLIPTextConfig(
+            vocab_size=128, hidden_size=32, intermediate_size=64,
+            num_hidden_layers=1, num_attention_heads=2,
+            max_position_embeddings=32)
+        self._check(self.transformers.CLIPTextModel, config,
+                    prefix=chroma.CLIP_TEXT_PREFIX,
+                    strip_prefix=chroma.CLIP_TEXT_PREFIX)
+
     def test_t5_encoder_model_constructs_and_loads(self):
         config = self.transformers.T5Config(
             vocab_size=128, d_model=32, d_kv=16, d_ff=64,
             num_layers=1, num_heads=2)
         self._check(self.transformers.T5EncoderModel, config)
+
+
+class PinnedEncoderKeyTests(unittest.TestCase):
+    """The loader's key handling against the REAL pinned encoder files.
+
+    Round 6: the round-3 audit compared key sets (CLIP 196/196) and
+    blessed a load that the strict check then refused live, because
+    the pinned clip_l.safetensors prefixes every key with the
+    full-CLIP `text_model.` wrapper and the load path never remapped
+    it. A synthetic key set cannot catch that class of break, so this
+    class reads the actual files' safetensors headers (header only --
+    no weights are loaded) and asserts the loader's remapped key set
+    exactly satisfies the model built from the pack's real skeleton
+    config. It runs only when a real pack is present
+    (CHROMA_TEST_PACK_DIR=<pack dir>, the directory missing_files()
+    takes) and skips -- never fakes -- otherwise.
+    """
+
+    def setUp(self):
+        try:
+            import torch
+            import transformers
+            from safetensors import safe_open
+        except ImportError as exc:
+            self.skipTest(f'pinned key checks need the pinned library '
+                          f'stack: {exc}')
+        pack = os.environ.get('CHROMA_TEST_PACK_DIR', '').strip()
+        if not pack:
+            self.skipTest('CHROMA_TEST_PACK_DIR is not set; no real '
+                          'pack to verify the pinned encoder keys '
+                          'against')
+        self.pack = Path(pack)
+        self.skeleton = self.pack / chroma.SKELETON_DIR
+        self.clip_path = self.pack / chroma.FILES['clip']
+        self.t5_path = self.pack / chroma.FILES['t5']
+        for needed in (self.clip_path, self.t5_path,
+                       self.skeleton / 'text_encoder' / 'config.json',
+                       self.skeleton / 'text_encoder_2' / 'config.json'):
+            if not needed.is_file():
+                self.skipTest(f'pinned pack is incomplete: {needed} '
+                              'is not installed')
+        self.torch = torch
+        self.transformers = transformers
+        self.safe_open = safe_open
+
+    def _header_keys(self, path):
+        with self.safe_open(str(path), framework='pt',
+                            device='cpu') as handle:
+            return set(handle.keys())
+
+    def _model_keys(self, model_cls, config):
+        with self.torch.device('meta'):
+            model = model_cls._from_config(config)
+        return set(model.state_dict())
+
+    def test_clip_header_keys_match_after_prefix_strip(self):
+        header = self._header_keys(self.clip_path)
+        self.assertTrue(header)
+        self.assertTrue(
+            all(key.startswith(chroma.CLIP_TEXT_PREFIX)
+                for key in header),
+            'the pinned CLIP file no longer carries the text_model. '
+            'prefix on every key; re-audit before trusting the remap')
+        remapped = {chroma._strip_key_prefix(key, chroma.CLIP_TEXT_PREFIX)
+                    for key in header}
+        config = self.transformers.CLIPTextConfig.from_pretrained(
+            str(self.skeleton), subfolder='text_encoder',
+            local_files_only=True)
+        self.assertEqual(remapped,
+                         self._model_keys(self.transformers.CLIPTextModel,
+                                          config))
+
+    def test_t5_header_keys_match_unprefixed(self):
+        header = self._header_keys(self.t5_path)
+        self.assertTrue(header)
+        config = self.transformers.T5Config.from_pretrained(
+            str(self.skeleton), subfolder='text_encoder_2',
+            local_files_only=True)
+        self.assertEqual(header,
+                         self._model_keys(self.transformers.T5EncoderModel,
+                                          config))
 
 
 if __name__ == '__main__':

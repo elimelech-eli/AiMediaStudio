@@ -47,9 +47,22 @@ live refine (2026-12-22) died ~1 s into stage 1: the skeleton was
 still the black-forest-labs/FLUX.1-schnell hub repo, that repo is
 gated, and the Studio's credential-free downloads never gave the
 worker a HuggingFace token, so the first from_pretrained was refused
-outright. The encoder key checks the failure was initially suspected
-of tripping are exact (CLIP 196/196 keys, T5 220/220 including the
-tied embedding pair, both verified against the pinned files' headers).
+outright.
+
+Encoder keys (round 6, 2026-12-22): an early audit compared key SETS
+and reported CLIP 196/196, T5 220/220 -- true as sets of names modulo
+a wrapper prefix it never modelled, and the load path does no such
+normalization. The pinned clip_l.safetensors is a full-CLIP
+checkpoint: every one of its 196 keys carries the `text_model.`
+prefix, while the bare CLIPTextModel stage 1 builds expects
+unprefixed keys, so the strict check refused the encoder and stage 1
+died on the first canary after the recycle. _load_text_encoder now
+strips CLIP_TEXT_PREFIX for the CLIP load; verified against the real
+pinned file's header and the skeleton config's model, the stripped
+set matches exactly (196/196). The pinned T5 file's keys match
+T5EncoderModel exactly as shipped (220/220, no remap) -- verified the
+same way, not assumed by analogy. PinnedEncoderKeyTests re-checks
+both against the real files' headers whenever the pack is present.
 """
 import gc
 import inspect
@@ -191,7 +204,20 @@ def release_resident_memory():
     return {'vram_free_bytes': vram_free, 'ram_free_bytes': ram_free}
 
 
-def _load_text_encoder(model_cls, config, path, dtype):
+# The pinned CLIP-L checkpoint is a full-CLIP file: all 196 keys carry
+# the text tower's `text_model.` wrapper prefix. The bare CLIPTextModel
+# built from the skeleton's text_encoder config expects the same keys
+# unprefixed, so the CLIP load strips this prefix (see the module
+# docstring; PinnedEncoderKeyTests verifies the strip against the real
+# file's header). The pinned T5 file needs no remap.
+CLIP_TEXT_PREFIX = "text_model."
+
+
+def _strip_key_prefix(key, prefix):
+    return key[len(prefix):] if prefix and key.startswith(prefix) else key
+
+
+def _load_text_encoder(model_cls, config, path, dtype, strip_prefix=None):
     """Build an encoder from its config and pour the pinned single-file
     checkpoint into it. FP8 weights land in a bf16 model (the state-dict
     copy casts); any key mismatch means the pinned file is not the
@@ -205,10 +231,20 @@ def _load_text_encoder(model_cls, config, path, dtype):
     weights directly under `dtype` (local_torch_dtype), the same call
     the Qwen3-VL loader uses (prompt_vlm/load.py). Plain
     model_cls(config) would build in the config's default fp32 and
-    double the T5 stage's host footprint before any cast."""
+    double the T5 stage's host footprint before any cast.
+
+    strip_prefix remaps checkpoint keys before the strict check: the
+    pinned CLIP-L file's keys all carry the full-CLIP `text_model.`
+    wrapper prefix the bare CLIPTextModel does not expect (round 6:
+    the strict check refused the very first canary load). Only the
+    CLIP load passes it; the T5 file's keys already match as shipped.
+    """
     from safetensors.torch import load_file
     model = model_cls._from_config(config, dtype=dtype)
     state = load_file(str(path))
+    if strip_prefix:
+        state = {_strip_key_prefix(key, strip_prefix): tensor
+                 for key, tensor in state.items()}
     try:
         incompatible = model.load_state_dict(state, strict=False)
     finally:
@@ -246,7 +282,7 @@ def _encode_prompt(paths, prompt, progress=None, cancel=None):
         clip = _load_text_encoder(
             CLIPTextModel, CLIPTextConfig.from_pretrained(
                 skeleton, subfolder="text_encoder", local_files_only=True),
-            paths["clip"], torch.bfloat16)
+            paths["clip"], torch.bfloat16, strip_prefix=CLIP_TEXT_PREFIX)
         t5 = _load_text_encoder(
             T5EncoderModel, T5Config.from_pretrained(
                 skeleton, subfolder="text_encoder_2", local_files_only=True),
