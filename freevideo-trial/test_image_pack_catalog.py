@@ -85,6 +85,19 @@ class ShippedCatalogTest(unittest.TestCase):
             self.assertIsNotNone(row['sha256'])
             self.assertTrue(row['sources'][0]['url'].startswith(
                 'https://huggingface.co/Comfy-Org/Z-Image-Turbo/'))
+        # The Chroma pipeline skeleton is vendored too: its upstream
+        # repo is gated on HuggingFace, so its rows are the catalog's
+        # one ModelScope-sourced family (see image_pack.validate_catalog).
+        skeleton = [row for row in optional
+                    if row['component'] == 'chroma_skeleton']
+        self.assertEqual(len(skeleton), 12)
+        for row in skeleton:
+            self.assertIsNotNone(row['sha256'])
+            self.assertEqual([s['id'] for s in row['sources']], ['modelscope'])
+            self.assertTrue(row['sources'][0]['url'].startswith(
+                'https://www.modelscope.cn/models/black-forest-labs/'
+                'FLUX.1-schnell/resolve/master/'))
+            self.assertTrue(row['file'].startswith('chroma/skeleton/'))
 
 
 class ValidatorTeethTest(unittest.TestCase):
@@ -109,6 +122,42 @@ class ValidatorTeethTest(unittest.TestCase):
     def test_unpinned_required_hash_rejected(self):
         spec = copy.deepcopy(SPEC)
         spec['groups']['image'][0]['sha256'] = None
+        with self.assertRaises(PACK.PackError):
+            PACK.validate_catalog(spec)
+
+    def _skeleton_row(self, spec):
+        return next(row for row in spec['groups']['optional']
+                    if row['component'] == 'chroma_skeleton')
+
+    def test_skeleton_source_host_enforced(self):
+        spec = copy.deepcopy(SPEC)
+        row = self._skeleton_row(spec)
+        row['sources'][0]['url'] = ('https://modelscope.cn/models/'
+                                    'black-forest-labs/FLUX.1-schnell/'
+                                    'resolve/master/model_index.json')
+        with self.assertRaises(PACK.PackError):
+            PACK.validate_catalog(spec)
+
+    def test_skeleton_source_id_enforced(self):
+        spec = copy.deepcopy(SPEC)
+        row = self._skeleton_row(spec)
+        row['sources'][0]['id'] = 'official'
+        with self.assertRaises(PACK.PackError):
+            PACK.validate_catalog(spec)
+
+    def test_optional_row_with_two_sources_rejected(self):
+        spec = copy.deepcopy(SPEC)
+        row = spec['groups']['optional'][0]
+        row['sources'] = row['sources'] + [dict(row['sources'][0])]
+        with self.assertRaises(PACK.PackError):
+            PACK.validate_catalog(spec)
+
+    def test_community_row_with_modelscope_url_rejected(self):
+        spec = copy.deepcopy(SPEC)
+        row = spec['groups']['optional'][0]
+        row['sources'][0]['url'] = ('https://www.modelscope.cn/models/'
+                                    'lodestones/Chroma/resolve/master/'
+                                    'ae.safetensors')
         with self.assertRaises(PACK.PackError):
             PACK.validate_catalog(spec)
 

@@ -430,6 +430,15 @@ class Service:
                 elif phase == 'error':
                     code = row.get('code')
                     result = dict(phase='failed', error=code if code in ERRORS else 'generation_failed')
+                    # Carry the worker's exception type + message through
+                    # to the Studio's event log (see worker.serve): the
+                    # mapped code alone once left a fatal stage-1 failure
+                    # with no diagnosable evidence anywhere.
+                    detail = row.get('error_detail')
+                    if isinstance(detail, str) and detail:
+                        etype = row.get('error_type')
+                        prefix = f'{etype}: ' if isinstance(etype, str) and etype else ''
+                        result['error_detail'] = (prefix + detail)[:1000]
                     if code == 'no_memory':
                         result['message_zh'] = '内存或显存不足，请降低图像尺寸或减少参考图。'
                 else:

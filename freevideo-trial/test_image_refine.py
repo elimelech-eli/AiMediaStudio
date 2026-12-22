@@ -11,6 +11,17 @@ behind the first: worker.serve read runner.stats() after the refine
 stage closed the runner, so threading the field through alone would have
 turned every refine job into a failure.
 
+Round 3 (2026-12-22): with the choreography in place, the first live
+refine died ~1 s into stage 1 as a bare generation_failed. The stage's
+config/tokenizer/scheduler skeleton was still resolved from the
+black-forest-labs/FLUX.1-schnell hub repo at job time; that repo is
+gated and the worker carries no HuggingFace credential, so the first
+from_pretrained was refused outright. The skeleton is now vendored
+into the pack (catalog component chroma_skeleton) and loaded with
+local_files_only=True, and a stage failure now carries the exception's
+type + message from the worker through the Service into the Studio's
+event log, so a bare code is never the only evidence again.
+
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
 the engine siblings stubbed and the GPU modules faked at the worker
@@ -129,7 +140,7 @@ class AdmissionTests(unittest.TestCase):
 
     def install_chroma_files(self):
         base = image_pack.base(str(self.root))
-        for rel in chroma.FILES.values():
+        for rel in list(chroma.FILES.values()) + list(chroma.SKELETON_FILES):
             path = base / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'component')
@@ -327,7 +338,7 @@ class StagingOrderTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.pack = Path(self.tmp.name)
-        for rel in chroma.FILES.values():
+        for rel in list(chroma.FILES.values()) + list(chroma.SKELETON_FILES):
             path = self.pack / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'component')
@@ -418,6 +429,319 @@ class WorkerHandoffTests(WorkerRefineTests):
         self.assertNotIn('result', [row.get('phase') for row in rows])
         self.assertFalse(target.exists())
         self.assertEqual(self.events, [])
+
+    def test_gate_failure_error_row_carries_exception_detail(self):
+        def starved():
+            raise MemoryError('the previous stage did not release the host')
+        chroma.release_resident_memory = starved
+        chroma.refine = self.recording_refine
+        target = Path(self.tmp.name) / 'out.png'
+        rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
+        errors = [row for row in rows if row.get('phase') == 'error']
+        self.assertEqual(len(errors), 1, rows)
+        self.assertEqual(errors[0].get('error_type'), 'MemoryError')
+        self.assertIn('did not release the host',
+                      errors[0].get('error_detail', ''))
+
+
+class _ExplodingRunner(FakeRunner):
+    def generate(self, prompt, **kwargs):
+        raise RuntimeError('skeleton went missing')
+
+
+class WorkerErrorDetailTests(WorkerRefineTests):
+    """A stage failure must reach the parent with the exception's type
+    and message attached: the mapped code alone ('generation_failed')
+    is not diagnosable evidence in the Studio's event log."""
+
+    def test_error_row_carries_exception_type_and_message(self):
+        self.runner = _ExplodingRunner()
+        target = Path(self.tmp.name) / 'out.png'
+        rows = self.serve(None, target)
+        errors = [row for row in rows if row.get('phase') == 'error']
+        self.assertEqual(len(errors), 1, rows)
+        self.assertEqual(errors[0].get('code'), 'generation_failed')
+        self.assertEqual(errors[0].get('error_type'), 'RuntimeError')
+        self.assertIn('skeleton went missing',
+                      errors[0].get('error_detail', ''))
+        self.assertNotIn('result', [row.get('phase') for row in rows])
+        self.assertFalse(target.exists())
+
+
+class ServiceErrorDetailTests(unittest.TestCase):
+    """Service.infer threads the worker's exception detail into the job
+    state whose message finish_image writes to the event log."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.service = make_service(self.tmp.name, self.tmp.name)
+
+    def infer_error(self, row):
+        import queue as queue_module
+        session = types.SimpleNamespace(rows=queue_module.Queue(), sent=[])
+        session.send = lambda **kwargs: session.sent.append(kwargs)
+        session.rows.put(row)
+        value = dict(JOB, images=[], loras=[],
+                     path=str(Path(self.tmp.name) / 'out.png'))
+        self.service.infer(session, value)
+        return self.service.state
+
+    def test_error_detail_reaches_job_state(self):
+        state = self.infer_error({'phase': 'error', 'code': 'generation_failed',
+                                  'error_type': 'GatedRepoError',
+                                  'error_detail': '401 Client Error: gated repo'})
+        self.assertEqual(state['phase'], 'failed')
+        self.assertEqual(state['error'], 'generation_failed')
+        self.assertEqual(state['error_detail'],
+                         'GatedRepoError: 401 Client Error: gated repo')
+
+    def test_error_without_detail_stays_bare(self):
+        state = self.infer_error({'phase': 'error', 'code': 'generation_failed'})
+        self.assertEqual(state['error'], 'generation_failed')
+        self.assertNotIn('error_detail', state)
+
+
+class SkeletonInstallTests(unittest.TestCase):
+    """The vendored skeleton is part of the refine install contract:
+    admission must refuse without it, and every skeleton file must be
+    a pinned catalog row (the pack is the only way files arrive)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pack = Path(self.tmp.name)
+
+    def install(self, rels):
+        for rel in rels:
+            path = self.pack / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'component')
+
+    def test_missing_files_cover_weights_and_skeleton(self):
+        missing = chroma.missing_files(str(self.pack))
+        wanted = {str(self.pack / rel) for rel in
+                  list(chroma.FILES.values()) + list(chroma.SKELETON_FILES)}
+        self.assertEqual(set(missing), wanted)
+
+    def test_require_installed_names_missing_skeleton_file(self):
+        self.install(chroma.FILES.values())
+        with self.assertRaises(ValueError) as caught:
+            chroma.require_installed(str(self.pack))
+        self.assertIn('Chroma refine not installed', str(caught.exception))
+        self.assertIn('model_index.json', str(caught.exception))
+
+    def test_skeleton_files_are_pinned_catalog_rows(self):
+        rows = {row['file']: row for row in image_pack.optional_rows()}
+        for rel in chroma.SKELETON_FILES:
+            row = rows[rel]
+            self.assertEqual(row['component'], 'chroma_skeleton')
+            self.assertRegex(row['sha256'], r'^[0-9a-f]{64}$')
+            suffix = rel[len('chroma/skeleton/'):]
+            self.assertEqual(row['sources'], [{
+                'id': 'modelscope',
+                'url': 'https://www.modelscope.cn/models/black-forest-labs/'
+                       'FLUX.1-schnell/resolve/master/' + suffix}])
+
+
+class _NoGrad:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeTensor:
+    def cpu(self):
+        return self
+
+
+class _FakeEncoderModel:
+    def load_state_dict(self, state, strict=False):
+        return types.SimpleNamespace(missing_keys=[], unexpected_keys=[])
+
+
+def _fake_library_boundary():
+    """Fake torch/transformers/diffusers/safetensors modules that record
+    every from_pretrained / from_single_file call, so the real stage
+    functions can run end to end with no GPU and no hub."""
+    calls = []
+
+    torch = types.ModuleType('torch')
+    torch.bfloat16 = 'bf16'
+    torch.no_grad = _NoGrad
+
+    class _Generator:
+        def __init__(self, device=None):
+            pass
+
+        def manual_seed(self, seed):
+            return self
+    torch.Generator = _Generator
+
+    def config_cls(name):
+        def from_pretrained(cls, *args, **kwargs):
+            calls.append((name, args, kwargs))
+            return object()
+        return type(name, (), {'from_pretrained': classmethod(from_pretrained)})
+
+    def model_cls(name):
+        def from_config(cls, *args, **kwargs):
+            calls.append((name, args, kwargs))
+            return _FakeEncoderModel()
+        return type(name, (), {'from_config': classmethod(from_config)})
+
+    def tokenizer_cls(name):
+        def from_pretrained(cls, *args, **kwargs):
+            calls.append((name, args, kwargs))
+            return object()
+        return type(name, (), {'from_pretrained': classmethod(from_pretrained)})
+
+    transformers = types.ModuleType('transformers')
+    transformers.CLIPTextConfig = config_cls('CLIPTextConfig')
+    transformers.T5Config = config_cls('T5Config')
+    transformers.CLIPTextModel = model_cls('CLIPTextModel')
+    transformers.T5EncoderModel = model_cls('T5EncoderModel')
+    transformers.CLIPTokenizer = tokenizer_cls('CLIPTokenizer')
+    transformers.T5TokenizerFast = tokenizer_cls('T5TokenizerFast')
+
+    class FakeEncodePipe:
+        def encode_prompt(self, prompt, prompt_2, device=None,
+                          max_sequence_length=None):
+            calls.append(('encode_prompt', (prompt, prompt_2),
+                          {'device': device,
+                           'max_sequence_length': max_sequence_length}))
+            return _FakeTensor(), _FakeTensor(), _FakeTensor()
+
+    class FakeVae:
+        def enable_tiling(self):
+            calls.append(('vae.enable_tiling', (), {}))
+
+    class FakeDenoisePipe:
+        def __init__(self, vae):
+            self.vae = vae
+
+        def enable_model_cpu_offload(self):
+            calls.append(('enable_model_cpu_offload', (), {}))
+
+        def __call__(self, **kwargs):
+            calls.append(('denoise_call', (), kwargs))
+            return types.SimpleNamespace(images=['REFINED-IMG'])
+
+    def pipe_from_pretrained(cls, *args, **kwargs):
+        calls.append(('FluxImg2ImgPipeline', args, kwargs))
+        if kwargs.get('transformer') is None:
+            return FakeEncodePipe()
+        return FakeDenoisePipe(kwargs.get('vae'))
+
+    def single_file(name, factory):
+        def load(cls, *args, **kwargs):
+            calls.append((name, args, kwargs))
+            return factory()
+        return classmethod(load)
+
+    diffusers = types.ModuleType('diffusers')
+    diffusers.FluxImg2ImgPipeline = type(
+        'FluxImg2ImgPipeline', (),
+        {'from_pretrained': classmethod(pipe_from_pretrained)})
+    diffusers.FluxTransformer2DModel = type(
+        'FluxTransformer2DModel', (),
+        {'from_single_file': single_file('FluxTransformer2DModel.from_single_file',
+                                         object)})
+    diffusers.AutoencoderKL = type(
+        'AutoencoderKL', (),
+        {'from_single_file': single_file('AutoencoderKL.from_single_file',
+                                         FakeVae)})
+    diffusers.GGUFQuantizationConfig = type(
+        'GGUFQuantizationConfig', (),
+        {'__init__': lambda self, compute_dtype=None: None})
+
+    safetensors = types.ModuleType('safetensors')
+    safetensors_torch = types.ModuleType('safetensors.torch')
+    safetensors_torch.load_file = lambda path: {}
+    safetensors.torch = safetensors_torch
+
+    modules = {'torch': torch, 'transformers': transformers,
+               'diffusers': diffusers, 'safetensors': safetensors,
+               'safetensors.torch': safetensors_torch}
+    return calls, modules
+
+
+class _FakeModules:
+    def __init__(self, mapping):
+        self.mapping = mapping
+
+    def __enter__(self):
+        self.saved = {name: sys.modules.get(name) for name in self.mapping}
+        sys.modules.update(self.mapping)
+
+    def __exit__(self, *exc):
+        for name, previous in self.saved.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+        return False
+
+
+class StageBoundaryTests(unittest.TestCase):
+    """The REAL stage functions with fakes only at the library boundary:
+    every config, tokenizer and pipeline resolution must target the
+    vendored pack skeleton with local_files_only=True -- never the
+    gated hub repo whose refusal killed stage 1 live."""
+
+    RESOLVERS = ('CLIPTextConfig', 'T5Config', 'CLIPTokenizer',
+                 'T5TokenizerFast', 'FluxImg2ImgPipeline')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pack = Path(self.tmp.name)
+        self.skeleton = self.pack / 'chroma' / 'skeleton'
+        self.paths = {
+            'transformer': self.pack / 'chroma' / 'Chroma1-HD-Q4_K_M.gguf',
+            't5': self.pack / 'chroma' / 't5xxl_fp8_e4m3fn.safetensors',
+            'clip': self.pack / 'chroma' / 'clip_l.safetensors',
+            'vae': self.pack / 'chroma' / 'ae.safetensors',
+            'skeleton': self.skeleton,
+        }
+        self.calls, self.modules = _fake_library_boundary()
+
+    def assert_all_local(self):
+        self.assertTrue(self.calls)
+        for kind, args, kwargs in self.calls:
+            for arg in args:
+                self.assertNotIn('black-forest-labs', str(arg), kind)
+            if kind in self.RESOLVERS:
+                self.assertEqual(args[0], str(self.skeleton), kind)
+                self.assertIs(kwargs.get('local_files_only'), True, kind)
+
+    def test_encode_prompt_resolves_only_the_local_skeleton(self):
+        with _FakeModules(self.modules):
+            embeds = chroma._encode_prompt(self.paths, 'a portrait')
+        self.assert_all_local()
+        kinds = [call[0] for call in self.calls]
+        for kind in self.RESOLVERS:
+            self.assertIn(kind, kinds)
+        encode_call = next(c for c in self.calls if c[0] == 'encode_prompt')
+        self.assertEqual(encode_call[1], ('a portrait', 'a portrait'))
+        self.assertEqual(encode_call[2], {'device': 'cpu',
+                                          'max_sequence_length': 256})
+        self.assertEqual(len(embeds), 3)
+
+    def test_denoise_resolves_only_the_local_skeleton(self):
+        embeds = (_FakeTensor(), _FakeTensor(), _FakeTensor())
+        with _FakeModules(self.modules):
+            image = chroma._denoise(self.paths, 'BASE', embeds,
+                                    denoise=0.35, steps=24, cfg=3.5,
+                                    seed=424242)
+        self.assertEqual(image, 'REFINED-IMG')
+        self.assert_all_local()
+        kinds = [call[0] for call in self.calls]
+        self.assertIn('FluxTransformer2DModel.from_single_file', kinds)
+        self.assertIn('AutoencoderKL.from_single_file', kinds)
+        self.assertIn('denoise_call', kinds)
 
 
 def _load_image_runner():

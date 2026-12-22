@@ -523,7 +523,9 @@ class Studio:
                     name=uuid.uuid4().hex+'.png';shutil.copyfile(source,uploads_root()/name)
                     row.update(status='completed',image=name);break
                 if state['phase'] in ('failed','cancelled'):
-                    row.update(status=state['phase'],message=state.get('error','Image cancelled'));break
+                    row.update(status=state['phase'],message=state.get('error','Image cancelled'))
+                    if state.get('error_detail'):row['error_detail']=state['error_detail']
+                    break
                 try:write_json(folder/'job.json',row)
                 except PermissionError as exc:LOG.record('warning','image','Progress-file update delayed by Windows',row['settings'].get('workspace_id'),row['id'],str(exc))
                 time.sleep(.4)
@@ -533,7 +535,11 @@ class Studio:
                 try:self.image_service.cancel(key);self.image_service.stop_for_generation()
                 except Exception as stop_error:LOG.record('error','image','Could not stop failed image worker',row['settings'].get('workspace_id'),row['id'],str(stop_error))
         finally:
-            LOG.record('error' if row.get('status')=='failed' else 'info','image','Image generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
+            # The event details carry the worker's exception type + message
+            # when the service passed one up: the mapped code alone
+            # ('generation_failed') is not diagnosable evidence.
+            detail=row.get('error_detail');message=row.get('message')
+            LOG.record('error' if row.get('status')=='failed' else 'info','image','Image generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],message if not detail else f'{message}: {detail}')
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
                 from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))

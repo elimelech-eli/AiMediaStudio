@@ -45,6 +45,7 @@ OFFLINE_TRANSFER_REASONS = frozenset(('curl-5', 'curl-6', 'curl-7'))
 # rows once died as invalid_catalog).
 REQUIRED_COMPONENTS = ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor', 'lora')
 OPTIONAL_COMPONENTS = REQUIRED_COMPONENTS + ('chroma_dit', 'chroma_te', 'chroma_vae',
+                                             'chroma_skeleton',
                                              'zimage_dit', 'zimage_te', 'zimage_vae')
 
 
@@ -176,6 +177,10 @@ def validate_catalog(spec):
         # and its sha256 may be null only until pinned -- te_choice refuses to
         # load an optional file whose hash is not pinned, so integrity for the
         # official rows above is unchanged and unpinned weights never load.
+        # The one exception to the HuggingFace source shape is the Chroma
+        # skeleton: black-forest-labs/FLUX.1-schnell is a gated repo and the
+        # Studio's downloads carry no HF credential, so those rows name the
+        # project's ModelScope mirror of the identical tree instead.
         optional = spec['groups'].get('optional', [])
         if len({r['file'] for r in optional}) != len(optional) or \
                 {r['file'] for r in optional} & {r['file'] for r in found}:
@@ -186,10 +191,14 @@ def validate_catalog(spec):
                     or not (row['sha256'] is None or re.fullmatch('[0-9a-f]{64}', row['sha256']))
                     or row['component'] not in OPTIONAL_COMPONENTS
                     or row.get('community') is not True
-                    or [s['id'] for s in row['sources']] != ['community']):
+                    or len(row['sources']) != 1):
                 raise PackError('invalid_catalog')
-            url = urlsplit(row['sources'][0]['url'])
-            if url.scheme != 'https' or url.netloc != 'huggingface.co' or url.username or url.password:
+            source = row['sources'][0]
+            url = urlsplit(source['url'])
+            host = {'community': 'huggingface.co',
+                    'modelscope': 'www.modelscope.cn'}.get(source['id'])
+            if (host is None or url.scheme != 'https' or url.netloc != host
+                    or url.username or url.password):
                 raise PackError('invalid_catalog')
     except (KeyError, TypeError, ValueError) as error:
         raise PackError('invalid_catalog') from error
