@@ -161,6 +161,31 @@ denoise-call test now fails on EITHER seam -- the mask
 ValueError or the CFG AttributeError -- and passes only once
 the call is past both.
 
+Round 11 (2026-12-22): the walk-forward probe then ran the
+tiny refine with REAL components (real GGUF transformer + VAE
++ pipeline, 256x256 / 8 steps) and got past latent prep and
+the conditional transformer pass, dying in the UNCONDITIONAL
+pass (pipeline line 955 -> context_embedder -> GGUF linear):
+RuntimeError: Expected all tensors to be on the same device,
+but got mat1 is on cpu, different from other tensors on
+cuda:0. Stage 1 hands its embeds off on the CPU (they cross a
+process boundary), and the pinned pipeline never moves
+PROVIDED embeds -- encode_prompt device-places only embeds it
+encodes itself. _denoise now moves all four handed-off tensors
+onto the pipeline's execution device before the call.
+PinnedTinyRefineTests runs the whole production refine end to
+end -- real pack, real GGUF, real pipeline, 256x256 / 8 steps,
+CUDA required -- red with that RuntimeError on pre-fix code,
+green (a completed refined image) once the embeds are placed.
+The same probe exposed a silent companion defect: the call
+passed no height/width, the pinned pipeline defaults both to
+1024 and resizes the input to fit (the 256x256 probe came
+back 1024x1024), so _denoise now passes the base image's own
+dimensions; the boundary fakes grew the matching surface
+(_FakeTensor.to recording its target, an _execution_device on
+the fake pipe) and the boundary test asserts both the
+placement and the dimensions.
+
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
 the engine siblings stubbed and the GPU modules faked at the worker
@@ -954,6 +979,13 @@ class _FakeTensor:
     def cpu(self):
         return self
 
+    def to(self, *args, **kwargs):
+        # Round 11: _denoise device-places the handed-off tensors;
+        # record the target so the boundary test can assert the
+        # placement happened, on this object.
+        self.moved_to = args[0] if args else kwargs.get('device')
+        return self
+
 
 class _FakeIndexTensor:
     """List-backed stand-in for the small index tensors stage 1's
@@ -1095,6 +1127,10 @@ def _fake_library_boundary():
             calls.append(('vae.enable_tiling', (), {}))
 
     class FakeDenoisePipe:
+        # Round 11: _denoise reads the pipeline's execution device
+        # to place the handed-off embeds; the fake's is 'cpu'.
+        _execution_device = 'cpu'
+
         def __init__(self, vae):
             self.vae = vae
 
@@ -1239,10 +1275,12 @@ class StageBoundaryTests(unittest.TestCase):
         mask = _FakeTensor()
         negative_embeds = _FakeTensor()
         negative_mask = _FakeTensor()
-        embeds = (_FakeTensor(), _FakeTensor(), _FakeTensor(), mask,
+        prompt_embeds = _FakeTensor()
+        embeds = (prompt_embeds, _FakeTensor(), _FakeTensor(), mask,
                   negative_embeds, negative_mask)
+        base = types.SimpleNamespace(height=1216, width=832)
         with _FakeModules(self.modules):
-            image = chroma._denoise(self.paths, 'BASE', embeds,
+            image = chroma._denoise(self.paths, base, embeds,
                                     denoise=0.35, steps=24, cfg=3.5,
                                     seed=424242)
         self.assertEqual(image, 'REFINED-IMG')
@@ -1279,6 +1317,19 @@ class StageBoundaryTests(unittest.TestCase):
                       negative_mask)
         self.assertNotIn('pooled_prompt_embeds', denoise_call[2])
         self.assertNotIn('text_ids', denoise_call[2])
+        # Round 11: all four handed-off tensors are placed on the
+        # pipeline's execution device before the call (the fake
+        # pipe's is 'cpu'; .to returns self, so the call still
+        # carries the same objects), and the call carries the base
+        # image's own dimensions -- the real pipeline defaults to
+        # 1024x1024 and resizes when they are absent.
+        for tensor in (prompt_embeds, mask, negative_embeds,
+                       negative_mask):
+            self.assertEqual(tensor.moved_to, 'cpu')
+        self.assertIs(denoise_call[2].get('prompt_embeds'),
+                      prompt_embeds)
+        self.assertEqual(denoise_call[2].get('height'), 1216)
+        self.assertEqual(denoise_call[2].get('width'), 832)
 
 
 def _load_image_runner():
@@ -1901,6 +1952,74 @@ class PinnedDenoiseCallTests(unittest.TestCase):
                     f'negative prompt through a None encoder: {exc}')
             except Exception:
                 pass  # past both seams; a later failure is the pass
+
+
+class PinnedTinyRefineTests(unittest.TestCase):
+    """The whole refine, end to end, on the REAL pinned stack:
+    the production chroma.refine over a tiny 256x256 image at 8
+    steps -- real pack, real stage-1 encode, real 5.57 GB GGUF
+    transformer, real VAE, real ChromaImg2ImgPipeline, real
+    denoise loop, real decode.
+
+    Round 11: every earlier pinned class covered a stage
+    boundary -- keys, tokenizers, construction, the call's
+    validation -- and the tiny refine still died inside the
+    diffusion loop itself, in the unconditional pass:
+    RuntimeError: Expected all tensors to be on the same device,
+    but got mat1 is on cpu, different from other tensors on
+    cuda:0 (pipeline line 955 -> context_embedder -> GGUF
+    linear). Stage 1 hands its embeds off on the CPU and the
+    pinned pipeline never device-places PROVIDED embeds, so the
+    negative embeds met the offloaded cuda:0 GGUF weight from
+    the CPU. No boundary fake can catch that: it needs the real
+    model executing on a real device. This class therefore runs
+    the production refine whole, gated on the real pack
+    (CHROMA_TEST_PACK_DIR, admission-checked through production
+    require_installed), the pinned stack, AND a CUDA device --
+    the seam cannot occur without one. Skips -- never fakes --
+    when any of the three is absent. On pre-fix code the refine
+    raises the device RuntimeError and the test fails; after
+    _denoise places the handed-off tensors on the pipeline's
+    execution device, the refine completes and returns the
+    repainted image.
+    """
+
+    PROBE = 'a photograph of a woman'
+
+    def setUp(self):
+        try:
+            import diffusers  # noqa: F401
+            import torch
+            import transformers  # noqa: F401
+            from PIL import Image  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f'pinned tiny-refine checks need the '
+                          f'pinned library stack: {exc}')
+        pack = os.environ.get('CHROMA_TEST_PACK_DIR', '').strip()
+        if not pack:
+            self.skipTest('CHROMA_TEST_PACK_DIR is not set; no real '
+                          'pack to refine against')
+        self.pack = Path(pack)
+        try:
+            chroma.require_installed(self.pack)
+        except Exception as exc:
+            self.skipTest(f'pinned pack is incomplete: {exc}')
+        if not torch.cuda.is_available():
+            self.skipTest('the embed device seam needs a CUDA '
+                          'execution device; none is available')
+
+    def test_tiny_real_refine_completes_end_to_end(self):
+        from PIL import Image
+        image = Image.new('RGB', (256, 256), (120, 90, 60))
+        out = chroma.refine(str(self.pack), image, self.PROBE,
+                            denoise=0.35, steps=8, cfg=3.5,
+                            seed=424242)
+        self.assertEqual(out.size, (256, 256),
+                         'the refine did not return an image of '
+                         'the input size')
+        self.assertNotEqual(out.tobytes(), image.tobytes(),
+                            'the refine returned the base image '
+                            'untouched; no denoise ran')
 
 
 if __name__ == '__main__':
