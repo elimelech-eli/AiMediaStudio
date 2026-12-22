@@ -172,6 +172,33 @@ from the embeds' shapes and falls back to the transformer's
 dtype. PinnedDenoiseCallTests now fails on BOTH seams -- the
 round-9 mask ValueError and this AttributeError -- and passes
 only once the call is past check_inputs AND the CFG branch.
+
+Embed device placement (round 11, 2026-12-22): past the CFG
+branch at last, the walk-forward probe (real GGUF + VAE +
+pipeline, tiny 256x256 / 8-step refine on the PC) completed
+latent prep and the conditional transformer pass, then died in
+the UNCONDITIONAL pass (pipeline line 955 -> transformer
+context_embedder -> GGUF linear): RuntimeError: Expected all
+tensors to be on the same device, but got mat1 is on cpu,
+different from other tensors on cuda:0. Stage 1 hands its embeds
+off on the CPU by design (they cross a process boundary), and
+the pinned pipeline never moves PROVIDED embeds: encode_prompt
+only device-places embeds it encodes itself, and __call__ hands
+both pairs to the transformer as given. The offloaded GGUF
+weights execute on cuda:0, so the handed-off tensors must
+already live there. _denoise now moves all four handed-off
+tensors -- both embed pairs and both masks -- onto the
+pipeline's execution device before the call.
+PinnedTinyRefineTests runs the whole production refine (real
+pack, real GGUF, real pipeline, 256x256 / 8 steps) whenever the
+pack, the pinned stack, and a CUDA device are present: red with
+this RuntimeError on pre-fix code, green -- a completed refined
+image -- once the embeds are placed. The same probe exposed a
+silent companion defect: the call passed no height/width, and
+the pinned pipeline defaults both to 1024 and resizes the input
+to fit, so the 256x256 probe image came back 1024x1024 -- every
+production refine would have been handed back square. _denoise
+now passes the base image's own dimensions.
 """
 import gc
 from pathlib import Path
@@ -642,6 +669,22 @@ def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
     negative prompt itself unless negative_prompt_embeds are
     handed over -- through a text encoder this pipeline does not
     have (round 10).
+
+    The handed-off tensors arrive on the CPU (stage 1's side of
+    the process boundary) and the pipeline never device-places
+    PROVIDED embeds -- encode_prompt only moves embeds it encodes
+    itself -- while the offloaded GGUF weights execute on the
+    pipeline's device. All four tensors are moved onto that
+    device before the call; on CPU tensors the unconditional
+    pass died inside the transformer's context embedder against
+    a cuda:0 GGUF weight (round 11).
+
+    The call also passes the base image's own height/width: the
+    pinned pipeline defaults both to 1024 (its
+    default_sample_size x vae_scale_factor) and RESIZES the
+    input to match, so an un-sized call would hand back a
+    square repaint of whatever it was given -- the walk-forward
+    probe's 256x256 input came back 1024x1024 (round 11).
     """
     (prompt_embeds, _pooled, _text_ids, prompt_attention_mask,
      negative_prompt_embeds, negative_prompt_attention_mask) = embeds
@@ -655,6 +698,11 @@ def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
     pipe = _build_pipeline(paths, transformer, _load_vae(paths))
     pipe.enable_model_cpu_offload()
     pipe.vae.enable_tiling()
+    device = pipe._execution_device
+    prompt_embeds = prompt_embeds.to(device)
+    prompt_attention_mask = prompt_attention_mask.to(device)
+    negative_prompt_embeds = negative_prompt_embeds.to(device)
+    negative_prompt_attention_mask = negative_prompt_attention_mask.to(device)
     if progress:
         progress("denoise", 0.1)
     gen = torch.Generator("cpu").manual_seed(seed) if seed is not None else None
@@ -662,7 +710,8 @@ def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
                   prompt_attention_mask=prompt_attention_mask,
                   negative_prompt_embeds=negative_prompt_embeds,
                   negative_prompt_attention_mask=negative_prompt_attention_mask,
-                  image=image, strength=denoise, num_inference_steps=steps,
+                  image=image, height=image.height, width=image.width,
+                  strength=denoise, num_inference_steps=steps,
                   guidance_scale=cfg, generator=gen)
     out = pipe(**kwargs)
     if cancel and cancel():
