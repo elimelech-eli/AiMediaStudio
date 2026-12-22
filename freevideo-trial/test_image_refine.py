@@ -61,8 +61,26 @@ strips CLIP_TEXT_PREFIX before the strict check; the pinned T5 file
 was audited the same way and needs no remap (220/220 exact against
 the real header). PinnedEncoderKeyTests asserts both against the
 REAL pinned files' safetensors headers -- header reads only, no
-weights loaded -- whenever a pack is present (CHROMA_TEST_PACK_DIR);
-a synthetic key set would not have caught this, so none is offered.
+weights loaded -- whenever a pack is present (CHROMA_TEST_PACK_DIR).
+
+Round 7 (2026-12-22): the #46 canary got both encoders loaded and
+ran ~3 minutes into stage 1's text phase, then died:
+TypeError: RobertaProcessing.__new__() got an unexpected keyword
+argument 'cls'. The pinned tokenizers 0.23.0rc0 takes
+RobertaProcessing's (sep, cls) pair positionally only, while the
+pinned transformers 5.15 CLIP tokenizer passes them as keywords --
+and in 5.15 the fast and slow CLIP tokenizers are both
+tokenizers-backed, so use_fast=False hits the same wall.
+_load_clip_tokenizer now installs a narrow kwargs-forwarding shim,
+probed so a fixed tokenizers build is left untouched, and
+transformers builds the tokenizer by its own exact path (no
+hand-rolled BPE, no tokenization drift). The T5 tokenizer was
+verified against the real skeleton the same way: its tokenizer.json
+loads through the serde path and encodes unpatched.
+PinnedTokenizerTests constructs BOTH tokenizers from the real
+vendored skeleton via the production loaders and encodes a probe
+string through each; a synthetic key set would not have caught the
+round-6 break, so none is offered for either round.
 
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
@@ -1275,6 +1293,89 @@ class PinnedEncoderKeyTests(unittest.TestCase):
         self.assertEqual(header,
                          self._model_keys(self.transformers.T5EncoderModel,
                                           config))
+
+
+class RobertaKwargsShimTests(unittest.TestCase):
+    """The round-7 compat shim, wherever the real tokenizers library
+    is importable: after chroma._ensure_roberta_processing_kwargs(),
+    RobertaProcessing must accept the keyword construction the pinned
+    transformers 5.15 CLIP tokenizer uses. On the pinned tokenizers
+    0.23.0rc0 the un-shimmed call raises TypeError ('cls'); on a fixed
+    tokenizers build the probe leaves the class untouched and the
+    call works natively. Skipped -- never faked -- without the
+    library."""
+
+    def setUp(self):
+        try:
+            from tokenizers import processors
+        except ImportError as exc:
+            self.skipTest(f'kwargs shim check needs the real '
+                          f'tokenizers library: {exc}')
+        self.processors = processors
+
+    def test_roberta_processing_accepts_transformers_kwargs(self):
+        chroma._ensure_roberta_processing_kwargs()
+        post = self.processors.RobertaProcessing(
+            sep=("<|endoftext|>", 49407), cls=("<|startoftext|>", 49406))
+        self.assertIsNotNone(post)
+
+
+class PinnedTokenizerTests(unittest.TestCase):
+    """Both stage-1 tokenizers, constructed by the PRODUCTION loaders
+    from the REAL vendored skeleton and encoding a probe string.
+
+    Round 7: the round-6 tests proved the encoder MODELS' keys, but
+    nothing ever constructed a tokenizer, so the first canary to load
+    both encoders died ~3 minutes into stage 1 --
+    RobertaProcessing.__new__() rejected the 'cls' kwarg the pinned
+    transformers passes on the pinned tokenizers (0.23.0rc0). A fake
+    tokenizer cannot catch that class of break, so this class builds
+    the real thing from the pack's actual skeleton files
+    (CHROMA_TEST_PACK_DIR, same gate as PinnedEncoderKeyTests) and
+    runs a real encode through each: CLIP ids must open with the
+    49406 start token and close with the 49407 end token, T5 ids
+    must close with its 1 end token. The T5 construction is asserted
+    too, even though its serde load path was never the broken one --
+    it does not get to be the next live surprise.
+    """
+
+    PROBE = 'a photograph of a woman'
+
+    def setUp(self):
+        try:
+            import tokenizers  # noqa: F401
+            import transformers  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f'pinned tokenizer checks need the pinned '
+                          f'library stack: {exc}')
+        pack = os.environ.get('CHROMA_TEST_PACK_DIR', '').strip()
+        if not pack:
+            self.skipTest('CHROMA_TEST_PACK_DIR is not set; no real '
+                          'pack to verify the pinned tokenizers '
+                          'against')
+        self.skeleton = Path(pack) / chroma.SKELETON_DIR
+        for needed in (self.skeleton / 'tokenizer' / 'vocab.json',
+                       self.skeleton / 'tokenizer' / 'merges.txt',
+                       self.skeleton / 'tokenizer' / 'tokenizer_config.json',
+                       self.skeleton / 'tokenizer_2' / 'tokenizer.json',
+                       self.skeleton / 'tokenizer_2' / 'spiece.model',
+                       self.skeleton / 'tokenizer_2' / 'tokenizer_config.json'):
+            if not needed.is_file():
+                self.skipTest(f'pinned pack is incomplete: {needed} '
+                              'is not installed')
+
+    def test_clip_tokenizer_constructs_and_encodes(self):
+        tokenizer = chroma._load_clip_tokenizer(self.skeleton)
+        ids = tokenizer(self.PROBE)['input_ids']
+        self.assertGreaterEqual(len(ids), 4)
+        self.assertEqual(ids[0], 49406)
+        self.assertEqual(ids[-1], 49407)
+
+    def test_t5_tokenizer_constructs_and_encodes(self):
+        tokenizer = chroma._load_t5_tokenizer(self.skeleton)
+        ids = tokenizer(self.PROBE)['input_ids']
+        self.assertGreaterEqual(len(ids), 3)
+        self.assertEqual(ids[-1], 1)
 
 
 if __name__ == '__main__':
