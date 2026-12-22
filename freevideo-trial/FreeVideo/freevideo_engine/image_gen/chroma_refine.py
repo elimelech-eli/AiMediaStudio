@@ -196,9 +196,18 @@ def _load_text_encoder(model_cls, config, path, dtype):
     checkpoint into it. FP8 weights land in a bf16 model (the state-dict
     copy casts); any key mismatch means the pinned file is not the
     config's model, which must fail loud rather than refine with a
-    half-loaded encoder."""
+    half-loaded encoder.
+
+    Construction goes through _from_config: the pinned transformers
+    (5.15.0, constraints/unified.txt) exposes no public from_config on
+    PreTrainedModel -- live stage 1 died on exactly that AttributeError
+    -- and _from_config is that version's path that instantiates the
+    weights directly under `dtype` (local_torch_dtype), the same call
+    the Qwen3-VL loader uses (prompt_vlm/load.py). Plain
+    model_cls(config) would build in the config's default fp32 and
+    double the T5 stage's host footprint before any cast."""
     from safetensors.torch import load_file
-    model = model_cls.from_config(config, torch_dtype=dtype)
+    model = model_cls._from_config(config, dtype=dtype)
     state = load_file(str(path))
     try:
         incompatible = model.load_state_dict(state, strict=False)
