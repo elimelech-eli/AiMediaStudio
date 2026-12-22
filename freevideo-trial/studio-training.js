@@ -10,6 +10,8 @@ window.addEventListener('DOMContentLoaded',()=>{
   <div class="row"><div><label for="trainingTrigger">Trigger word</label><input id="trainingTrigger" value="nyxieprime"></div>
   <div><label for="trainingRank">Rank</label><input id="trainingRank" type="number" min="4" max="128" value="32"></div>
   <div><label for="trainingSteps">Steps</label><input id="trainingSteps" type="number" min="20" max="10000" value="1500"></div></div>
+  <label for="trainingResume">Continue from</label><select id="trainingResume"><option value="">Fresh run</option></select>
+  <p class="hint">Training with breaks: continuing a previous job resumes in its folder (weights, step and optimizer carry over, and Steps is the TOTAL target). A catalog LoRA warm-starts from its weights only, with steps counting from zero.</p>
   <div class="actions"><button id="trainingInstall" type="button" hidden>Install AI-Toolkit</button>
   <button id="trainingSmoke" type="button">Smoke test · 20 steps</button>
   <button id="trainingStart" class="primary" type="button">Start training</button></div>
@@ -24,7 +26,7 @@ window.addEventListener('DOMContentLoaded',()=>{
   const init=body?{method:'POST',headers:{'Content-Type':'application/json','X-Studio-Token':typeof token!=='undefined'?token:''},body:JSON.stringify(body)}:{};
   const r=await (typeof workspaceFetch!=='undefined'?workspaceFetch(path,init):fetch(path,init));
   const value=await r.json();if(!r.ok)throw Error(value.error||'Training request failed');return value;}
- function params(smoke){return {dataset:$('trainingDataset').value,trigger:$('trainingTrigger').value,rank:+$('trainingRank').value,steps:+$('trainingSteps').value,smoke};}
+ function params(smoke){const p={dataset:$('trainingDataset').value,trigger:$('trainingTrigger').value,rank:+$('trainingRank').value,steps:+$('trainingSteps').value,smoke};if(!smoke&&$('trainingResume').value)p.resume_from=$('trainingResume').value;return p;}
  async function load(){
   data=await call('/api/training');const t=data.training;
   const sel=$('trainingDataset');const current=sel.value;
@@ -32,6 +34,13 @@ window.addEventListener('DOMContentLoaded',()=>{
   if(current&&t.datasets.some(d=>d.name===current))sel.value=current;
   const d=t.datasets.find(x=>x.name===sel.value);
   $('trainingDatasetInfo').textContent=d?(d.ok?`${d.images} keeper images, every one captioned.`:`Not ready: ${d.images} images, ${d.missing_captions.length} missing captions.`):'No datasets found under lora-training/datasets.';
+  const rsel=$('trainingResume');const rcur=rsel.value;rsel.replaceChildren();
+  const fresh=document.createElement('option');fresh.value='';fresh.textContent='Fresh run';rsel.append(fresh);
+  for(const c of t.catalog||[]){const o=document.createElement('option');o.value=c.id;o.textContent='Catalog LoRA · '+c.id+' (warm start)';rsel.append(o);}
+  for(const j of (data.queue.jobs||[]).filter(j=>j.engine==='training'&&j.training&&j.training.checkpoints&&j.training.checkpoints.length)){
+   const last=j.training.checkpoints[j.training.checkpoints.length-1];
+   const o=document.createElement('option');o.value=j.id;o.textContent='Continue job '+j.id.slice(0,8)+' · at step '+(last.step!=null?last.step:'?');rsel.append(o);}
+  if(rcur&&[...rsel.options].some(o=>o.value===rcur))rsel.value=rcur;
   $('trainingInstall').hidden=t.toolkit.installed;
   $('trainingGate').textContent=(t.toolkit.installed?'AI-Toolkit installed (pinned commit '+t.toolkit.commit.slice(0,8)+'). ':'AI-Toolkit is not installed yet. ')+t.gate;
   renderJobs();}

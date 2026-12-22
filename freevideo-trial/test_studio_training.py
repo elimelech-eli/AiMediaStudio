@@ -1,9 +1,18 @@
 """LoRA training integration: recipe, datasets, installer, runner, promote."""
-import io, json, subprocess, sys, tempfile, time, unittest, zipfile
+import io, json, struct, subprocess, sys, tempfile, time, unittest, zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import studio_training as tr
+
+
+def make_safetensors(path, step=None):
+    """A minimal safetensors file: header + dummy payload, with the
+    training_info metadata AI-Toolkit stamps into every save."""
+    meta = {'format': 'pt'}
+    if step is not None: meta['training_info'] = json.dumps({'step': step, 'epoch': 1})
+    header = json.dumps({'__metadata__': meta}).encode('utf-8')
+    Path(path).write_bytes(struct.pack('<Q', len(header)) + header + b'weights')
 
 
 def make_dataset(root, name='nyxie', count=3, captioned=3):
@@ -67,6 +76,30 @@ class TrainingTests(unittest.TestCase):
         self.assertIsNone(tr.parse_progress('loss: 0.123'))
         self.assertIsNone(tr.parse_progress('step 2000/1500'))
 
+    def test_parse_progress_takes_last_match_and_gates_total(self):
+        # Regression (2026-12-22 live smoke job): tqdm rewrites one
+        # line with \r, so a pipe chunk holds many bar states; the old
+        # first-match search froze the report at step 3 of 20. A
+        # sampling bar (total 25) trails the finished training bar in
+        # the same stream -- the expected-total gate keeps it out.
+        blob = ('nyxieprime-qwen21:   0%|          | 0/20 [00:00<?, ?s/it]'
+                '\rnyxieprime-qwen21:  15%|#5        | 3/20 [47:30<4:29:10, 950.7s/it]'
+                '\rnyxieprime-qwen21: 100%|##########| 20/20 [5:17:00<00:00, 950.7s/it]'
+                '\rSampling: 100%|##########| 25/25 [00:30<00:00, 1.2s/it]')
+        self.assertEqual(tr.parse_progress(blob, expected_total=20), (20, 20))
+        self.assertEqual(tr.parse_progress(blob), (25, 25))  # ungated, the sample bar wins -- hence the gate
+        self.assertIsNone(tr.parse_progress('caching latents: 817/817 [10:00<00:00]', expected_total=1500))
+        self.assertEqual(tr.parse_progress('caching latents: 817/817 [10:00<00:00]'), (817, 817))
+
+    def test_checkpoint_step_comes_from_metadata_not_the_model_name(self):
+        out = self.root / 'job' / 'output'; out.mkdir(parents=True)
+        bare = out / 'nyxieprime-qwen21.safetensors'
+        make_safetensors(bare, step=20)
+        self.assertEqual(tr.checkpoint_step(bare), 20)  # not 21 from 'qwen21'
+        self.assertEqual(tr.collect_outputs(out)['checkpoints'][0]['step'], 20)
+        mystery = out / 'other-qwen21.safetensors'; mystery.write_bytes(b'not a safetensors file')
+        self.assertIsNone(tr.checkpoint_step(mystery))
+
     def test_inspect_dataset_counts_and_missing_captions(self):
         make_dataset(self.root, captioned=2)
         info = tr.inspect_dataset(self.root, 'nyxie')
@@ -102,6 +135,44 @@ class TrainingTests(unittest.TestCase):
         second = tr.install_toolkit(self.root, opener=opener, runner=runner)
         self.assertEqual(second['state'], 'already-installed')
         self.assertEqual(len([c for c in calls if isinstance(c, str) and c.startswith('http')]), 1)  # one download only
+
+    def test_install_pins_torch_stack_and_verifies_imports(self):
+        # INSTALL_FIXLIST #14: the venv must land the pinned torch
+        # stack from the CUDA index and pass an import check before
+        # the install may call itself done.
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as zf:
+            zf.writestr('ai-toolkit-abc/run.py', '# real-ish')
+            zf.writestr('ai-toolkit-abc/requirements.txt', '')
+        payload = buffer.getvalue()
+        calls = []
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def runner(cmd, check=False):
+            calls.append(cmd)
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            return SimpleNamespace(returncode=0)
+        result = tr.install_toolkit(self.root, opener=opener, runner=runner)
+        self.assertEqual(result['state'], 'installed')
+        pip_calls = [c for c in calls if 'pip' in c]
+        pin = next(c for c in pip_calls if '--index-url' in c)
+        self.assertIn(tr.TORCH_INDEX, pin)
+        for spec in tr.TORCH_STACK: self.assertIn(spec, pin)
+        checks = [c for c in calls if '-c' in c and any(tr.TRAINING_IMPORT_CHECK == a for a in c)]
+        self.assertEqual(len(checks), 1)
+
+    def test_install_fails_loudly_when_import_check_fails(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as zf:
+            zf.writestr('ai-toolkit-abc/run.py', '# real-ish')
+            zf.writestr('ai-toolkit-abc/requirements.txt', '')
+        payload = buffer.getvalue()
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def runner(cmd, check=False):
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            if '-c' in cmd: return SimpleNamespace(returncode=1)
+            return SimpleNamespace(returncode=0)
+        with self.assertRaisesRegex(ValueError, 'import check'):
+            tr.install_toolkit(self.root, opener=opener, runner=runner)
 
     def test_promote_copies_with_sha_and_refuses_clobber(self):
         job = self.root.parent / 'proj' / 'lora-training' / 'job1' / 'output'
@@ -156,6 +227,82 @@ class TrainingTests(unittest.TestCase):
         self.assertTrue((folder / 'config.yaml').is_file())
         self.assertIn('steps: 20', (folder / 'config.yaml').read_text(encoding='utf-8'))
         self.wait_drained(service)
+
+    def test_smoke_report_reconciles_with_checkpoint_metadata(self):
+        # Regression (2026-12-22 live job 152efc66): the report said
+        # steps_done=3 / sec_per_step=6337.91 for a clean 20-step run
+        # because the reader took the first tqdm state in each pipe
+        # chunk. This fake trainer emits the same output shape -- a
+        # \r-rewritten bar plus a trailing sampling bar -- and writes
+        # its final bare-named checkpoint with training_info step 20.
+        folder = self.root.parent / 'ws' / 'jobsmoke'; folder.mkdir(parents=True)
+        save_root = folder / 'output' / 'nyxieprime-qwen21'
+        script = (
+            "import json,os,struct;"
+            f"os.makedirs(r'{save_root}',exist_ok=True);"
+            "meta=json.dumps({'__metadata__':{'format':'pt','training_info':json.dumps({'step':20,'epoch':1})}}).encode();"
+            f"open(r'{save_root / 'nyxieprime-qwen21.safetensors'}','wb').write(struct.pack('<Q',len(meta))+meta+b'w');"
+            "print('nyxieprime-qwen21:  15%|#5        | 3/20 [47:30<4:29:10, 950.7s/it]"
+            "\\rnyxieprime-qwen21: 100%|##########| 20/20 [5:17:00<00:00, 950.7s/it]',flush=True);"
+            "print('Sampling: 100%|##########| 25/25 [00:30<00:00, 1.2s/it]',flush=True)"
+        )
+        service = self.fake_service(script)
+        job_file = folder / 'job.json'
+        service.start(dict(id='1' * 32), dict(dataset='nyxie', smoke=True), job_file)
+        done = self.wait_status(job_file, {'completed'})
+        report = done['training_report']
+        self.assertEqual(report['steps_done'], 20)
+        self.assertAlmostEqual(report['sec_per_step'] * 20, report['seconds'], delta=0.5)
+        self.assertEqual(done['training']['checkpoints'][0]['step'], 20)
+        self.wait_drained(service)
+
+    def test_resume_from_catalog_lora_warm_starts(self):
+        job = self.root.parent / 'proj' / 'lora-training' / 'job1' / 'output'
+        job.mkdir(parents=True); ck = job / 'ckpt_000000500.safetensors'; ck.write_bytes(b'weights')
+        entry = tr.promote(self.root, str(ck), 'nyxie-v0')
+        service = self.fake_service("print('step 100/100', flush=True)")
+        folder = self.root.parent / 'ws' / 'jobwarm'; folder.mkdir(parents=True)
+        job_file = folder / 'job.json'
+        service.start(dict(id='2' * 32), dict(dataset='nyxie', steps=100, resume_from='nyxie-v0'), job_file)
+        done = self.wait_status(job_file, {'completed'})
+        config = (folder / 'config.yaml').read_text(encoding='utf-8')
+        self.assertIn('pretrained_lora_path: ' + entry['path'], config)
+        self.assertIn('training_folder: ' + str(folder / 'output'), config)
+        self.assertEqual(done['training']['params']['resume_mode'], 'pretrained')
+        self.assertEqual(done['training']['params']['resume_path'], entry['path'])
+        self.wait_drained(service)
+
+    def test_resume_from_prior_job_continues_in_its_folder(self):
+        prior_id = 'f' * 32
+        prior_out = self.root.parent / 'ws' / prior_id / 'output'
+        save_root = prior_out / 'nyxieprime-qwen21'; save_root.mkdir(parents=True)
+        make_safetensors(save_root / 'nyxieprime-qwen21.safetensors', step=250)
+        service = self.fake_service("print('step 300/1500', flush=True)")
+        folder = self.root.parent / 'ws' / 'jobnext'; folder.mkdir(parents=True)
+        job_file = folder / 'job.json'
+        # A total at or below the reached step is a lie; refuse it.
+        with self.assertRaisesRegex(ValueError, 'already reached step 250'):
+            service.start(dict(id='3' * 32), dict(dataset='nyxie', steps=250, resume_from=prior_id),
+                          self.root.parent / 'ws' / 'jobbad' / 'job.json')
+        service.start(dict(id='4' * 32), dict(dataset='nyxie', steps=1500, resume_from=prior_id), job_file)
+        done = self.wait_status(job_file, {'completed'})
+        config = (folder / 'config.yaml').read_text(encoding='utf-8')
+        self.assertIn('training_folder: ' + str(prior_out), config)
+        params = done['training']['params']
+        self.assertEqual(params['resume_mode'], 'resume'); self.assertEqual(params['resume_start_step'], 250)
+        self.assertEqual(done['training']['checkpoints'][0]['step'], 250)
+        self.assertEqual(done['training']['step'], 300)
+        self.wait_drained(service)
+
+    def test_resume_rejections(self):
+        with self.assertRaisesRegex(ValueError, 'smoke'):
+            tr.validate_params(dict(dataset='nyxie', resume_from='x'), smoke=True)
+        with self.assertRaisesRegex(ValueError, 'resume_from'):
+            tr.validate_params(dict(dataset='nyxie', resume_from='  '))
+        service = self.fake_service("print('never')")
+        folder = self.root.parent / 'ws' / 'jobx'; folder.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'Cannot continue from'):
+            service.start(dict(id='5' * 32), dict(dataset='nyxie', resume_from='no-such-thing'), folder / 'job.json')
 
     def test_service_refuses_to_start_without_sensor(self):
         service = self.fake_service("print('never')", temp=None)

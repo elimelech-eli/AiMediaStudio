@@ -422,6 +422,64 @@ function Repair-MovedTreePaths([string]$TreeRoot, [string]$OldRoot, [string]$New
     }
     return $changed
 }
+function Get-StaleDataRoot([string]$DataRoot, [string[]]$Trees) {
+    # INSTALL_FIXLIST #14: discover a retired data root still baked
+    # into the venvs under the CURRENT data root. python -m venv
+    # writes pyvenv.cfg's home as an absolute path into the root
+    # that was current when the venv was created; when the tree
+    # later moves -- the #11 separation, or a move that predates
+    # the #13 repair -- the home dangles: the path itself no longer
+    # exists, but the same tail under today's data root does. The
+    # prefix before the tree name in that home is the stale root.
+    # Returns the distinct stale roots found (bare return when
+    # none -- the @() caller-wrap lesson of #12 applies here too).
+    # A home that still resolves, and a foreign home whose tail
+    # does not exist under the data root (a system Python), are
+    # both left alone.
+    if (-not $DataRoot -or -not (Test-Path -LiteralPath $DataRoot -PathType Container)) { return }
+    $rootPlain = $DataRoot.TrimEnd('\')
+    $stale = @()
+    $cfgs = @(Get-ChildItem -LiteralPath $DataRoot -Recurse -File -Force -Filter 'pyvenv.cfg' -ErrorAction SilentlyContinue)
+    foreach ($cfg in $cfgs) {
+        try { $text = [IO.File]::ReadAllText($cfg.FullName) } catch { continue }
+        $venvHome = $null
+        foreach ($line in ($text -split "`r?`n")) {
+            if ($line -match '^\s*home\s*=\s*(.+?)\s*$') { $venvHome = $Matches[1]; break }
+        }
+        if (-not $venvHome) { continue }
+        if (Test-Path -LiteralPath $venvHome) { continue }
+        foreach ($tree in $Trees) {
+            if ([string]::IsNullOrWhiteSpace($tree)) { continue }
+            $marker = "\$tree\"
+            $hit = $venvHome.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase)
+            if ($hit -lt 0) { continue }
+            $candidate = ($rootPlain + $venvHome.Substring($hit)) -replace '\\', [IO.Path]::DirectorySeparatorChar
+            if (Test-Path -LiteralPath $candidate) {
+                $prefix = $venvHome.Substring(0, $hit)
+                if ($prefix -ine $rootPlain -and $stale -notcontains $prefix) { $stale += $prefix }
+            }
+            break
+        }
+    }
+    if ($stale.Count -eq 0) { return }
+    return $stale
+}
+
+function Repair-StaleTreePaths([string]$DataRoot, [string[]]$Trees) {
+    # The validation-pass driver (#14): for every stale root
+    # discovered under the data root, rewrite it to the data root
+    # across each tree's text configs -- the #13 repair, aimed by
+    # discovery instead of by a migration in progress -- and
+    # return every file changed. A no-op on a healthy layout.
+    $changed = @()
+    foreach ($oldRoot in @(Get-StaleDataRoot $DataRoot $Trees)) {
+        foreach ($tree in $Trees) {
+            if ([string]::IsNullOrWhiteSpace($tree)) { continue }
+            $changed += @(Repair-MovedTreePaths (Join-Many @($DataRoot, $tree)) $oldRoot $DataRoot)
+        }
+    }
+    return $changed
+}
 # <<< library-separation functions <<<
 # >>> install-decision functions (extracted by freevideo-trial/Test-InstallerDecisions.ps1) >>>
 function Test-InteractiveSession {
@@ -705,6 +763,23 @@ if (-not $script:DataRootGiven -and -not $LegacyLayout) {
             $DataRoot = $newDataRoot
             $script:DataRootFromConfig = $false
         }
+    }
+}
+# --- Moved-tree path validation (INSTALL_FIXLIST #14) ------------------------
+# The #13 repair above runs when THIS installer moves a tree.
+# Trees moved before it existed are invisible to it: the
+# lora-training venv was created pre-separation, kept a stale
+# pyvenv.cfg home through the #34 migration, and the trainer
+# died with exit 103 on an ordinary day. Validate on every run
+# instead (Update-Studio.ps1 re-runs this script, so ordinary
+# updates get the pass too): discover stale data roots from
+# dangling venv homes under the data root and repair them in
+# place. A no-op on a healthy layout.
+if (-not $script:DryRun) {
+    $knownTrees = @('freevideo-trial', 'media-runtime', 'media-workspaces', 'conversation-engine', 'downloads')
+    $staleRepaired = @(Repair-StaleTreePaths $DataRoot $knownTrees)
+    if ($staleRepaired.Count -gt 0) {
+        Write-Info "Repaired $($staleRepaired.Count) file(s) under $DataRoot that still named a retired data root."
     }
 }
 $InPlace = ($DataRoot.TrimEnd('\') -ieq $RepoRoot.TrimEnd('\'))

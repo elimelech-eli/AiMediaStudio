@@ -6,10 +6,13 @@ commit, with a YAML recipe generated from the job params. The queue's
 thermal governor suspends/resumes the trainer process tree at the same
 thresholds as generation, and training refuses to start when the GPU
 temperature sensor is unreadable (fail-closed, unlike generation).
+Training with breaks: a full run may continue from a prior job (true
+resume inside that job's output folder) or warm-start from a promoted
+catalog LoRA (network pretrained_lora_path); see _resolve_resume.
 Hardware stays marginal on an 8GB card: the 20-step smoke test is the
 go/no-go gate for a full run, in the UI copy and in the job report.
 """
-import hashlib, io, json, os, re, shutil, subprocess, sys, threading, time, zipfile
+import hashlib, io, json, os, re, shutil, struct, subprocess, sys, threading, time, zipfile
 from pathlib import Path
 
 try:
@@ -43,6 +46,17 @@ TOOLKIT = dict(repo='ostris/ai-toolkit', commit='8aec1735c5db768e4f186093c6391dd
                url='https://github.com/ostris/ai-toolkit/archive/8aec1735c5db768e4f186093c6391dd565238c50.zip')
 STEP_RE = re.compile(r'(\d{1,7})\s*/\s*(\d{1,7})(?=\s*(?:steps?\b|\[|$))')
 NAME_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+# INSTALL_FIXLIST #14: the mutually-compatible torch stack for the
+# training venv, from the CUDA index -- the same 2.9.1 line the voice
+# runtime pins (PR #26). AI-Toolkit's own requirements pin timm /
+# torchao / torchcodec but never torch itself and omit torchaudio
+# entirely, so an unpinned resolve lands a torch the pinned timm
+# cannot import (torch.jit.interface is gone in 2.10) or no
+# torchaudio at all; both failures surface at first training, not
+# at install.
+TORCH_STACK = ('torch==2.9.1', 'torchaudio==2.9.1', 'torchvision==0.24.1')
+TORCH_INDEX = 'https://download.pytorch.org/whl/cu126'
+TRAINING_IMPORT_CHECK = 'import torch, torchaudio, torchvision, timm'
 
 
 def validate_params(value, smoke=False):
@@ -70,6 +84,19 @@ def validate_params(value, smoke=False):
     params['sample_every'] = number('sample_every', 10, 5000, integer=True)
     params['full_steps'] = requested_steps
     params['smoke'] = bool(smoke)
+    # Training with breaks: a full run may continue from a previous
+    # checkpoint (a prior Studio training job, a promoted catalog
+    # LoRA, or a checkpoint path). TrainingService.start resolves the
+    # reference to the toolkit mechanism it maps to; validation here
+    # only checks the shape. The smoke gate always starts fresh --
+    # its report must stay comparable across runs.
+    resume_from = value.get('resume_from')
+    if resume_from is not None:
+        if not isinstance(resume_from, str) or not resume_from.strip():
+            raise ValueError('resume_from must name a training job, a catalog LoRA, or a checkpoint path')
+        if smoke:
+            raise ValueError('The smoke test always starts fresh; continue-from applies to full runs')
+        params['resume_from'] = resume_from.strip()
     return params
 
 
@@ -95,6 +122,15 @@ def list_datasets(root):
 def build_yaml(params, dataset_path, output_path):
     """The AI-Toolkit recipe as data; mirrors nyxie-ai-toolkit.yaml."""
     trigger = params['trigger']; buckets = ', '.join(str(b) for b in params['buckets'])
+    # Warm start (continue-from a LoRA file): the toolkit's network
+    # config takes pretrained_lora_path and initializes the network
+    # from that file. A true resume does NOT appear in the YAML --
+    # it works by pointing training_folder at the prior job's output
+    # folder (start() passes it as output_path), where the toolkit
+    # finds its own latest checkpoint and optimizer state.
+    pretrained = ''
+    if params.get('resume_mode') == 'pretrained':
+        pretrained = f"\n        pretrained_lora_path: {params['resume_path']}"
     prompts = [f'{trigger}, nude, hands behind back, neon streamer room, photorealistic',
                f'{trigger}, tight red dress, hands behind back, photorealistic',
                'a woman in a red dress, photorealistic']
@@ -110,7 +146,7 @@ config:
       network:
         type: lora
         linear: {params['rank']}
-        linear_alpha: {params['rank']}
+        linear_alpha: {params['rank']}{pretrained}
       save:
         dtype: float16
         save_every: {params['save_every']}
@@ -159,11 +195,67 @@ config:
 """
 
 
-def parse_progress(line):
-    match = STEP_RE.search(line or '')
-    if not match: return None
-    step, total = int(match.group(1)), int(match.group(2))
-    return (step, total) if 0 < total and step <= total else None
+def parse_progress(line, expected_total=None):
+    """The last credible (step, total) in a trainer output chunk, or None.
+
+    The trainer's progress bar (tqdm) rewrites one terminal line with
+    carriage returns, so a single chunk read from the pipe holds many
+    bar states back to back; the FIRST match in it is the stalest, not
+    the newest. The original search() anchored on that first match and
+    the 2026-12-22 smoke report froze at step 3 of 20 (sec_per_step
+    6337.91 against a 19,014 s wall). Take the last match instead, and
+    when the caller knows the run's configured total, reject bars
+    with any other total: sampling (25 steps) and latent caching
+    (dataset-sized totals) interleave with the training bar and would
+    otherwise clobber the step count.
+    """
+    found = None
+    for match in STEP_RE.finditer(line or ''):
+        step, total = int(match.group(1)), int(match.group(2))
+        if 0 < total and step <= total and (expected_total is None or total == expected_total):
+            found = (step, total)
+    return found
+
+
+def safetensors_training_step(path):
+    """The step AI-Toolkit embedded in a checkpoint's metadata, or None.
+
+    Every save stamps the file with training_info.step in the
+    safetensors header. It is the only step a bare-named final save
+    carries, and the ground truth the smoke report reconciles
+    against. Reads just the header; never raises.
+    """
+    try:
+        with open(path, 'rb') as handle:
+            raw = handle.read(8)
+            if len(raw) < 8: return None
+            (size,) = struct.unpack('<Q', raw)
+            if size <= 0 or size > 64 * 1024 * 1024: return None
+            header = json.loads(handle.read(size))
+        info = (header.get('__metadata__') or {}).get('training_info')
+        if not info: return None
+        step = json.loads(info).get('step')
+        return int(step) if isinstance(step, (int, float)) and not isinstance(step, bool) else None
+    except Exception:
+        return None
+
+
+def checkpoint_step(path):
+    """A checkpoint's training step: the _NNNNNNNNN filename suffix
+    when the save carried one, else the embedded training metadata.
+    Never guess from other trailing digits -- the bare final save of
+    the proven recipe is named '<trigger>-qwen21', whose '21' is the
+    model name, not a step (the old trailing-digit parse reported
+    exactly that as 'step 21')."""
+    match = re.search(r'_(\d+)$', Path(path).stem)
+    if match: return int(match.group(1))
+    if Path(path).suffix.lower() == '.safetensors': return safetensors_training_step(path)
+    return None
+
+
+def latest_checkpoint_step(output):
+    steps = [row['step'] for row in collect_outputs(output)['checkpoints'] if row['step'] is not None]
+    return max(steps) if steps else None
 
 
 def collect_outputs(output):
@@ -171,12 +263,11 @@ def collect_outputs(output):
     output = Path(output); checkpoints, samples = [], []
     if output.is_dir():
         for file in sorted(output.rglob('*.safetensors')):
-            match = re.search(r'(\d+)$', file.stem)
-            checkpoints.append(dict(name=file.name, path=str(file), rel=str(file.relative_to(output)), step=int(match.group(1)) if match else None,
+            checkpoints.append(dict(name=file.name, path=str(file), rel=str(file.relative_to(output)), step=checkpoint_step(file),
                                     bytes=file.stat().st_size))
         for file in sorted(output.rglob('*')):
             if file.is_file() and file.suffix.lower() in IMAGE_EXTS and 'sample' in str(file.parent).lower():
-                match = re.search(r'(\d+)$', file.stem)
+                match = re.search(r'_(\d+)$', file.stem)
                 samples.append(dict(name=file.name, path=str(file), rel=str(file.relative_to(output)), step=int(match.group(1)) if match else None))
     for row in checkpoints: row['samples'] = [s for s in samples if s['step'] == row['step']]
     return dict(checkpoints=checkpoints, samples=samples)
@@ -230,7 +321,28 @@ def install_toolkit(root, opener=None, runner=subprocess.run):
     python = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     runner([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
             '-r', str(target / 'requirements.txt'), 'psutil'], check=True)
+    # INSTALL_FIXLIST #14: the requirements resolve above cannot be
+    # trusted to land a working torch stack (unpinned torch, missing
+    # torchaudio -- see TORCH_STACK). Pin the stack from the CUDA
+    # index AFTER the requirements, exactly as the field fix did,
+    # then prove the venv imports before calling the install done.
+    runner([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
+            '--index-url', TORCH_INDEX, *TORCH_STACK], check=True)
+    verify_training_imports(python, runner)
     return dict(toolkit_status(root), state='installed', archive_sha256=sha)
+
+
+def verify_training_imports(python, runner=subprocess.run):
+    """Fail the install, not the first training run, on a broken venv.
+
+    Runs the imports the trainer itself needs (INSTALL_FIXLIST #14)
+    in the new venv; a non-zero exit raises, so the installer marks
+    the training runtime degraded with this message attached.
+    """
+    result = runner([str(python), '-c', TRAINING_IMPORT_CHECK], check=False)
+    if result is not None and getattr(result, 'returncode', 0):
+        raise ValueError(f'Training venv failed its import check ({TRAINING_IMPORT_CHECK}); '
+                         'the pinned torch stack did not land cleanly')
 
 
 def catalog(root):
@@ -284,6 +396,36 @@ class TrainingService:
         reading = self.thermal.sensor.read(force=force)
         return reading['temp_c'] if reading else None
 
+    def _resolve_resume(self, resume_from, job_file):
+        """Map a continue-from reference to (mode, target).
+
+        'resume' -- a prior Studio training job (by job id): the new
+        run points its training_folder at that job's output folder,
+        where AI-Toolkit finds its own latest checkpoint and restores
+        weights, step count and optimizer state (optimizer.pt) from
+        it; train.steps is then the TOTAL step target, so nightly
+        chunks are just runs with a growing total.
+        'pretrained' -- a promoted catalog LoRA (by id) or a
+        checkpoint path inside the Studio data tree: the generated
+        config carries network.pretrained_lora_path, so the network
+        initializes from those weights and step counting restarts at
+        zero. The toolkit deliberately loads no training metadata
+        from a pretrained LoRA, so this is a warm start, not a
+        resume -- the job params record which mode a run used.
+        """
+        sibling = Path(job_file).parent.parent / resume_from / 'output'
+        if re.fullmatch(r'[0-9a-f]{32}', resume_from) and sibling.is_dir():
+            return 'resume', sibling
+        for entry in catalog(self.root):
+            if entry['id'] == resume_from:
+                return 'pretrained', Path(entry['path'])
+        source = Path(resume_from)
+        if source.suffix.lower() == '.safetensors' and source.is_file() \
+                and source.resolve().is_relative_to(self.root.parent.resolve()):
+            return 'pretrained', source
+        raise ValueError(f'Cannot continue from {resume_from!r}: not a Studio training job id, '
+                         'a catalog LoRA, or a checkpoint inside the Studio data tree')
+
     def start(self, row, settings, job_file):
         params = validate_params(settings, smoke=bool(settings.get('smoke')))
         dataset = inspect_dataset(self.root, params['dataset'])
@@ -298,6 +440,25 @@ class TrainingService:
             raise ValueError('GPU temperature sensor is unreadable (nvidia-smi); training refuses to start unprotected')
         job_file = Path(job_file); folder = job_file.parent; folder.mkdir(parents=True, exist_ok=True)
         output = folder / 'output'
+        if params.get('resume_from'):
+            mode, target = self._resolve_resume(params['resume_from'], job_file)
+            params['resume_mode'] = mode
+            if mode == 'resume':
+                # The toolkit resumes inside the prior job's output
+                # folder; this job's own folder keeps only its
+                # config + log, and its row scans the shared output
+                # (checkpoints there carry absolute step numbers, so
+                # old and new saves stay distinguishable).
+                output = target
+                start_step = latest_checkpoint_step(output)
+                if start_step is None:
+                    raise ValueError('The continue-from job has no checkpoint to resume from yet')
+                if params['steps'] <= start_step:
+                    raise ValueError(f'That run already reached step {start_step}; '
+                                     'a continued run needs a larger total step target')
+                params['resume_start_step'] = start_step
+            else:
+                params['resume_path'] = str(target)
         config = folder / 'config.yaml'
         config.write_text(build_yaml(params, dataset['path'], str(output)), encoding='utf-8')
         python = Path(status['venv']) / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
@@ -307,7 +468,8 @@ class TrainingService:
                           stderr=subprocess.STDOUT, text=True, bufsize=1)
         job = dict(row=dict(id=row['id'], status='running', started=time.time(), settings=settings,
                             phase='Training', message='', progress=0),
-                   proc=proc, params=params, folder=folder, job_file=job_file, step=0,
+                   proc=proc, params=params, folder=folder, output=output, job_file=job_file,
+                   step=params.get('resume_start_step', 0),
                    total=params['steps'], started=time.time(), peak_temp=temp,
                    suspended=False, cancelled=False, step_marks=[])
         with self.lock: self.jobs[row['id']] = job
@@ -322,14 +484,14 @@ class TrainingService:
         row['elapsed'] = round(time.time() - job['started'])
         row['training'] = dict(step=job['step'], total=job['total'], peak_temp_c=job.get('peak_temp'),
                                suspended=job['suspended'], params=job['params'],
-                               **collect_outputs(job['folder'] / 'output'))
+                               **collect_outputs(job['output']))
         atomic(job['job_file'], row)
 
     def _reader(self, job, log_file):
         try:
             for line in job['proc'].stdout:
                 log_file.write(line.encode('utf-8', 'replace')); log_file.flush()
-                parsed = parse_progress(line)
+                parsed = parse_progress(line, expected_total=job['total'])
                 if parsed:
                     job['step'], job['total'] = parsed
                     job['step_marks'].append((time.time(), parsed[0])); self._write(job)
@@ -384,8 +546,13 @@ class TrainingService:
         elif code == 0: row.update(status='completed', message='Training complete')
         else: row.update(status='failed', message=('GPU out of memory' if 'out of memory' in log_text.lower() else f'Trainer exited with code {code}'))
         if job['params']['smoke']:
-            done = max(job['step'], 1); per_step = elapsed / done
-            row['training_report'] = dict(smoke=True, steps_done=job['step'], seconds=round(elapsed, 1),
+            # Reconcile the log-parsed step against the checkpoint the
+            # run actually wrote: its embedded training_info step is
+            # ground truth, the log parse is the fallback for runs
+            # that died before any save.
+            done = max(job['step'], latest_checkpoint_step(job['output']) or 0)
+            per_step = elapsed / max(done, 1)
+            row['training_report'] = dict(smoke=True, steps_done=done, seconds=round(elapsed, 1),
                                           sec_per_step=round(per_step, 2), peak_temp_c=job.get('peak_temp'),
                                           oom='out of memory' in log_text.lower(),
                                           projected_full_seconds=round(per_step * job['params']['full_steps']),

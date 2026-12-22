@@ -22,6 +22,6 @@ test('training panel is wired into the studio page',()=>{
  const html=fs.readFileSync(path.join(__dirname,'studio.html'),'utf8');
  assert.match(html,/studio-training\.js/);
  const js=fs.readFileSync(path.join(__dirname,'studio-training.js'),'utf8');
- for(const needle of ['/api/training','trainingSmoke','trainingStart','trainingDataset','Promote to LoRA catalog','/training-sample/'])
+ for(const needle of ['/api/training','trainingSmoke','trainingStart','trainingDataset','trainingResume','resume_from','Promote to LoRA catalog','/training-sample/'])
   assert.ok(js.includes(needle),'studio-training.js missing '+needle);
 });
