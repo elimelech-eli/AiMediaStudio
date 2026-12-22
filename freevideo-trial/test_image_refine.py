@@ -36,6 +36,21 @@ The gate runs only in the fresh process, where it measures a machine
 Qwen no longer occupies -- and still fails loud when the memory
 genuinely is not there.
 
+Round 5 (2026-12-22): the recycle worked -- the fresh refine worker
+passed the gate and began stage 1 -- then died instantly:
+AttributeError: type object 'CLIPTextModel' has no attribute
+'from_config'. The pinned transformers 5.15.0 exposes no public
+from_config on PreTrainedModel (verified in the wheel's own source:
+modeling_utils.py defines only _from_config); the round-3 boundary
+fake had offered from_config, so the tests blessed a call shape the
+real library refuses. _load_text_encoder now constructs through
+_from_config(config, dtype=...) -- the pinned version's path that
+builds weights directly in dtype, already used by the Qwen3-VL loader
+-- the fake mirrors the real surface, and
+RealEncoderConstructionTests runs the production loader against the
+real transformers whenever it is importable, so a version-shaped
+mismatch fails here instead of live.
+
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
 the engine siblings stubbed and the GPU modules faked at the worker
@@ -790,10 +805,15 @@ def _fake_library_boundary():
         return type(name, (), {'from_pretrained': classmethod(from_pretrained)})
 
     def model_cls(name):
-        def from_config(cls, *args, **kwargs):
+        # Mirror the pinned transformers 5.15.0 surface exactly:
+        # PreTrainedModel has _from_config and NO public from_config.
+        # The round-3 fake offered from_config, so the boundary tests
+        # blessed a call shape the real library refuses -- the mismatch
+        # only surfaced live in round 5 as an AttributeError.
+        def _from_config(cls, *args, **kwargs):
             calls.append((name, args, kwargs))
             return _FakeEncoderModel()
-        return type(name, (), {'from_config': classmethod(from_config)})
+        return type(name, (), {'_from_config': classmethod(_from_config)})
 
     def tokenizer_cls(name):
         def from_pretrained(cls, *args, **kwargs):
@@ -932,6 +952,13 @@ class StageBoundaryTests(unittest.TestCase):
         self.assertEqual(encode_call[2], {'device': 'cpu',
                                           'max_sequence_length': 256})
         self.assertEqual(len(embeds), 3)
+        # Both encoders are CONSTRUCTED, in dtype, through the pinned
+        # transformers' _from_config -- the only from-config
+        # construction 5.15.0 exposes (see RealEncoderConstructionTests
+        # for the same call shape against the real library).
+        for kind in ('CLIPTextModel', 'T5EncoderModel'):
+            build = next(c for c in self.calls if c[0] == kind)
+            self.assertEqual(build[2].get('dtype'), 'bf16', kind)
 
     def test_denoise_resolves_only_the_local_skeleton(self):
         embeds = (_FakeTensor(), _FakeTensor(), _FakeTensor())
@@ -1016,6 +1043,64 @@ class RunnerCloseTests(unittest.TestCase):
         self.assertIsNone(runner.transformer)
         self.assertIsNone(runner.vae)
         self.assertIsNone(runner.text_model)
+
+
+class RealEncoderConstructionTests(unittest.TestCase):
+    """The production _load_text_encoder against the REAL pinned
+    transformers, whenever it is importable (the unified env): tiny
+    configs, a synthetic FP8 checkpoint written from a plainly
+    constructed fixture, and the loader must return a bf16 model whose
+    keys check out strict. Skipped -- never faked -- when the library
+    is absent, so a version-shaped construction mismatch fails in
+    tests on any machine that has the library, not live."""
+
+    def setUp(self):
+        try:
+            import torch
+            import transformers
+            from safetensors.torch import save_file
+        except ImportError as exc:
+            self.skipTest(f'real encoder construction needs the pinned '
+                          f'library stack: {exc}')
+        self.torch = torch
+        self.transformers = transformers
+        self.save_file = save_file
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _write_checkpoint(self, model_cls, config):
+        fixture = model_cls(config)
+        state = {}
+        for key, tensor in fixture.state_dict().items():
+            tensor = tensor.detach().clone()
+            if tensor.is_floating_point():
+                tensor = tensor.to(self.torch.float8_e4m3fn)
+            state[key] = tensor
+        path = Path(self.tmp.name) / 'encoder.safetensors'
+        self.save_file(state, str(path), metadata={'format': 'pt'})
+        return path
+
+    def _check(self, model_cls, config):
+        path = self._write_checkpoint(model_cls, config)
+        model = chroma._load_text_encoder(model_cls, config, path,
+                                          self.torch.bfloat16)
+        params = list(model.parameters())
+        self.assertTrue(params)
+        for param in params:
+            self.assertEqual(param.dtype, self.torch.bfloat16)
+
+    def test_clip_text_model_constructs_and_loads(self):
+        config = self.transformers.CLIPTextConfig(
+            vocab_size=128, hidden_size=32, intermediate_size=64,
+            num_hidden_layers=1, num_attention_heads=2,
+            max_position_embeddings=32)
+        self._check(self.transformers.CLIPTextModel, config)
+
+    def test_t5_encoder_model_constructs_and_loads(self):
+        config = self.transformers.T5Config(
+            vocab_size=128, d_model=32, d_kv=16, d_ff=64,
+            num_layers=1, num_heads=2)
+        self._check(self.transformers.T5EncoderModel, config)
 
 
 if __name__ == '__main__':
