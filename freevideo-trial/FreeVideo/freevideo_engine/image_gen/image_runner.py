@@ -223,3 +223,15 @@ class ImageRunner:
         self.dit_stack.close()
         self.te_stack.close()
         self.transformer = self.vae = self.text_model = None
+        # Drop the generator and the stacks themselves, not just the
+        # modules: the offloaders retain every CPU weight by design
+        # (their layout reconstructs the next request's slots) and the
+        # generator's placement points back at this runner, so while
+        # any of them stays reachable the whole ~16 GiB stays resident.
+        # A closed runner serves no next request -- the worker builds a
+        # fresh one -- and the Chroma stage starts against whatever
+        # close() leaves behind; the first live refine died with
+        # no_memory against exactly this residue.
+        self.generator = None
+        self.dit_stack = None
+        self.te_stack = None

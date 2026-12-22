@@ -127,9 +127,19 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                     plan = runner.stats().get('plan')
                     refine=value.get('refine')
                     if refine:
-                        from .chroma_refine import refine as chroma_refine
+                        from .chroma_refine import refine as chroma_refine, release_resident_memory
                         # Free Qwen VRAM before Chroma loads (8GB card).
                         runner.close(); runner=None
+                        # Verify the free actually happened before Chroma
+                        # starts spending: close() alone left Qwen's host
+                        # weights and pinned planes resident (offloaders
+                        # retain weights; the runner sat in a reference
+                        # cycle), and the first live refine died with
+                        # no_memory against them. The gate forces the
+                        # release, measures what is actually free, and
+                        # fails loud (MemoryError -> no_memory) if the
+                        # Chroma stages cannot fit.
+                        release_resident_memory()
                         image=chroma_refine(pack_dir,image,value['prompt'],
                             denoise=refine['denoise'],steps=refine['steps'],cfg=refine['cfg'],
                             seed=value.get('seed'),progress=progress,cancel=inbox.cancel.is_set)

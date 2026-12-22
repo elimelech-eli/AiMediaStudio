@@ -279,5 +279,217 @@ class WorkerRefineTests(unittest.TestCase):
         self.assertFalse(target.exists())
 
 
+class HandoffGateTests(unittest.TestCase):
+    """release_resident_memory: the Qwen -> Chroma handoff must verify
+    the previous stage actually freed the card and the host, and fail
+    loud (MemoryError -> the worker's no_memory) when it did not."""
+
+    def setUp(self):
+        self._vram = chroma._vram_free_bytes
+        self._ram = chroma._ram_available_bytes
+        self.addCleanup(setattr, chroma, '_vram_free_bytes', self._vram)
+        self.addCleanup(setattr, chroma, '_ram_available_bytes', self._ram)
+
+    def test_gate_passes_with_headroom_and_reports_snapshot(self):
+        chroma._vram_free_bytes = lambda: 8 * chroma.GiB
+        chroma._ram_available_bytes = lambda: 20 * chroma.GiB
+        snapshot = chroma.release_resident_memory()
+        self.assertEqual(snapshot, {'vram_free_bytes': 8 * chroma.GiB,
+                                    'ram_free_bytes': 20 * chroma.GiB})
+
+    def test_gate_fails_loud_when_card_still_held(self):
+        chroma._vram_free_bytes = lambda: 4 * chroma.GiB
+        chroma._ram_available_bytes = lambda: 20 * chroma.GiB
+        with self.assertRaises(MemoryError) as caught:
+            chroma.release_resident_memory()
+        self.assertIn('did not release the card', str(caught.exception))
+
+    def test_gate_fails_loud_when_host_still_held(self):
+        chroma._vram_free_bytes = lambda: 8 * chroma.GiB
+        chroma._ram_available_bytes = lambda: 8 * chroma.GiB
+        with self.assertRaises(MemoryError) as caught:
+            chroma.release_resident_memory()
+        self.assertIn('did not release the host', str(caught.exception))
+
+    def test_unmeasurable_memory_skips_the_gate(self):
+        chroma._vram_free_bytes = lambda: None
+        chroma._ram_available_bytes = lambda: None
+        snapshot = chroma.release_resident_memory()
+        self.assertEqual(snapshot, {'vram_free_bytes': None, 'ram_free_bytes': None})
+
+
+class StagingOrderTests(unittest.TestCase):
+    """refine() runs its two stages strictly in sequence: the encoders
+    encode (and are gone) before the transformer stage starts, and a
+    stage failure stops the job instead of degrading it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pack = Path(self.tmp.name)
+        for rel in chroma.FILES.values():
+            path = self.pack / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'component')
+        self.events = []
+        self._encode = chroma._encode_prompt
+        self._denoise = chroma._denoise
+        self.addCleanup(setattr, chroma, '_encode_prompt', self._encode)
+        self.addCleanup(setattr, chroma, '_denoise', self._denoise)
+
+    def test_encode_runs_before_denoise_and_feeds_it(self):
+        embeds = object()
+
+        def fake_encode(paths, prompt, progress=None, cancel=None):
+            self.events.append(('encode', prompt))
+            return embeds
+
+        def fake_denoise(paths, image, got_embeds, **kwargs):
+            self.events.append(('denoise', got_embeds is embeds, kwargs))
+            return 'REFINED'
+
+        chroma._encode_prompt = fake_encode
+        chroma._denoise = fake_denoise
+        result = chroma.refine(str(self.pack), 'BASE', 'a portrait',
+                               denoise=0.35, steps=24, cfg=3.5, seed=424242)
+        self.assertEqual(result, 'REFINED')
+        self.assertEqual([event[0] for event in self.events], ['encode', 'denoise'])
+        self.assertTrue(self.events[1][1])
+        kwargs = self.events[1][2]
+        self.assertEqual((kwargs['denoise'], kwargs['steps'], kwargs['cfg'], kwargs['seed']),
+                         (0.35, 24, 3.5, 424242))
+
+    def test_encode_failure_never_reaches_denoise(self):
+        def broken(paths, prompt, progress=None, cancel=None):
+            raise ValueError('encoder file does not match its config')
+        chroma._encode_prompt = broken
+        chroma._denoise = lambda *a, **k: self.events.append('denoise')
+        with self.assertRaises(ValueError):
+            chroma.refine(str(self.pack), 'BASE', 'a portrait')
+        self.assertEqual(self.events, [])
+
+    def test_missing_components_fail_before_any_stage(self):
+        (self.pack / chroma.FILES['t5']).unlink()
+        chroma._encode_prompt = lambda *a, **k: self.events.append('encode')
+        with self.assertRaises(ValueError) as caught:
+            chroma.refine(str(self.pack), 'BASE', 'a portrait')
+        self.assertIn('Chroma refine not installed', str(caught.exception))
+        self.assertEqual(self.events, [])
+
+
+class WorkerHandoffTests(WorkerRefineTests):
+    """The worker's refine branch: close the runner, run the verified
+    handoff gate, and only then let Chroma spend memory."""
+
+    def setUp(self):
+        super().setUp()
+        self.events = []
+        self._release = chroma.release_resident_memory
+        self.addCleanup(setattr, chroma, 'release_resident_memory', self._release)
+
+    def recording_release(self):
+        self.events.append(('release', self.runner.closed))
+        return {'vram_free_bytes': None, 'ram_free_bytes': None}
+
+    def recording_refine(self, pack_dir, image, prompt, **kwargs):
+        self.events.append(('refine', self.runner.closed))
+        return FakeImage(b'REFINED-IMAGE')
+
+    def test_handoff_order_close_gate_refine(self):
+        chroma.release_resident_memory = self.recording_release
+        chroma.refine = self.recording_refine
+        target = Path(self.tmp.name) / 'out.png'
+        rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
+        self.assertIn('result', [row.get('phase') for row in rows])
+        self.assertEqual(target.read_bytes(), b'REFINED-IMAGE')
+        # The gate ran after the runner closed and before Chroma.
+        self.assertEqual(self.events, [('release', True), ('refine', True)])
+
+    def test_gate_failure_is_no_memory_and_saves_nothing(self):
+        def starved():
+            raise MemoryError('the previous stage did not release the host')
+        chroma.release_resident_memory = starved
+        chroma.refine = self.recording_refine
+        target = Path(self.tmp.name) / 'out.png'
+        rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
+        errors = [row for row in rows if row.get('phase') == 'error']
+        self.assertEqual(len(errors), 1, rows)
+        self.assertEqual(errors[0].get('code'), 'no_memory')
+        self.assertNotIn('result', [row.get('phase') for row in rows])
+        self.assertFalse(target.exists())
+        self.assertEqual(self.events, [])
+
+
+def _load_image_runner():
+    """Load image_runner.py with torch and the engine offloader stubbed:
+    close() touches neither at runtime, but both are module-level
+    imports. sys.modules entries are restored afterwards."""
+    saved = {}
+
+    def stash(name, module):
+        saved[name] = sys.modules.get(name)
+        sys.modules[name] = module
+
+    torch = types.ModuleType('torch')
+    torch.device = lambda *a, **k: None
+    torch.cuda = types.SimpleNamespace(is_available=lambda: False,
+                                       empty_cache=lambda: None)
+    stash('torch', torch)
+    offload = types.ModuleType('refinetest.offload')
+    offload.LayerOffloader = object
+    offload.pin_layer_weights = lambda layers, max_bytes=None: 0
+    stash('refinetest.offload', offload)
+    sys.modules['refinetest'].offload = offload
+    gen = sys.modules['refinetest.image_gen']
+    module = None
+    for name in ('image_policy', 'te_choice', 'dit_choice', 'image_stream', 'image_runner'):
+        full = f'refinetest.image_gen.{name}'
+        spec = importlib.util.spec_from_file_location(full, IMAGE_GEN / f'{name}.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[full] = module
+        setattr(gen, name, module)
+        spec.loader.exec_module(module)
+    for name, previous in saved.items():
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+    return module
+
+
+class _FakeClosable:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class RunnerCloseTests(unittest.TestCase):
+    """ImageRunner.close() must drop the generator and the stacks, not
+    just the modules: the offloaders retain every CPU weight, so a
+    close() that keeps them reachable leaves Qwen's ~16 GiB resident
+    for the next stage to die against."""
+
+    def test_close_drops_generator_stacks_and_modules(self):
+        image_runner = _load_image_runner()
+        runner = image_runner.ImageRunner.__new__(image_runner.ImageRunner)
+        runner._embed_hooks = []
+        runner.generator = _FakeClosable()
+        runner.dit_stack = _FakeClosable()
+        runner.te_stack = _FakeClosable()
+        runner.transformer = runner.vae = runner.text_model = object()
+        parts = (runner.generator, runner.dit_stack, runner.te_stack)
+        runner.close()
+        for part in parts:
+            self.assertTrue(part.closed)
+        self.assertIsNone(runner.generator)
+        self.assertIsNone(runner.dit_stack)
+        self.assertIsNone(runner.te_stack)
+        self.assertIsNone(runner.transformer)
+        self.assertIsNone(runner.vae)
+        self.assertIsNone(runner.text_model)
+
+
 if __name__ == '__main__':
     unittest.main()
