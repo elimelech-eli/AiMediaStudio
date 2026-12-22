@@ -8,6 +8,9 @@
 # it floating, and a mismatched torchaudio breaks the import).
 # Versions verified against PyPI 2026-12-21 (existence, and cp311
 # win_amd64 wheels for the binary packages).
+# qwen-tts 0.1.1 IS the Qwen3-TTS SDK (it loads the Qwen3-TTS-12Hz
+# models the studio_models catalog provisions) and is the latest
+# release on PyPI (re-verified 2026-12-22): no newer pin exists.
 qwen-tts==0.1.1
 torch==2.9.1
 torchaudio==2.9.1

@@ -38,12 +38,14 @@ SPEED_WINDOW_SECONDS = 10.
 STATUS_INTERVAL_SECONDS = .25
 OFFLINE_TRANSFER_REASONS = frozenset(('curl-5', 'curl-6', 'curl-7'))
 # Component vocabulary of the image catalog. Required rows are the Qwen pack
-# proper; optional rows may additionally name the Chroma refine family, whose
-# parts are not Qwen components. A fresh install validates the shipped
-# catalog before the engine env exists, so an optional component missing
-# here kills setup outright (the Chroma rows once died as invalid_catalog).
+# proper; optional rows may additionally name the Chroma refine family and
+# the Z-Image-Turbo family, whose parts are not Qwen components. A fresh
+# install validates the shipped catalog before the engine env exists, so
+# an optional component missing here kills setup outright (the Chroma
+# rows once died as invalid_catalog).
 REQUIRED_COMPONENTS = ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor', 'lora')
-OPTIONAL_COMPONENTS = REQUIRED_COMPONENTS + ('chroma_dit', 'chroma_te', 'chroma_vae')
+OPTIONAL_COMPONENTS = REQUIRED_COMPONENTS + ('chroma_dit', 'chroma_te', 'chroma_vae',
+                                             'zimage_dit', 'zimage_te', 'zimage_vae')
 
 
 class PackError(Exception):

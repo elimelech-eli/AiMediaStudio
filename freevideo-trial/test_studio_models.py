@@ -31,6 +31,14 @@ class ModelTests(unittest.TestCase):
    class Opener:
     def open(self,url,timeout=30):return Incoming(b'GGUF')
    m.opener=Opener();m.install(plan);self.wait(m);self.assertEqual(m.download['state'],'cancelled');self.assertEqual(m.state['selected']['writing'],'hermes-q4')
+ def test_unsupported_catalog_entry_refuses_plan_and_install(self):
+  with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
+   m=Models(Path(tmp))
+   with self.assertRaises(ValueError) as caught:m.plan('video-h3-flash-gguf')
+   self.assertIn('GGUF',str(caught.exception))
+   with self.assertRaises(ValueError):m.install(dict(id='video-h3-flash-gguf',revision='a'*40,bytes=1,files=[dict(file='x.gguf',bytes=1,sha256='0'*64,url='https://huggingface.co/fixture')]))
+   entry=[row for row in m.info()['catalog'] if row['id']=='video-h3-flash-gguf'][0]
+   self.assertFalse(entry['installed']);self.assertFalse(entry['selected'])
  def test_recovered_publication_requires_checksum_verification(self):
   from workspace_store import atomic
   with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:

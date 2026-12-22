@@ -1188,7 +1188,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not library_enabled():raise ValueError('Studio Library is disabled (STUDIO_LIBRARY=off)')
                 library=default_library();library.init()
                 if path=='/api/library/rescan':
-                    return self.json({'rescan':library.rescan(value.get('folder') or None,value.get('mode') or 'index',value.get('character'))})
+                    # Reconcile the workspaces tree too: job outputs were
+                    # indexed in place under the data root, and a
+                    # library-only walk can never heal their locations
+                    # after a tree move (the 2026-12-22 missing-asset
+                    # rot). Guarded: a config failure must not break
+                    # the library rescan itself.
+                    scan_roots=[]
+                    try:
+                        from studio_config import paths as _config_paths
+                        _workspaces=_config_paths().workspaces_root
+                        if _workspaces and Path(_workspaces).is_dir():scan_roots.append(str(_workspaces))
+                    except Exception:scan_roots=[]
+                    return self.json({'rescan':library.rescan(value.get('folder') or None,value.get('mode') or 'index',value.get('character'),scan_roots=scan_roots)})
                 asset_id=value.get('id')
                 if not isinstance(asset_id,int):raise ValueError('Library asset id is required')
                 if path=='/api/library/update':return self.json({'asset':library.update_asset(asset_id,value)})
