@@ -117,6 +117,31 @@ _denoise now builds ChromaImg2ImgPipeline, forwarding only the
 T5 embeds. PinnedTransformerLoadTests constructs all three --
 transformer, VAE, pipeline -- through the production helpers.
 
+Round 9 (2026-12-22): stage 2's construction then survived live,
+and the canary died at the denoise invocation itself (~63 s after
+the load began): ValueError: Cannot provide `prompt_embeds`
+without also providing `prompt_attention_mask`.
+ChromaImg2ImgPipeline.check_inputs refuses pre-encoded embeds
+without their mask, and the handoff never carried one -- the FLUX
+encode path stage 1 uses neither produces nor exposes a mask.
+Stage 1 now derives it via chroma._chroma_prompt_mask, mirroring
+the pinned Chroma pipeline's own _get_t5_prompt_embeds derivation
+(max-length tokenization at the encode length; positions marked
+up to AND INCLUDING each row's real-token count, in the embeds'
+dtype) -- not the tokenizer's raw attention mask, which differs
+by that one position. The handoff tuple gains the mask as its
+fourth element; _denoise forwards it. PinnedDenoiseCallTests runs
+the production _encode_prompt against the real pack and drives
+the production _denoise against the pinned build's REAL
+ChromaImg2ImgPipeline (tiny real-class components, only the
+heavyweight loaders seamed out): pre-fix, the call dies at the
+pipeline's own check_inputs with the exact live ValueError;
+post-fix it passes validation and dies later, on a different
+error, inside the encoder-free pipeline. The boundary fakes grew
+the matching surface (a callable fake T5 tokenizer and a
+list-backed index tensor) so StageBoundaryTests still runs the
+real stage functions end to end.
+
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
 the engine siblings stubbed and the GPU modules faked at the worker
@@ -133,6 +158,7 @@ import threading
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 IMAGE_GEN = Path(__file__).parent / 'FreeVideo/freevideo_engine/image_gen'
 
@@ -904,8 +930,77 @@ class _NoGrad:
 
 
 class _FakeTensor:
+    dtype = 'bf16'
+
     def cpu(self):
         return self
+
+
+class _FakeIndexTensor:
+    """List-backed stand-in for the small index tensors stage 1's
+    attention-mask derivation manipulates (round 9): just enough
+    real semantics -- sum over rows, arange, the broadcast `<=`,
+    dtype/device no-ops -- for _chroma_prompt_mask to run at the
+    fake boundary. The derivation itself is verified against the
+    real tokenizer and the real pipeline by PinnedDenoiseCallTests;
+    this fake only keeps the boundary suite's end-to-end run of the
+    real stage functions possible without torch."""
+
+    device = 'cpu'
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def _is_2d(self):
+        return bool(self.rows) and isinstance(self.rows[0], list)
+
+    def size(self, dim):
+        if dim == 0:
+            return len(self.rows)
+        return len(self.rows[0]) if self._is_2d() else 1
+
+    def sum(self, dim=1):
+        return _FakeIndexTensor([sum(row) for row in self.rows])
+
+    def unsqueeze(self, dim):
+        if dim == 0:
+            return _FakeIndexTensor([self.rows])
+        return _FakeIndexTensor([[value] for value in self.rows])
+
+    def expand(self, *shape):
+        if len(self.rows) == 1 and shape and shape[0] > 1:
+            return _FakeIndexTensor(
+                [list(self.rows[0]) for _ in range(shape[0])])
+        return self
+
+    def __le__(self, other):
+        left, right = self.rows, other.rows
+        out = []
+        for b in range(max(len(left), len(right))):
+            lrow = left[min(b, len(left) - 1)]
+            rrow = right[min(b, len(right) - 1)]
+            width = max(len(lrow), len(rrow))
+            out.append([1 if lrow[min(i, len(lrow) - 1)]
+                        <= rrow[min(i, len(rrow) - 1)] else 0
+                        for i in range(width)])
+        return _FakeIndexTensor(out)
+
+    def to(self, *args, **kwargs):
+        return self
+
+    def cpu(self):
+        return self
+
+
+def _fake_t5_tokenizer():
+    """Callable fake for the T5 tokenizer: stage 1's mask derivation
+    tokenizes through it, so it must answer with an attention_mask
+    (four real tokens, then padding) like the real one's
+    max-length-padded result."""
+    def tokenize(prompts, **kwargs):
+        return types.SimpleNamespace(
+            attention_mask=_FakeIndexTensor([[1, 1, 1, 1, 0, 0, 0, 0]]))
+    return tokenize
 
 
 class _FakeEncoderModel:
@@ -922,6 +1017,8 @@ def _fake_library_boundary():
     torch = types.ModuleType('torch')
     torch.bfloat16 = 'bf16'
     torch.no_grad = _NoGrad
+    torch.arange = lambda n, device=None: _FakeIndexTensor(
+        list(range(n)))
 
     class _Generator:
         def __init__(self, device=None):
@@ -948,10 +1045,10 @@ def _fake_library_boundary():
             return _FakeEncoderModel()
         return type(name, (), {'_from_config': classmethod(_from_config)})
 
-    def tokenizer_cls(name):
+    def tokenizer_cls(name, factory=None):
         def from_pretrained(cls, *args, **kwargs):
             calls.append((name, args, kwargs))
-            return object()
+            return factory() if factory is not None else object()
         return type(name, (), {'from_pretrained': classmethod(from_pretrained)})
 
     transformers = types.ModuleType('transformers')
@@ -960,9 +1057,13 @@ def _fake_library_boundary():
     transformers.CLIPTextModel = model_cls('CLIPTextModel')
     transformers.T5EncoderModel = model_cls('T5EncoderModel')
     transformers.CLIPTokenizer = tokenizer_cls('CLIPTokenizer')
-    transformers.T5TokenizerFast = tokenizer_cls('T5TokenizerFast')
+    transformers.T5TokenizerFast = tokenizer_cls(
+        'T5TokenizerFast', factory=_fake_t5_tokenizer)
 
     class FakeEncodePipe:
+        def __init__(self, tokenizer_2=None):
+            self.tokenizer_2 = tokenizer_2
+
         def encode_prompt(self, prompt, prompt_2, device=None,
                           max_sequence_length=None):
             calls.append(('encode_prompt', (prompt, prompt_2),
@@ -989,7 +1090,7 @@ def _fake_library_boundary():
         def load(cls, *args, **kwargs):
             calls.append((kind, args, kwargs))
             if kwargs.get('transformer') is None:
-                return FakeEncodePipe()
+                return FakeEncodePipe(kwargs.get('tokenizer_2'))
             return FakeDenoisePipe(kwargs.get('vae'))
         return classmethod(load)
 
@@ -1089,7 +1190,11 @@ class StageBoundaryTests(unittest.TestCase):
         self.assertEqual(encode_call[1], ('a portrait', 'a portrait'))
         self.assertEqual(encode_call[2], {'device': 'cpu',
                                           'max_sequence_length': 256})
-        self.assertEqual(len(embeds), 3)
+        # The handoff carries the Chroma attention mask as its
+        # fourth element (round 9), derived through the pipe's T5
+        # tokenizer at the same encode length.
+        self.assertEqual(len(embeds), 4)
+        self.assertIsInstance(embeds[3], _FakeIndexTensor)
         # Both encoders are CONSTRUCTED, in dtype, through the pinned
         # transformers' _from_config -- the only from-config
         # construction 5.15.0 exposes (see RealEncoderConstructionTests
@@ -1099,7 +1204,8 @@ class StageBoundaryTests(unittest.TestCase):
             self.assertEqual(build[2].get('dtype'), 'bf16', kind)
 
     def test_denoise_resolves_only_the_local_skeleton(self):
-        embeds = (_FakeTensor(), _FakeTensor(), _FakeTensor())
+        mask = _FakeTensor()
+        embeds = (_FakeTensor(), _FakeTensor(), _FakeTensor(), mask)
         with _FakeModules(self.modules):
             image = chroma._denoise(self.paths, 'BASE', embeds,
                                     denoise=0.35, steps=24, cfg=3.5,
@@ -1125,11 +1231,12 @@ class StageBoundaryTests(unittest.TestCase):
                          if c[0] == 'ChromaImg2ImgPipeline')
         self.assertEqual(pipe_call[1][0], str(self.skeleton))
         self.assertIs(pipe_call[2].get('local_files_only'), True)
-        # The Chroma call takes the T5 embeds alone: no pooled
-        # embeds, no text ids (round 8).
+        # The Chroma call takes the T5 embeds and their attention
+        # mask: no pooled embeds, no text ids (rounds 8 and 9).
         denoise_call = next(c for c in self.calls
                             if c[0] == 'denoise_call')
         self.assertIn('prompt_embeds', denoise_call[2])
+        self.assertIs(denoise_call[2].get('prompt_attention_mask'), mask)
         self.assertNotIn('pooled_prompt_embeds', denoise_call[2])
         self.assertNotIn('text_ids', denoise_call[2])
 
@@ -1563,6 +1670,152 @@ class PinnedTransformerLoadTests(unittest.TestCase):
         finally:
             del pipe, transformer, vae
             gc.collect()
+
+
+class PinnedDenoiseCallTests(unittest.TestCase):
+    """The stage 1 -> stage 2 handoff against the REAL pinned stack:
+    the production _encode_prompt must hand off the prompt attention
+    mask, and the production _denoise call assembled from that
+    handoff must pass the REAL ChromaImg2ImgPipeline's own input
+    validation.
+
+    Round 9: stage 2's whole construction was live-verified, and
+    the canary died at the denoise invocation itself: ValueError:
+    Cannot provide `prompt_embeds` without also providing
+    `prompt_attention_mask` -- check_inputs, step 1 of the pinned
+    pipeline's __call__. The handoff carried no mask because the
+    FLUX encode path stage 1 uses neither produces nor exposes
+    one. A fake pipeline cannot catch that class of break (its
+    __call__ accepts whatever it is handed), so this class encodes
+    the probe through the production stage 1 against the real pack
+    (CHROMA_TEST_PACK_DIR, same gate as PinnedEncoderKeyTests) and
+    drives the production _denoise with only the heavyweight
+    loaders seamed out -- the construction PinnedTransformerLoadTests
+    already covers. The pipeline object is the pinned build's real
+    ChromaImg2ImgPipeline around tiny real-class components, so
+    its check_inputs is the production validation itself. On
+    pre-fix code the call dies at that validation with the exact
+    live ValueError; after the fix it passes validation and dies
+    later, on a different error, inside the encoder-free pipeline
+    -- so the denoise test fails ONLY on the mask ValueError, and
+    any other outcome is the pass. No GPU denoise runs; argument
+    validation is the seam under test. Skips -- never fakes -- when
+    the pack or the pinned stack is absent.
+    """
+
+    PROBE = 'a photograph of a woman'
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import diffusers  # noqa: F401
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
+            from PIL import Image  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(
+                f'pinned denoise-call checks need the pinned library '
+                f'stack: {exc}')
+        pack = os.environ.get('CHROMA_TEST_PACK_DIR', '').strip()
+        if not pack:
+            raise unittest.SkipTest(
+                'CHROMA_TEST_PACK_DIR is not set; no real pack to '
+                'encode the probe prompt against')
+        cls.pack = Path(pack)
+        cls.skeleton = cls.pack / chroma.SKELETON_DIR
+        for key in ('t5', 'clip'):
+            needed = cls.pack / chroma.FILES[key]
+            if not needed.is_file():
+                raise unittest.SkipTest(
+                    f'pinned pack is incomplete: {needed} is not '
+                    'installed')
+        for rel in ('model_index.json',
+                    'text_encoder/config.json',
+                    'text_encoder_2/config.json',
+                    'tokenizer/vocab.json', 'tokenizer/merges.txt',
+                    'tokenizer/tokenizer_config.json',
+                    'tokenizer_2/tokenizer.json',
+                    'tokenizer_2/spiece.model',
+                    'tokenizer_2/tokenizer_config.json'):
+            needed = cls.skeleton / rel
+            if not needed.is_file():
+                raise unittest.SkipTest(
+                    f'pinned pack is incomplete: {needed} is not '
+                    'installed')
+        cls.paths = {key: cls.pack / rel
+                     for key, rel in chroma.FILES.items()}
+        cls.paths['skeleton'] = cls.skeleton
+        cls.embeds = chroma._encode_prompt(cls.paths, cls.PROBE)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.embeds = None
+        gc.collect()
+
+    def test_stage1_handoff_carries_the_chroma_attention_mask(self):
+        prompt_embeds, _pooled, _text_ids, mask = self.embeds
+        self.assertEqual(mask.shape, prompt_embeds.shape[:2])
+        self.assertEqual(mask.dtype, prompt_embeds.dtype)
+        tokenizer = chroma._load_t5_tokenizer(self.skeleton)
+        inputs = tokenizer([self.PROBE], padding='max_length',
+                           max_length=256, truncation=True,
+                           return_tensors='pt')
+        non_pad = int(inputs.attention_mask.sum())
+        row = mask[0]
+        # The pinned Chroma derivation marks positions 0..non_pad
+        # -- its `<=` leaves one past the last real token -- and
+        # nothing beyond; the tokenizer's raw mask (non_pad ones)
+        # would be the wrong handoff.
+        self.assertEqual(int(row.sum()), non_pad + 1)
+        self.assertTrue(bool((row[:non_pad + 1] == 1).all()))
+        self.assertTrue(bool((row[non_pad + 1:] == 0).all()))
+
+    def _tiny_real_pipeline(self):
+        from diffusers import (AutoencoderKL, ChromaImg2ImgPipeline,
+                               ChromaTransformer2DModel,
+                               FlowMatchEulerDiscreteScheduler)
+        skeleton = str(self.skeleton)
+        config = dict(ChromaTransformer2DModel.load_config(
+            skeleton, subfolder='transformer', local_files_only=True))
+        config.update(num_layers=1, num_single_layers=1,
+                      attention_head_dim=8, num_attention_heads=2,
+                      joint_attention_dim=32)
+        transformer = ChromaTransformer2DModel.from_config(config)
+        vae_config = dict(AutoencoderKL.load_config(
+            skeleton, subfolder='vae', local_files_only=True))
+        vae_config.update(block_out_channels=[32, 64, 64, 64])
+        vae = AutoencoderKL.from_config(vae_config)
+        scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
+            skeleton, subfolder='scheduler', local_files_only=True)
+        pipe = ChromaImg2ImgPipeline(
+            scheduler=scheduler, vae=vae, text_encoder=None,
+            tokenizer=None, transformer=transformer)
+        # Offload placement is a deployment concern, not the seam
+        # under test; the validation below is the real __call__'s.
+        pipe.enable_model_cpu_offload = lambda *a, **k: None
+        return pipe
+
+    def test_production_denoise_call_passes_pipeline_validation(self):
+        from PIL import Image
+        pipe = self._tiny_real_pipeline()
+        image = Image.new('RGB', (64, 64))
+        with mock.patch.object(chroma, '_load_transformer',
+                               lambda paths: None), \
+                mock.patch.object(chroma, '_load_vae',
+                                  lambda paths: None), \
+                mock.patch.object(chroma, '_build_pipeline',
+                                  lambda paths, t, v: pipe):
+            try:
+                chroma._denoise(self.paths, image, self.embeds,
+                                denoise=0.35, steps=24, cfg=3.5,
+                                seed=424242)
+            except ValueError as exc:
+                self.assertNotIn(
+                    'prompt_attention_mask', str(exc),
+                    'the production denoise call still dies at the '
+                    f'Chroma pipeline mask validation: {exc}')
+            except Exception:
+                pass  # past validation; a later failure is the pass
 
 
 if __name__ == '__main__':

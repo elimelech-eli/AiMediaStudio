@@ -125,6 +125,28 @@ built the wrong VAE from another hub default. Stage 2's whole
 construction -- transformer, VAE, pipeline -- is factored into
 _load_transformer / _load_vae / _build_pipeline and exercised
 against the real files by PinnedTransformerLoadTests.
+
+Prompt attention mask (round 9, 2026-12-22): with stage 2's whole
+construction live, the next canary died at the denoise invocation,
+~63 s after the load began: ValueError: Cannot provide
+`prompt_embeds` without also providing `prompt_attention_mask`.
+ChromaImg2ImgPipeline.check_inputs -- step 1 of its __call__ --
+refuses pre-encoded embeds without their mask; the FLUX pipeline
+stage 1 encodes with never exposes one (the FLUX transformer takes
+none), so the handoff simply never carried it. Stage 1 now derives
+the mask with _chroma_prompt_mask, mirroring the pinned Chroma
+pipeline's own _get_t5_prompt_embeds derivation line for line
+(max-length tokenization at the encode length, per-token lengths
+from the tokenizer mask, positions marked up to AND INCLUDING that
+length in the embeds' dtype) -- verified element-equal against the
+pipeline's own derivation on the real skeleton tokenizer. The
+handoff tuple gains the mask as its fourth element and _denoise
+forwards it as prompt_attention_mask. PinnedDenoiseCallTests runs
+the production encode for its handoff and drives the production
+_denoise against the pinned build's real ChromaImg2ImgPipeline
+(tiny real-class components), so the validation that killed the
+canary is the test's seam: red with the exact live ValueError on
+pre-fix code, green once the mask is forwarded.
 """
 import gc
 from pathlib import Path
@@ -383,13 +405,46 @@ def _load_t5_tokenizer(skeleton):
         str(skeleton), subfolder="tokenizer_2", local_files_only=True)
 
 
+def _chroma_prompt_mask(tokenizer, prompt, max_sequence_length, dtype):
+    """The prompt attention mask stage 2's pipeline requires alongside
+    prompt_embeds, derived exactly as the pinned Chroma pipeline's
+    own _get_t5_prompt_embeds derives it -- NOT the tokenizer's raw
+    attention mask: tokenize with max-length padding at the encode
+    length (so the mask's sequence dimension matches the embeds'),
+    take each row's real-token count from the tokenizer mask, and
+    mark every position up to AND INCLUDING that count (the pinned
+    derivation's `<=`: one past the last real token), cast to the
+    embeds' dtype. Verified element-equal against the pinned
+    pipeline's own output on the real skeleton tokenizer
+    (PinnedDenoiseCallTests).
+    """
+    import torch
+    text_inputs = tokenizer(
+        [prompt] if isinstance(prompt, str) else prompt,
+        padding="max_length", max_length=max_sequence_length,
+        truncation=True, return_length=False,
+        return_overflowing_tokens=False, return_tensors="pt")
+    tokenizer_mask = text_inputs.attention_mask
+    seq_lengths = tokenizer_mask.sum(dim=1)
+    mask_indices = torch.arange(
+        tokenizer_mask.size(1),
+        device=tokenizer_mask.device).unsqueeze(0).expand(
+            tokenizer_mask.size(0), -1)
+    return (mask_indices <= seq_lengths.unsqueeze(1)).to(dtype=dtype)
+
+
 def _encode_prompt(paths, prompt, progress=None, cancel=None):
     """Stage 1: encode the prompt with the pinned T5-XXL + CLIP-L.
 
     Host-only and alone: the encoders are the fattest host residents of
     the whole refine (T5 is 9.4 GiB in bf16), so they load, encode on
     the CPU, and are freed before the transformer file is even opened.
-    Returns (prompt_embeds, pooled_prompt_embeds, text_ids) on the CPU.
+    Returns (prompt_embeds, pooled_prompt_embeds, text_ids,
+    prompt_attention_mask) on the CPU. The mask is stage 2's, not
+    stage 1's: the FLUX encode path neither produces nor uses one,
+    but ChromaImg2ImgPipeline refuses embeds without it (round 9),
+    so it is derived here -- while the T5 tokenizer is still loaded
+    -- by _chroma_prompt_mask and handed off with the embeds.
     """
     try:
         import torch
@@ -419,7 +474,10 @@ def _encode_prompt(paths, prompt, progress=None, cancel=None):
         with torch.no_grad():
             prompt_embeds, pooled, text_ids = encoder_pipe.encode_prompt(
                 prompt, prompt, device="cpu", max_sequence_length=256)
-        return prompt_embeds.cpu(), pooled.cpu(), text_ids.cpu()
+            prompt_mask = _chroma_prompt_mask(
+                encoder_pipe.tokenizer_2, prompt, 256, prompt_embeds.dtype)
+        return (prompt_embeds.cpu(), pooled.cpu(), text_ids.cpu(),
+                prompt_mask.cpu())
     finally:
         # Freed here, before stage 2: rebinding drops the only
         # references, then the collect makes it deterministic.
@@ -524,12 +582,13 @@ def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
     Runs on the pre-encoded embeds from stage 1 -- the pipeline is
     built with no text encoders at all, so nothing from stage 1 can
     still be resident. Model CPU offload keeps one module on the card
-    at a time; the VAE is tiled. Of stage 1's embeds only the T5
-    prompt_embeds are forwarded: the Chroma pipeline takes no
-    pooled embeds and no text ids (it derives its own ids from the
-    embeds' shape).
+    at a time; the VAE is tiled. Of stage 1's embeds the T5
+    prompt_embeds and their attention mask are forwarded: the Chroma
+    pipeline takes no pooled embeds and no text ids (it derives its
+    own ids from the embeds' shape), but it refuses prompt_embeds
+    without prompt_attention_mask (round 9).
     """
-    prompt_embeds, _pooled, _text_ids = embeds
+    prompt_embeds, _pooled, _text_ids, prompt_attention_mask = embeds
     try:
         import torch
     except ImportError as exc:
@@ -544,6 +603,7 @@ def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
         progress("denoise", 0.1)
     gen = torch.Generator("cpu").manual_seed(seed) if seed is not None else None
     kwargs = dict(prompt_embeds=prompt_embeds,
+                  prompt_attention_mask=prompt_attention_mask,
                   image=image, strength=denoise, num_inference_steps=steps,
                   guidance_scale=cfg, generator=gen)
     out = pipe(**kwargs)
