@@ -63,6 +63,26 @@ set matches exactly (196/196). The pinned T5 file's keys match
 T5EncoderModel exactly as shipped (220/220, no remap) -- verified the
 same way, not assumed by analogy. PinnedEncoderKeyTests re-checks
 both against the real files' headers whenever the pack is present.
+
+Tokenizer construction (round 7, 2026-12-22): with both encoders
+loading, the #46 canary ran ~3 minutes into stage 1's text phase and
+died: TypeError: RobertaProcessing.__new__() got an unexpected
+keyword argument 'cls'. The pinned tokenizers (0.23.0rc0,
+constraints/unified.txt) ships a RobertaProcessing whose __new__
+accepts its (sep, cls) pair positionally only, while the pinned
+transformers 5.15 CLIP tokenizer passes them as keywords
+(tokenization_clip.py) -- so CLIPTokenizer.from_pretrained raises
+inside its own __init__, on the fast AND the slow class (in 5.15
+both are tokenizers-backed). _load_clip_tokenizer installs a narrow
+kwargs-forwarding shim on tokenizers.processors.RobertaProcessing,
+only when a probe shows the pinned build rejects the kwargs, and
+transformers then builds the tokenizer by its own exact path -- no
+hand-rolled BPE, so no tokenization drift. The T5 tokenizer was
+verified the same way against the real skeleton: its tokenizer.json
+deserializes through the tokenizers library's serde path, never the
+Python __new__, and it constructs and encodes unpatched.
+PinnedTokenizerTests constructs BOTH tokenizers from the real
+vendored skeleton and encodes a probe string through each.
 """
 import gc
 import inspect
@@ -259,6 +279,67 @@ def _load_text_encoder(model_cls, config, path, dtype, strip_prefix=None):
     return model
 
 
+def _ensure_roberta_processing_kwargs():
+    """Shim tokenizers' RobertaProcessing for the pinned stack, if --
+    and only if -- that build rejects keyword construction.
+
+    tokenizers 0.23.0rc0 (constraints/unified.txt) defines
+    RobertaProcessing.__new__ to take its (sep, cls) pair positionally
+    only; transformers 5.15's CLIP tokenizer calls it as
+    RobertaProcessing(sep=..., cls=...), so CLIPTokenizer construction
+    raises TypeError inside transformers' own __init__ (round 7: the
+    first canary to get both encoders loaded died on exactly this,
+    ~3 minutes into stage 1). The shim forwards the two keyword
+    arguments positionally and passes everything else through, so
+    transformers still builds the tokenizer by its own exact path.
+    A build that accepts the kwargs (a fixed tokenizers release) is
+    probed first and left untouched.
+    """
+    try:
+        from tokenizers import processors
+    except ImportError:
+        return
+    original = processors.RobertaProcessing
+    if getattr(original, "_freevideo_kwargs_shim", False):
+        return
+    try:
+        original(sep=("<|endoftext|>", 1), cls=("<|startoftext|>", 0))
+        return  # kwargs accepted; nothing to fix
+    except TypeError:
+        pass
+
+    def _shim(*args, **kwargs):
+        if kwargs:
+            sep = kwargs.pop("sep")
+            cls = kwargs.pop("cls")
+            return original(sep, cls, **kwargs)
+        return original(*args)
+
+    _shim._freevideo_kwargs_shim = True
+    processors.RobertaProcessing = _shim
+
+
+def _load_clip_tokenizer(skeleton):
+    """The CLIP tokenizer from the vendored skeleton's tokenizer/
+    files, built by transformers' own path (see
+    _ensure_roberta_processing_kwargs for the one pinned-stack shim
+    that path needs)."""
+    from transformers import CLIPTokenizer
+    _ensure_roberta_processing_kwargs()
+    return CLIPTokenizer.from_pretrained(
+        str(skeleton), subfolder="tokenizer", local_files_only=True)
+
+
+def _load_t5_tokenizer(skeleton):
+    """The T5 tokenizer from the vendored skeleton's tokenizer_2/
+    files. Its tokenizer.json loads through the tokenizers library's
+    serde path, which the round-7 kwargs break never touched --
+    verified constructing and encoding against the real skeleton."""
+    from transformers import T5TokenizerFast
+    return T5TokenizerFast.from_pretrained(
+        str(skeleton), subfolder="tokenizer_2", local_files_only=True)
+
+
 def _encode_prompt(paths, prompt, progress=None, cancel=None):
     """Stage 1: encode the prompt with the pinned T5-XXL + CLIP-L.
 
@@ -269,8 +350,8 @@ def _encode_prompt(paths, prompt, progress=None, cancel=None):
     """
     try:
         import torch
-        from transformers import (CLIPTextConfig, CLIPTextModel, CLIPTokenizer,
-                                  T5Config, T5EncoderModel, T5TokenizerFast)
+        from transformers import (CLIPTextConfig, CLIPTextModel,
+                                  T5Config, T5EncoderModel)
         from diffusers import FluxImg2ImgPipeline
     except ImportError as exc:
         raise ValueError(f"Chroma refine needs transformers/diffusers: {exc}") from exc
@@ -289,10 +370,8 @@ def _encode_prompt(paths, prompt, progress=None, cancel=None):
             paths["t5"], torch.bfloat16)
         encoder_pipe = FluxImg2ImgPipeline.from_pretrained(
             skeleton, transformer=None, vae=None,
-            text_encoder=clip, tokenizer=CLIPTokenizer.from_pretrained(
-                skeleton, subfolder="tokenizer", local_files_only=True),
-            text_encoder_2=t5, tokenizer_2=T5TokenizerFast.from_pretrained(
-                skeleton, subfolder="tokenizer_2", local_files_only=True),
+            text_encoder=clip, tokenizer=_load_clip_tokenizer(skeleton),
+            text_encoder_2=t5, tokenizer_2=_load_t5_tokenizer(skeleton),
             torch_dtype=torch.bfloat16, local_files_only=True)
         with torch.no_grad():
             prompt_embeds, pooled, text_ids = encoder_pipe.encode_prompt(
