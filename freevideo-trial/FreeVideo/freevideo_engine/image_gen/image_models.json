@@ -307,6 +307,210 @@
         ]
       },
       {
+        "id": "image-chroma-skeleton-model-index",
+        "name": "FLUX.1-schnell skeleton: pipeline index (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/model_index.json",
+        "component": "chroma_skeleton",
+        "bytes": 536,
+        "sha256": "24946df21ff25e210486b5f6b14208983a90c9c73f8d48cfa724c0e4e03f7201",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/model_index.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-scheduler",
+        "name": "FLUX.1-schnell skeleton: scheduler config (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/scheduler/scheduler_config.json",
+        "component": "chroma_skeleton",
+        "bytes": 274,
+        "sha256": "b129cebacf8f851867ec5c7c4d3f4bf787e232525a53becf4df5a72278a788d5",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/scheduler/scheduler_config.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-clip-config",
+        "name": "FLUX.1-schnell skeleton: CLIP text encoder config (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/text_encoder/config.json",
+        "component": "chroma_skeleton",
+        "bytes": 613,
+        "sha256": "d79d5c8c6ce85112a923d621a5412886ddbbb0636210fc0f72f450582e675542",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/text_encoder/config.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-t5-config",
+        "name": "FLUX.1-schnell skeleton: T5 text encoder config (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/text_encoder_2/config.json",
+        "component": "chroma_skeleton",
+        "bytes": 782,
+        "sha256": "9001e5a8ae0571a362f806b87b6105dd1a15c33dca237b606d2561164109beeb",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/text_encoder_2/config.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-clip-vocab",
+        "name": "FLUX.1-schnell skeleton: CLIP tokenizer vocab (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/tokenizer/vocab.json",
+        "component": "chroma_skeleton",
+        "bytes": 1059962,
+        "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer/vocab.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-clip-merges",
+        "name": "FLUX.1-schnell skeleton: CLIP tokenizer merges (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/tokenizer/merges.txt",
+        "component": "chroma_skeleton",
+        "bytes": 524619,
+        "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer/merges.txt"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-clip-tokenizer-config",
+        "name": "FLUX.1-schnell skeleton: CLIP tokenizer config (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/tokenizer/tokenizer_config.json",
+        "component": "chroma_skeleton",
+        "bytes": 705,
+        "sha256": "6bdcee9ccce2a16ca2b4c0c5ed00b42c50ea225f4472a8c4c1e963a2902c2881",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer/tokenizer_config.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-clip-special-tokens",
+        "name": "FLUX.1-schnell skeleton: CLIP special tokens map (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/tokenizer/special_tokens_map.json",
+        "component": "chroma_skeleton",
+        "bytes": 588,
+        "sha256": "2cdb3b8331a60c92fc1e55a13e9fd61fd2293c5a51275fdcccd62b780052530e",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer/special_tokens_map.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-t5-tokenizer",
+        "name": "FLUX.1-schnell skeleton: T5 fast tokenizer (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/tokenizer_2/tokenizer.json",
+        "component": "chroma_skeleton",
+        "bytes": 2424235,
+        "sha256": "f5dfec163765e18e270537fe896c49f5fad74db1525641d9b255a3008b999596",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer_2/tokenizer.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-t5-spiece",
+        "name": "FLUX.1-schnell skeleton: T5 sentencepiece model (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/tokenizer_2/spiece.model",
+        "component": "chroma_skeleton",
+        "bytes": 791656,
+        "sha256": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer_2/spiece.model"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-t5-tokenizer-config",
+        "name": "FLUX.1-schnell skeleton: T5 tokenizer config (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/tokenizer_2/tokenizer_config.json",
+        "component": "chroma_skeleton",
+        "bytes": 20817,
+        "sha256": "1a3d2db64215ed77854dd4208aac5f8361c1b5471cabd19c0ef1472d1a895eb0",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer_2/tokenizer_config.json"
+          }
+        ]
+      },
+      {
+        "id": "image-chroma-skeleton-t5-special-tokens",
+        "name": "FLUX.1-schnell skeleton: T5 special tokens map (Chroma refine)",
+        "license": "Apache 2.0",
+        "description": "Chroma refine pipeline skeleton (configs/tokenizers/scheduler only; the weights are the chroma_dit/chroma_te/chroma_vae rows). Vendored into the pack because black-forest-labs/FLUX.1-schnell is a gated HuggingFace repo and Studio downloads carry no HF credential -- resolving it at job time was refused and killed refine stage 1. ModelScope serves the identical tree unauthenticated. All twelve chroma_skeleton rows are required for refine.",
+        "file": "chroma/skeleton/tokenizer_2/special_tokens_map.json",
+        "component": "chroma_skeleton",
+        "bytes": 2543,
+        "sha256": "7a1985a994c41886db38c719d2a3d2f40606663cc19d7c5d6a85d349320e06d2",
+        "community": true,
+        "sources": [
+          {
+            "id": "modelscope",
+            "url": "https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer_2/special_tokens_map.json"
+          }
+        ]
+      },
+      {
         "id": "image-zimage-dit",
         "name": "Z-Image-Turbo DiT · INT8 ConvRot (optional image model)",
         "license": "Apache 2.0",

@@ -153,13 +153,26 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
             except SystemExit as error:
                 if error.code!=77:raise
                 result=dict(phase='paused');inbox.closed.set()
-            except MemoryError:
-                result = dict(phase='error', code='no_memory', message_zh='内存或显存不足，请降低图像尺寸或减少参考图。')
+            except MemoryError as error:
+                result = dict(phase='error', code='no_memory',
+                              error_type=type(error).__name__,
+                              error_detail=str(error)[:1000],
+                              message_zh='内存或显存不足，请降低图像尺寸或减少参考图。')
             except Exception as error:
-                # Exceptions may echo prompts, filenames or model paths.
+                # The code stays the only user-facing word, but the
+                # exception's type and message ride along for the
+                # Studio's local event log: a bare 'generation_failed'
+                # once hid a gated-repo refusal that killed every
+                # refine a second into stage 1, undiagnosable from the
+                # log. The detail travels only over this local pipe to
+                # the parent process on the same machine; it may echo
+                # prompts, filenames or model paths, so it is never put
+                # in the user-facing message.
                 code = ('cancelled' if inbox.cancel.is_set() else
                         'no_memory' if type(error).__name__ == 'OutOfMemoryError' else 'generation_failed')
-                result = dict(phase='error', code=code)
+                result = dict(phase='error', code=code,
+                              error_type=type(error).__name__,
+                              error_detail=str(error)[:1000])
             finally:
                 with inbox.mutex:
                     inbox.busy = False

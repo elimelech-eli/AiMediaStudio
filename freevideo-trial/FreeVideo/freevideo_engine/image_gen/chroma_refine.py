@@ -29,6 +29,17 @@ overlap:
 
 Whole-job host peak is stage 1's ~12 GiB including the worker base,
 against 32 GiB -- with Qwen verifiably gone, not merely closed.
+
+Skeleton: both stages resolve every config, tokenizer and the
+scheduler from the vendored pack skeleton (SKELETON_FILES) with
+local_files_only=True -- never from the hub. The first post-choreography
+live refine (2026-12-22) died ~1 s into stage 1: the skeleton was
+still the black-forest-labs/FLUX.1-schnell hub repo, that repo is
+gated, and the Studio's credential-free downloads never gave the
+worker a HuggingFace token, so the first from_pretrained was refused
+outright. The encoder key checks the failure was initially suspected
+of tripping are exact (CLIP 196/196 keys, T5 220/220 including the
+tied embedding pair, both verified against the pinned files' headers).
 """
 import gc
 import inspect
@@ -43,7 +54,25 @@ FILES = {
 
 # Config/tokenizer/scheduler skeleton only; every weight comes from the
 # pinned local files above (the skeleton's own weights are never used).
-SKELETON = "black-forest-labs/FLUX.1-schnell"
+# The skeleton is vendored into the pack as catalog rows (component
+# chroma_skeleton, sourced from the project's ModelScope mirror of the
+# FLUX.1-schnell tree -- the HuggingFace repo itself is gated and the
+# Studio carries no HF credential to resolve it with).
+SKELETON_DIR = "chroma/skeleton"
+SKELETON_FILES = (
+    "chroma/skeleton/model_index.json",
+    "chroma/skeleton/scheduler/scheduler_config.json",
+    "chroma/skeleton/text_encoder/config.json",
+    "chroma/skeleton/text_encoder_2/config.json",
+    "chroma/skeleton/tokenizer/merges.txt",
+    "chroma/skeleton/tokenizer/special_tokens_map.json",
+    "chroma/skeleton/tokenizer/tokenizer_config.json",
+    "chroma/skeleton/tokenizer/vocab.json",
+    "chroma/skeleton/tokenizer_2/special_tokens_map.json",
+    "chroma/skeleton/tokenizer_2/spiece.model",
+    "chroma/skeleton/tokenizer_2/tokenizer.json",
+    "chroma/skeleton/tokenizer_2/tokenizer_config.json",
+)
 
 GiB = 2**30
 # Handoff gate: free memory the two stages need, with margin. Stage 2's
@@ -54,9 +83,11 @@ HANDOFF_MIN_RAM_FREE = int(13 * GiB)
 
 
 def missing_files(pack_dir):
-    """Chroma component paths that are not installed under pack_dir."""
+    """Chroma component paths that are not installed under pack_dir:
+    the four weights plus the vendored pipeline skeleton."""
     pack = Path(pack_dir)
-    return [str(pack / rel) for rel in FILES.values() if not (pack / rel).is_file()]
+    wanted = list(FILES.values()) + list(SKELETON_FILES)
+    return [str(pack / rel) for rel in wanted if not (pack / rel).is_file()]
 
 
 def require_installed(pack_dir):
@@ -191,18 +222,23 @@ def _encode_prompt(paths, prompt, progress=None, cancel=None):
     if progress:
         progress("text", 0.0)
     clip = t5 = encoder_pipe = None
+    skeleton = str(paths["skeleton"])
     try:
         clip = _load_text_encoder(
-            CLIPTextModel, CLIPTextConfig.from_pretrained(SKELETON, subfolder="text_encoder"),
+            CLIPTextModel, CLIPTextConfig.from_pretrained(
+                skeleton, subfolder="text_encoder", local_files_only=True),
             paths["clip"], torch.bfloat16)
         t5 = _load_text_encoder(
-            T5EncoderModel, T5Config.from_pretrained(SKELETON, subfolder="text_encoder_2"),
+            T5EncoderModel, T5Config.from_pretrained(
+                skeleton, subfolder="text_encoder_2", local_files_only=True),
             paths["t5"], torch.bfloat16)
         encoder_pipe = FluxImg2ImgPipeline.from_pretrained(
-            SKELETON, transformer=None, vae=None,
-            text_encoder=clip, tokenizer=CLIPTokenizer.from_pretrained(SKELETON, subfolder="tokenizer"),
-            text_encoder_2=t5, tokenizer_2=T5TokenizerFast.from_pretrained(SKELETON, subfolder="tokenizer_2"),
-            torch_dtype=torch.bfloat16)
+            skeleton, transformer=None, vae=None,
+            text_encoder=clip, tokenizer=CLIPTokenizer.from_pretrained(
+                skeleton, subfolder="tokenizer", local_files_only=True),
+            text_encoder_2=t5, tokenizer_2=T5TokenizerFast.from_pretrained(
+                skeleton, subfolder="tokenizer_2", local_files_only=True),
+            torch_dtype=torch.bfloat16, local_files_only=True)
         with torch.no_grad():
             prompt_embeds, pooled, text_ids = encoder_pipe.encode_prompt(
                 prompt, prompt, device="cpu", max_sequence_length=256)
@@ -238,10 +274,10 @@ def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
         quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
         torch_dtype=torch.bfloat16)
     pipe = FluxImg2ImgPipeline.from_pretrained(
-        SKELETON, transformer=transformer,
+        str(paths["skeleton"]), transformer=transformer,
         text_encoder=None, tokenizer=None, text_encoder_2=None, tokenizer_2=None,
         vae=AutoencoderKL.from_single_file(str(paths["vae"]), torch_dtype=torch.bfloat16),
-        torch_dtype=torch.bfloat16)
+        torch_dtype=torch.bfloat16, local_files_only=True)
     pipe.enable_model_cpu_offload()
     pipe.vae.enable_tiling()
     if progress:
@@ -264,6 +300,7 @@ def refine(pack_dir, image, prompt, *, denoise=0.35, steps=24, cfg=3.5,
            seed=None, progress=None, cancel=None):
     pack = Path(pack_dir)
     paths = {k: pack / v for k, v in FILES.items()}
+    paths["skeleton"] = pack / SKELETON_DIR
     require_installed(pack)
     embeds = _encode_prompt(paths, prompt, progress=progress, cancel=cancel)
     if cancel and cancel():
