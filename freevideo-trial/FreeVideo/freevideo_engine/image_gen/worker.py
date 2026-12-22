@@ -121,6 +121,10 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                         seed=value.get('seed'), reference_images=references, loras=loras,
                         progress=progress,
                         cancel=inbox.cancel.is_set,**({'checkpoint_directory':value['checkpoint_directory']} if value.get('checkpoint_directory') else {}))
+                    # Read the plan before the refine stage closes the
+                    # runner; stats() on the closed runner raised and every
+                    # refined job failed after generating.
+                    plan = runner.stats().get('plan')
                     refine=value.get('refine')
                     if refine:
                         from .chroma_refine import refine as chroma_refine
@@ -135,7 +139,6 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                     # Exclusive creation never replaces an existing user file.
                     with Path(value['path']).open('xb') as target:
                         image.save(target, format='PNG')
-                    plan = runner.stats().get('plan')
                 result = dict(phase='result', path=value['path'], seconds=time.monotonic() - started, plan=plan)
             except SystemExit as error:
                 if error.code!=77:raise
