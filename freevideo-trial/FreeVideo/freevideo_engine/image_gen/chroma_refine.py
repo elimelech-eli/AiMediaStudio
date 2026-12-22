@@ -83,9 +83,50 @@ deserializes through the tokenizers library's serde path, never the
 Python __new__, and it constructs and encodes unpatched.
 PinnedTokenizerTests constructs BOTH tokenizers from the real
 vendored skeleton and encodes a probe string through each.
+
+GGUF load (round 8, 2026-12-22): with stage 1 completing end to end,
+the next canary died at stage 2's load with the generic OSError:
+Unable to load weights from checkpoint file for the pinned GGUF.
+Reproduced standalone against the real file, the chained cause is an
+ImportError -- 'Please install torch and gguf>=0.10.0 to load a GGUF
+checkpoint in PyTorch' -- which diffusers' loader first buries under
+a UnicodeDecodeError fallback (it retries the GGUF as a text
+checkpoint) and then wraps in that OSError, so the live log named
+everything except the cause. The unified env has no gguf package:
+diffusers is vendored from pinned source and installed without its
+dependency closure, and the runtime extras that mirror its core
+deps never included the GGUF reader. gguf is now pinned with the
+rest (pyproject runtime extras + the constraints files), the
+transformer construction is factored into _load_transformer, and
+PinnedTransformerLoadTests performs the real load of the real
+pinned GGUF through it whenever the pack and pinned stack are
+present -- red with the live OSError chain while gguf was missing,
+green once the pin is installed. The reproduction also exposed the
+layer behind it: with the reader restored, from_single_file tried
+to resolve the transformer config from the gated FLUX.1-schnell
+repo (diffusers' hardcoded default pipeline path) and died on the
+401. The skeleton never carried a transformer config -- stage 2
+had simply never lived long enough to need one. It is vendored
+now (thirteenth skeleton row), _load_transformer passes the
+skeleton as the config source with local_files_only=True, and
+the config's values were verified against the pinned GGUF's own
+tensor shapes before being trusted. The reproduction then found
+the deepest layer, in stage 2's assumptions rather than its
+environment: stage 2 was written against vanilla FLUX classes,
+but Chroma1-HD is a pruned derivative -- its GGUF has no time_in
+or vector_in tensors, carrying a distilled_guidance_layer
+approximator instead -- so the FLUX checkpoint converter dies on
+it (KeyError: time_in) and only the pinned build's
+ChromaTransformer2DModel + convert_chroma fit it. _denoise now
+builds ChromaImg2ImgPipeline (which takes the T5 embeds alone:
+no pooled, no text ids), and the VAE's config is vendored too
+(fourteenth skeleton row) after the bare single-file VAE load
+built the wrong VAE from another hub default. Stage 2's whole
+construction -- transformer, VAE, pipeline -- is factored into
+_load_transformer / _load_vae / _build_pipeline and exercised
+against the real files by PinnedTransformerLoadTests.
 """
 import gc
-import inspect
 from pathlib import Path
 
 FILES = {
@@ -107,6 +148,8 @@ SKELETON_FILES = (
     "chroma/skeleton/scheduler/scheduler_config.json",
     "chroma/skeleton/text_encoder/config.json",
     "chroma/skeleton/text_encoder_2/config.json",
+    "chroma/skeleton/transformer/config.json",
+    "chroma/skeleton/vae/config.json",
     "chroma/skeleton/tokenizer/merges.txt",
     "chroma/skeleton/tokenizer/special_tokens_map.json",
     "chroma/skeleton/tokenizer/tokenizer_config.json",
@@ -385,43 +428,124 @@ def _encode_prompt(paths, prompt, progress=None, cancel=None):
         _trim_cuda_cache()
 
 
+def _load_transformer(paths):
+    """Stage 2's transformer: the pinned GGUF DiT through diffusers'
+    single-file GGUF loader, bf16 compute dtype.
+
+    Factored out of _denoise so the loader path itself -- the real
+    file, the quantization config, the pinned diffusers build, and
+    its gguf reader dependency -- is the unit the pinned regression
+    test exercises. Round 8's live death was inside this call, and
+    nothing upstream of it could see it coming: with the gguf
+    package absent, diffusers raised an ImportError naming the fix,
+    then masked it under a fallback UnicodeDecodeError and a generic
+    OSError ('Unable to load weights from checkpoint file').
+
+    The model class is ChromaTransformer2DModel, the pinned build's
+    own class for this checkpoint -- NOT FluxTransformer2DModel.
+    Chroma1-HD is a pruned FLUX derivative: the GGUF carries no
+    time_in or vector_in tensors at all, and instead a
+    distilled_guidance_layer approximator (5 layers), so the FLUX
+    checkpoint converter dies on it (KeyError: time_in) and only
+    the Chroma converter + class fit. Stage 2 was originally
+    written against vanilla FLUX classes throughout; every part of
+    that assumption is corrected in this stage, not just here.
+
+    The config is the vendored skeleton, passed explicitly with
+    local_files_only: left to itself, from_single_file resolves
+    the model config from DIFFUSERS_DEFAULT_PIPELINE_PATHS -- the
+    gated black-forest-labs/FLUX.1-schnell repo for FLUX (and a
+    nonsense SD1.5 default for the unclassifiable GGUF) -- and the
+    credential-free load dies on a 401 (round 8's second layer,
+    exposed only once gguf was installed). The skeleton's
+    transformer/config.json carries the schnell values, which are
+    Chroma's architecture values: verified against the pinned
+    GGUF's own tensor shapes (19 double blocks, 38 single blocks,
+    hidden 3072 = 24 heads x 128, joint dim 4096, in_channels 64),
+    and the Chroma class's approximator defaults (64 channels,
+    5120 hidden, 5 layers) match the checkpoint's
+    distilled_guidance_layer shapes exactly.
+    """
+    try:
+        import torch
+        from diffusers import ChromaTransformer2DModel, GGUFQuantizationConfig
+    except ImportError as exc:
+        raise ValueError(f"Chroma refine needs diffusers GGUF support: {exc}") from exc
+    return ChromaTransformer2DModel.from_single_file(
+        str(paths["transformer"]),
+        config=str(paths["skeleton"]), subfolder="transformer",
+        quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
+        torch_dtype=torch.bfloat16, local_files_only=True)
+
+
+def _load_vae(paths):
+    """Stage 2's VAE: the pinned FLUX ae.safetensors, config from the
+    vendored skeleton. Bare from_single_file resolved the config
+    from a hub default here too and built the wrong VAE (latent
+    shape mismatch against the real file); the skeleton's
+    vae/config.json is the file's own config (latent_channels 16).
+    """
+    try:
+        import torch
+        from diffusers import AutoencoderKL
+    except ImportError as exc:
+        raise ValueError(f"Chroma refine needs diffusers GGUF support: {exc}") from exc
+    return AutoencoderKL.from_single_file(
+        str(paths["vae"]),
+        config=str(paths["skeleton"]), subfolder="vae",
+        torch_dtype=torch.bfloat16, local_files_only=True)
+
+
+def _build_pipeline(paths, transformer, vae):
+    """Stage 2's pipeline: ChromaImg2ImgPipeline around the loaded
+    transformer + VAE, scheduler from the vendored skeleton, no
+    text encoders (stage 1 already encoded the prompt; Chroma
+    conditions on the T5 embeds alone -- there is no pooled/CLIP
+    input to wire). The FLUX pipeline class cannot drive the
+    Chroma transformer: its call passes pooled embeds and text ids
+    the Chroma model does not take.
+    """
+    try:
+        import torch
+        from diffusers import ChromaImg2ImgPipeline
+    except ImportError as exc:
+        raise ValueError(f"Chroma refine needs diffusers GGUF support: {exc}") from exc
+    return ChromaImg2ImgPipeline.from_pretrained(
+        str(paths["skeleton"]), transformer=transformer, vae=vae,
+        text_encoder=None, tokenizer=None,
+        torch_dtype=torch.bfloat16, local_files_only=True)
+
+
 def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
              progress=None, cancel=None):
-    """Stage 2: the GGUF transformer + FLUX VAE repaint the base image.
+    """Stage 2: the GGUF Chroma transformer + FLUX VAE repaint the
+    base image.
 
     Runs on the pre-encoded embeds from stage 1 -- the pipeline is
     built with no text encoders at all, so nothing from stage 1 can
     still be resident. Model CPU offload keeps one module on the card
-    at a time; the VAE is tiled.
+    at a time; the VAE is tiled. Of stage 1's embeds only the T5
+    prompt_embeds are forwarded: the Chroma pipeline takes no
+    pooled embeds and no text ids (it derives its own ids from the
+    embeds' shape).
     """
-    prompt_embeds, pooled, text_ids = embeds
+    prompt_embeds, _pooled, _text_ids = embeds
     try:
         import torch
-        from diffusers import (FluxImg2ImgPipeline, FluxTransformer2DModel,
-                               GGUFQuantizationConfig, AutoencoderKL)
     except ImportError as exc:
         raise ValueError(f"Chroma refine needs diffusers GGUF support: {exc}") from exc
     if progress:
         progress("load", 0.0)
-    transformer = FluxTransformer2DModel.from_single_file(
-        str(paths["transformer"]),
-        quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
-        torch_dtype=torch.bfloat16)
-    pipe = FluxImg2ImgPipeline.from_pretrained(
-        str(paths["skeleton"]), transformer=transformer,
-        text_encoder=None, tokenizer=None, text_encoder_2=None, tokenizer_2=None,
-        vae=AutoencoderKL.from_single_file(str(paths["vae"]), torch_dtype=torch.bfloat16),
-        torch_dtype=torch.bfloat16, local_files_only=True)
+    transformer = _load_transformer(paths)
+    pipe = _build_pipeline(paths, transformer, _load_vae(paths))
     pipe.enable_model_cpu_offload()
     pipe.vae.enable_tiling()
     if progress:
         progress("denoise", 0.1)
     gen = torch.Generator("cpu").manual_seed(seed) if seed is not None else None
-    kwargs = dict(prompt_embeds=prompt_embeds, pooled_prompt_embeds=pooled,
+    kwargs = dict(prompt_embeds=prompt_embeds,
                   image=image, strength=denoise, num_inference_steps=steps,
                   guidance_scale=cfg, generator=gen)
-    if "text_ids" in inspect.signature(pipe.__call__).parameters:
-        kwargs["text_ids"] = text_ids
     out = pipe(**kwargs)
     if cancel and cancel():
         raise InterruptedError("cancelled")

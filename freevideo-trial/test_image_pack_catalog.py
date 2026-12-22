@@ -90,7 +90,7 @@ class ShippedCatalogTest(unittest.TestCase):
         # one ModelScope-sourced family (see image_pack.validate_catalog).
         skeleton = [row for row in optional
                     if row['component'] == 'chroma_skeleton']
-        self.assertEqual(len(skeleton), 12)
+        self.assertEqual(len(skeleton), 14)
         for row in skeleton:
             self.assertIsNotNone(row['sha256'])
             self.assertEqual([s['id'] for s in row['sources']], ['modelscope'])

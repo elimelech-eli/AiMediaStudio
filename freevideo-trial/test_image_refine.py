@@ -82,11 +82,47 @@ vendored skeleton via the production loaders and encodes a probe
 string through each; a synthetic key set would not have caught the
 round-6 break, so none is offered for either round.
 
+Round 8 (2026-12-22): stage 1 then completed end to end live, and
+stage 2 died at its load with the generic OSError 'Unable to load
+weights from checkpoint file' for the pinned Chroma GGUF. The
+standalone reproduction against the real file showed the chain the
+live log hid: diffusers' load_gguf_checkpoint raises ImportError
+('Please install torch and gguf>=0.10.0') because the unified env
+has no gguf package -- diffusers is vendored from pinned source and
+installed without its dependency closure, and the runtime extras
+mirroring its core deps never included the GGUF reader -- and the
+loader masks that under a UnicodeDecodeError fallback and the
+OSError. gguf is now pinned with the other runtime deps (pyproject
+extras + constraints), the transformer construction is factored
+into chroma._load_transformer, and PinnedTransformerLoadTests
+performs that REAL load of the REAL pinned GGUF file whenever the
+pack and the pinned stack are present: red with the live OSError
+chain while gguf was missing from the target env, green after the
+pin was installed there. The same reproduction exposed the layer
+behind the missing reader: with gguf in place, from_single_file
+resolved the transformer config from diffusers' hardcoded default
+-- the gated FLUX.1-schnell repo -- and died on the 401, because
+the vendored skeleton had never carried a transformer config.
+It does now (thirteenth skeleton row, values verified against
+the GGUF's tensor shapes), and _load_transformer passes the
+skeleton as the config source with local_files_only=True.
+Behind even that, the reproduction found stage 2's model family
+was wrong throughout: Chroma1-HD is a pruned FLUX derivative
+(no time_in/vector_in tensors; a distilled_guidance_layer
+approximator instead), so the FLUX checkpoint converter dies on
+it and only the pinned build's ChromaTransformer2DModel fits;
+the bare VAE load built the wrong VAE from another hub default
+(its config is vendored as the fourteenth skeleton row); and
+_denoise now builds ChromaImg2ImgPipeline, forwarding only the
+T5 embeds. PinnedTransformerLoadTests constructs all three --
+transformer, VAE, pipeline -- through the production helpers.
+
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
 the engine siblings stubbed and the GPU modules faked at the worker
 factory seam -- stdlib only, no torch, no GPU.
 """
+import gc
 import importlib.util
 import io
 import json
@@ -949,11 +985,13 @@ def _fake_library_boundary():
             calls.append(('denoise_call', (), kwargs))
             return types.SimpleNamespace(images=['REFINED-IMG'])
 
-    def pipe_from_pretrained(cls, *args, **kwargs):
-        calls.append(('FluxImg2ImgPipeline', args, kwargs))
-        if kwargs.get('transformer') is None:
-            return FakeEncodePipe()
-        return FakeDenoisePipe(kwargs.get('vae'))
+    def pipe_from_pretrained(kind):
+        def load(cls, *args, **kwargs):
+            calls.append((kind, args, kwargs))
+            if kwargs.get('transformer') is None:
+                return FakeEncodePipe()
+            return FakeDenoisePipe(kwargs.get('vae'))
+        return classmethod(load)
 
     def single_file(name, factory):
         def load(cls, *args, **kwargs):
@@ -964,10 +1002,13 @@ def _fake_library_boundary():
     diffusers = types.ModuleType('diffusers')
     diffusers.FluxImg2ImgPipeline = type(
         'FluxImg2ImgPipeline', (),
-        {'from_pretrained': classmethod(pipe_from_pretrained)})
-    diffusers.FluxTransformer2DModel = type(
-        'FluxTransformer2DModel', (),
-        {'from_single_file': single_file('FluxTransformer2DModel.from_single_file',
+        {'from_pretrained': pipe_from_pretrained('FluxImg2ImgPipeline')})
+    diffusers.ChromaImg2ImgPipeline = type(
+        'ChromaImg2ImgPipeline', (),
+        {'from_pretrained': pipe_from_pretrained('ChromaImg2ImgPipeline')})
+    diffusers.ChromaTransformer2DModel = type(
+        'ChromaTransformer2DModel', (),
+        {'from_single_file': single_file('ChromaTransformer2DModel.from_single_file',
                                          object)})
     diffusers.AutoencoderKL = type(
         'AutoencoderKL', (),
@@ -1066,9 +1107,31 @@ class StageBoundaryTests(unittest.TestCase):
         self.assertEqual(image, 'REFINED-IMG')
         self.assert_all_local()
         kinds = [call[0] for call in self.calls]
-        self.assertIn('FluxTransformer2DModel.from_single_file', kinds)
+        self.assertIn('ChromaTransformer2DModel.from_single_file', kinds)
         self.assertIn('AutoencoderKL.from_single_file', kinds)
+        self.assertIn('ChromaImg2ImgPipeline', kinds)
         self.assertIn('denoise_call', kinds)
+        # Stage 2's construction resolves every config from the
+        # vendored skeleton, local files only (round 8): the
+        # transformer and VAE single-file loads take the skeleton
+        # as their config source, and the pipeline builds from it.
+        for kind in ('ChromaTransformer2DModel.from_single_file',
+                     'AutoencoderKL.from_single_file'):
+            call = next(c for c in self.calls if c[0] == kind)
+            self.assertEqual(call[2].get('config'), str(self.skeleton),
+                             kind)
+            self.assertIs(call[2].get('local_files_only'), True, kind)
+        pipe_call = next(c for c in self.calls
+                         if c[0] == 'ChromaImg2ImgPipeline')
+        self.assertEqual(pipe_call[1][0], str(self.skeleton))
+        self.assertIs(pipe_call[2].get('local_files_only'), True)
+        # The Chroma call takes the T5 embeds alone: no pooled
+        # embeds, no text ids (round 8).
+        denoise_call = next(c for c in self.calls
+                            if c[0] == 'denoise_call')
+        self.assertIn('prompt_embeds', denoise_call[2])
+        self.assertNotIn('pooled_prompt_embeds', denoise_call[2])
+        self.assertNotIn('text_ids', denoise_call[2])
 
 
 def _load_image_runner():
@@ -1376,6 +1439,130 @@ class PinnedTokenizerTests(unittest.TestCase):
         ids = tokenizer(self.PROBE)['input_ids']
         self.assertGreaterEqual(len(ids), 3)
         self.assertEqual(ids[-1], 1)
+
+
+class PinnedTransformerLoadTests(unittest.TestCase):
+    """Stage 2's DiT construction: the REAL pinned GGUF file loaded
+    through the PRODUCTION loader (chroma._load_transformer) with the
+    REAL pinned diffusers stack.
+
+    Round 8: every upstream surface had been live-verified and
+    test-covered -- admission, lease, Qwen, recycle, gate, encoders,
+    tokenizers, encode -- and the one surface no test had ever
+    touched, the GGUF load itself, is where the next canary died.
+    The env was missing the gguf package outright, and diffusers
+    masked its own ImportError (which names the fix) under a
+    UnicodeDecodeError fallback and a generic OSError, so the live
+    evidence pointed everywhere except the cause. A synthetic GGUF
+    fixture cannot catch that class of break -- the failure lives in
+    the real loader path, the real quantization handling and the
+    real env -- so this class loads the actual 5.57 GB pinned file
+    (CHROMA_TEST_PACK_DIR, same gate as PinnedEncoderKeyTests) and
+    skips -- never fakes -- when the pack or the pinned stack is
+    absent. No denoise runs; construction is the surface under test.
+    The load also exercises the round-8 config fix end to end: the
+    production loader takes its transformer config from the
+    vendored skeleton (thirteenth skeleton file), so the pack must
+    carry it -- a pack predating the vendoring skips rather than
+    half-testing the path. And it pins the deepest round-8 finding:
+    the checkpoint is Chroma, not FLUX -- the loaded model must be
+    the pinned build's ChromaTransformer2DModel carrying the
+    distilled-guidance approximator the GGUF actually contains,
+    with the architecture the tensor shapes dictate. The VAE and
+    the assembled pipeline are constructed through their
+    production helpers the same way, so stage 2's whole load phase
+    -- not just the transformer -- is the covered surface. No
+    denoise runs; construction is the surface under test.
+    """
+
+    def setUp(self):
+        try:
+            import diffusers  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f'pinned transformer load needs the pinned '
+                          f'library stack: {exc}')
+        pack = os.environ.get('CHROMA_TEST_PACK_DIR', '').strip()
+        if not pack:
+            self.skipTest('CHROMA_TEST_PACK_DIR is not set; no real '
+                          'pack to load the pinned GGUF transformer '
+                          'from')
+        self.pack = Path(pack)
+        self.transformer_file = self.pack / chroma.FILES['transformer']
+        if not self.transformer_file.is_file():
+            self.skipTest(f'pinned pack is incomplete: '
+                          f'{self.transformer_file} is not installed')
+        for rel in ('transformer/config.json', 'vae/config.json'):
+            needed = self.pack / chroma.SKELETON_DIR / rel
+            if not needed.is_file():
+                self.skipTest(f'pinned pack is incomplete: {needed} '
+                              'is not installed')
+        self.vae_file = self.pack / chroma.FILES['vae']
+        if not self.vae_file.is_file():
+            self.skipTest(f'pinned pack is incomplete: '
+                          f'{self.vae_file} is not installed')
+        self.paths = {key: self.pack / rel
+                      for key, rel in chroma.FILES.items()}
+        self.paths['skeleton'] = self.pack / chroma.SKELETON_DIR
+
+    def test_real_gguf_transformer_loads_through_production_loader(self):
+        self.assertGreater(self.transformer_file.stat().st_size, 5 * 2**30,
+                           'the pinned transformer file is not the real '
+                           '5.57 GB GGUF; refusing to bless a stand-in')
+        transformer = chroma._load_transformer(self.paths)
+        try:
+            self.assertEqual(type(transformer).__name__,
+                             'ChromaTransformer2DModel',
+                             'stage 2 must build the pinned build\'s '
+                             'Chroma class; the FLUX class cannot hold '
+                             'this checkpoint')
+            self.assertGreater(
+                sum(p.numel() for p in transformer.parameters()), 10**9,
+                'the loaded transformer is far smaller than the '
+                'pinned Chroma1-HD DiT; the load did not build the '
+                'real model')
+            self.assertEqual(transformer.config['num_layers'], 19)
+            self.assertEqual(transformer.config['num_single_layers'], 38)
+            self.assertTrue(hasattr(transformer,
+                                    'distilled_guidance_layer'),
+                            'the loaded model lacks the distilled '
+                            'guidance approximator the pinned GGUF '
+                            'carries; the wrong model was built')
+            self.assertEqual(
+                len(transformer.distilled_guidance_layer.layers), 5)
+            dtypes = {p.dtype for p in transformer.parameters()}
+            self.assertTrue(dtypes, 'the loaded transformer has no '
+                                    'parameters at all')
+        finally:
+            del transformer
+            gc.collect()
+
+    def test_real_vae_loads_through_production_loader(self):
+        vae = chroma._load_vae(self.paths)
+        try:
+            self.assertEqual(vae.config['latent_channels'], 16,
+                             'the VAE was built from the wrong config; '
+                             'the pinned ae.safetensors has 16 latent '
+                             'channels')
+            self.assertGreater(
+                sum(p.numel() for p in vae.parameters()), 10**6)
+        finally:
+            del vae
+            gc.collect()
+
+    def test_stage2_pipeline_constructs_from_real_components(self):
+        transformer = chroma._load_transformer(self.paths)
+        vae = chroma._load_vae(self.paths)
+        pipe = chroma._build_pipeline(self.paths, transformer, vae)
+        try:
+            self.assertEqual(type(pipe).__name__,
+                             'ChromaImg2ImgPipeline')
+            self.assertIs(pipe.transformer, transformer)
+            self.assertIs(pipe.vae, vae)
+            self.assertIsNotNone(pipe.scheduler)
+        finally:
+            del pipe, transformer, vae
+            gc.collect()
 
 
 if __name__ == '__main__':
