@@ -142,12 +142,19 @@ class Service:
                 raise ValueError('invalid_lora')
             resolved.append(dict(id=entry['id'], strength=float(strength),
                                  file=catalog[entry['id']]['file']))
+        # The worker's Chroma stage keys off this field; rebuilding the
+        # request without it silently dropped every refine (the job then
+        # delivered the un-refined base image as if refined). Validate with
+        # the same normalizer the Studio uses so both entry points agree.
+        from .chroma_refine import validate_refine
+        refine = validate_refine(value.get('refine'))
         output = directory / 'freevideo-image'
         if output.is_symlink() or output.resolve().parent != directory:
             raise ValueError('invalid_media')
         output.mkdir(exist_ok=True)
         return dict(prompt=prompt, width=dimensions[0] // 32 * 32, height=dimensions[1] // 32 * 32,
-                    seed=seed, images=paths, loras=resolved, path=str(output / (uuid.uuid4().hex + '.png')))
+                    seed=seed, images=paths, loras=resolved, refine=refine,
+                    path=str(output / (uuid.uuid4().hex + '.png')))
 
     def start(self, action, value, *, checkpoint_directory=None):
         if action not in ('generate', 'compose'):
@@ -166,6 +173,12 @@ class Service:
                 from . import compose
                 value = compose.build(value, self.input_directory())
             value = self.request(value)
+            if value.get('refine'):
+                # Fail loud at admission: a refine job whose components are
+                # missing must fail here with the fix in the message, never
+                # queue and quietly deliver the un-refined base image.
+                from .chroma_refine import require_installed
+                require_installed(image_pack.base(machine['model_root']))
             if checkpoint_directory is not None:value['checkpoint_directory']=str(checkpoint_directory)
             self.preflight(machine, value)
             self.key = secrets.token_urlsafe(24)

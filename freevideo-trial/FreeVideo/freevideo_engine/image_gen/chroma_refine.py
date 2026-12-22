@@ -16,6 +16,25 @@ FILES = {
 }
 
 
+def missing_files(pack_dir):
+    """Chroma component paths that are not installed under pack_dir."""
+    pack = Path(pack_dir)
+    return [str(pack / rel) for rel in FILES.values() if not (pack / rel).is_file()]
+
+
+def require_installed(pack_dir):
+    """Fail loud before a refine job is queued or run without its files.
+
+    A requested refine must never degrade into silently delivering the
+    un-refined base image, so admission (service) and the stage itself
+    share this one check and message.
+    """
+    missing = missing_files(pack_dir)
+    if missing:
+        raise ValueError("Chroma refine not installed; download in Settings: "
+                         + ", ".join(missing))
+
+
 def validate_refine(value):
     """Normalize/validate refine payload; returns None or dict."""
     if not value:
@@ -39,10 +58,7 @@ def refine(pack_dir, image, prompt, *, denoise=0.35, steps=24, cfg=3.5,
            seed=None, progress=None, cancel=None):
     pack = Path(pack_dir)
     paths = {k: pack / v for k, v in FILES.items()}
-    missing = [str(p) for p in paths.values() if not p.is_file()]
-    if missing:
-        raise ValueError("Chroma refine not installed; download in Settings: "
-                         + ", ".join(missing))
+    require_installed(pack)
     try:
         import torch
         from diffusers import (FluxImg2ImgPipeline, FluxTransformer2DModel,
