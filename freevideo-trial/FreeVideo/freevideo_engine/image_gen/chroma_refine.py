@@ -147,6 +147,31 @@ _denoise against the pinned build's real ChromaImg2ImgPipeline
 (tiny real-class components), so the validation that killed the
 canary is the test's seam: red with the exact live ValueError on
 pre-fix code, green once the mask is forwarded.
+
+Negative prompt handoff (round 10, 2026-12-22): with the mask
+forwarded, the pipeline call passes check_inputs and reaches
+encode_prompt's classifier-free-guidance branch (the refine runs
+at cfg 3.5 > 1), which encodes the NEGATIVE prompt on the spot
+through self.text_encoder / self.tokenizer -- both None in stage
+2's encoder-free pipeline, so the call dies there with
+AttributeError: 'NoneType' object has no attribute 'dtype' in
+_get_t5_prompt_embeds (prototype-verified against the pinned
+build in round 9, past the mask fix). The production refine path
+specifies no negative prompt (refine() takes none, _denoise
+forwards none), so the string the pipeline would encode is its
+own default: `negative_prompt or ""` in the pinned
+encode_prompt. Stage 1 now encodes exactly that string through
+the same production encode call at the same length as the
+positive, derives its mask with the same _chroma_prompt_mask,
+and hands both off as the tuple's fifth and sixth elements;
+_denoise forwards them as negative_prompt_embeds /
+negative_prompt_attention_mask (check_inputs refuses negative
+embeds without their mask too). With both pairs handed off,
+encode_prompt never touches an encoder: it builds its text ids
+from the embeds' shapes and falls back to the transformer's
+dtype. PinnedDenoiseCallTests now fails on BOTH seams -- the
+round-9 mask ValueError and this AttributeError -- and passes
+only once the call is past check_inputs AND the CFG branch.
 """
 import gc
 from pathlib import Path
@@ -433,6 +458,17 @@ def _chroma_prompt_mask(tokenizer, prompt, max_sequence_length, dtype):
     return (mask_indices <= seq_lengths.unsqueeze(1)).to(dtype=dtype)
 
 
+# The negative prompt stage 1 encodes for stage 2's CFG branch.
+# The production refine path specifies none (refine() takes no
+# negative and _denoise forwards none), so the string stage 2's
+# pipeline would encode for itself -- if it still had encoders --
+# is its own default: `negative_prompt or ""` in the pinned
+# ChromaImg2ImgPipeline.encode_prompt. Stage 1 encodes exactly
+# that string, through the same encode call at the same length
+# as the positive (round 10).
+CHROMA_NEGATIVE_PROMPT = ""
+
+
 def _encode_prompt(paths, prompt, progress=None, cancel=None):
     """Stage 1: encode the prompt with the pinned T5-XXL + CLIP-L.
 
@@ -440,11 +476,18 @@ def _encode_prompt(paths, prompt, progress=None, cancel=None):
     the whole refine (T5 is 9.4 GiB in bf16), so they load, encode on
     the CPU, and are freed before the transformer file is even opened.
     Returns (prompt_embeds, pooled_prompt_embeds, text_ids,
-    prompt_attention_mask) on the CPU. The mask is stage 2's, not
-    stage 1's: the FLUX encode path neither produces nor uses one,
-    but ChromaImg2ImgPipeline refuses embeds without it (round 9),
-    so it is derived here -- while the T5 tokenizer is still loaded
-    -- by _chroma_prompt_mask and handed off with the embeds.
+    prompt_attention_mask, negative_prompt_embeds,
+    negative_prompt_attention_mask) on the CPU. The masks are stage
+    2's, not stage 1's: the FLUX encode path neither produces nor
+    uses one, but ChromaImg2ImgPipeline refuses embeds without it
+    (round 9), so each is derived here -- while the T5 tokenizer is
+    still loaded -- by _chroma_prompt_mask and handed off with its
+    embeds. The negative pair exists because stage 2's pipeline has
+    no encoders left to make it with: at cfg > 1 its encode_prompt
+    would encode the negative prompt on the spot and die on the
+    None text encoder (round 10). The negative encoded here is the
+    pipeline's own default, CHROMA_NEGATIVE_PROMPT -- the refine
+    path specifies no other.
     """
     try:
         import torch
@@ -476,8 +519,16 @@ def _encode_prompt(paths, prompt, progress=None, cancel=None):
                 prompt, prompt, device="cpu", max_sequence_length=256)
             prompt_mask = _chroma_prompt_mask(
                 encoder_pipe.tokenizer_2, prompt, 256, prompt_embeds.dtype)
+            negative_embeds, _neg_pooled, _neg_ids = \
+                encoder_pipe.encode_prompt(
+                    CHROMA_NEGATIVE_PROMPT, CHROMA_NEGATIVE_PROMPT,
+                    device="cpu", max_sequence_length=256)
+            negative_mask = _chroma_prompt_mask(
+                encoder_pipe.tokenizer_2, CHROMA_NEGATIVE_PROMPT, 256,
+                negative_embeds.dtype)
         return (prompt_embeds.cpu(), pooled.cpu(), text_ids.cpu(),
-                prompt_mask.cpu())
+                prompt_mask.cpu(), negative_embeds.cpu(),
+                negative_mask.cpu())
     finally:
         # Freed here, before stage 2: rebinding drops the only
         # references, then the collect makes it deterministic.
@@ -583,12 +634,17 @@ def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
     built with no text encoders at all, so nothing from stage 1 can
     still be resident. Model CPU offload keeps one module on the card
     at a time; the VAE is tiled. Of stage 1's embeds the T5
-    prompt_embeds and their attention mask are forwarded: the Chroma
-    pipeline takes no pooled embeds and no text ids (it derives its
-    own ids from the embeds' shape), but it refuses prompt_embeds
-    without prompt_attention_mask (round 9).
+    prompt_embeds and their attention mask are forwarded, plus the
+    negative pair: the Chroma pipeline takes no pooled embeds and
+    no text ids (it derives its own ids from the embeds' shape),
+    but it refuses prompt_embeds without prompt_attention_mask
+    (round 9), and at cfg > 1 its encode_prompt encodes the
+    negative prompt itself unless negative_prompt_embeds are
+    handed over -- through a text encoder this pipeline does not
+    have (round 10).
     """
-    prompt_embeds, _pooled, _text_ids, prompt_attention_mask = embeds
+    (prompt_embeds, _pooled, _text_ids, prompt_attention_mask,
+     negative_prompt_embeds, negative_prompt_attention_mask) = embeds
     try:
         import torch
     except ImportError as exc:
@@ -604,6 +660,8 @@ def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
     gen = torch.Generator("cpu").manual_seed(seed) if seed is not None else None
     kwargs = dict(prompt_embeds=prompt_embeds,
                   prompt_attention_mask=prompt_attention_mask,
+                  negative_prompt_embeds=negative_prompt_embeds,
+                  negative_prompt_attention_mask=negative_prompt_attention_mask,
                   image=image, strength=denoise, num_inference_steps=steps,
                   guidance_scale=cfg, generator=gen)
     out = pipe(**kwargs)
