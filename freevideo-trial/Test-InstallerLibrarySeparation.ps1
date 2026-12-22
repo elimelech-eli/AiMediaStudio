@@ -1,5 +1,6 @@
 # Tests for Install-Studio.ps1's library/data separation functions
-# (Get-ConflatedLayout / Test-SeparatedLayout).
+# (Get-ConflatedLayout / Test-SeparatedLayout /
+# Get-StaleDataRoot / Repair-StaleTreePaths).
 #
 # Regression target (INSTALL_FIXLIST #11, 2026-12-21): the first
 # clean install used the sibling AiStudioMedia folder as BOTH the
@@ -162,6 +163,56 @@ try {
             $null = Join-Many @($rerunData, $tree)
         }
         Assert-True $true 're-run move loop over the detection result does not throw'
+
+        # Regression (INSTALL_FIXLIST #14): the validation pass.
+        # The lora-training venv was created pre-separation and
+        # kept a pyvenv.cfg home naming the retired root through
+        # the #34 migration, because the #13 repair only runs when
+        # the installer itself moves a tree; the trainer died with
+        # exit 103. Get-StaleDataRoot must discover the stale root
+        # from the dangling venv home, and Repair-StaleTreePaths
+        # must repoint it (and an escaped-JSON sibling) with no
+        # migration in progress. pyvenv.cfg homes are
+        # Windows-style strings on the machines the installer
+        # serves, so the fixture writes them with explicit
+        # backslash joins; the on-disk layout uses nested
+        # Join-Path like the rest of this harness.
+        $fix7Old = Join-Path $tmp 'Fix7OldRoot'
+        $fix7Data = Join-Path $tmp 'Fix7Data'
+        New-Item -ItemType Directory -Path (Join-Path (Join-Path $fix7Data 'media-runtime') 'python311') -Force | Out-Null
+        $venv7 = Join-Path (Join-Path (Join-Path $fix7Data 'media-workspaces') 'lora-training') 'venv'
+        New-Item -ItemType Directory -Path $venv7 -Force | Out-Null
+        $cfg7 = Join-Path $venv7 'pyvenv.cfg'
+        $oldHome7 = $fix7Old + '\media-runtime\python311'
+        [IO.File]::WriteAllText($cfg7, "home = $oldHome7`ninclude-system-site-packages = false`n")
+        $json7 = Join-Path (Join-Path (Join-Path $fix7Data 'media-workspaces') 'lora-training') 'machine.json'
+        $escOld7 = $fix7Old.Replace('\', '\\')
+        $escNew7 = $fix7Data.Replace('\', '\\')
+        [IO.File]::WriteAllText($json7, ('{"home": "' + $escOld7 + '\\media-workspaces"}'))
+        $trees7 = @('freevideo-trial', 'media-runtime', 'media-workspaces', 'conversation-engine', 'downloads')
+        $found7 = @(Get-StaleDataRoot $fix7Data $trees7)
+        Assert-Equal $found7.Count 1 'stale-root: the dangling venv home exposes exactly one stale root'
+        Assert-Equal $found7[0] $fix7Old 'stale-root: the discovered root is the retired one'
+        $changed7 = @(Repair-StaleTreePaths $fix7Data $trees7)
+        Assert-Equal $changed7.Count 2 'stale-root: the validation pass repairs the venv cfg and the escaped JSON'
+        Assert-True ([IO.File]::ReadAllText($cfg7).Contains("home = $fix7Data\media-runtime\python311")) 'stale-root: pyvenv.cfg home now names the current data root'
+        Assert-True ([IO.File]::ReadAllText($json7).Contains($escNew7)) 'stale-root: JSON paths rewritten in their escaped form'
+        Assert-Equal (@(Repair-StaleTreePaths $fix7Data $trees7)).Count 0 'stale-root: a second validation pass finds nothing to do'
+
+        # Healthy and foreign homes are left alone: a venv created
+        # against a python that still exists under the data root,
+        # and a system python outside the data root entirely.
+        $root7b = Join-Path $tmp 'Fix7Healthy'
+        New-Item -ItemType Directory -Path (Join-Path (Join-Path $root7b 'media-runtime') 'python311') -Force | Out-Null
+        $venvOk = Join-Path (Join-Path (Join-Path $root7b 'media-workspaces') 'lora-training') 'venv'
+        New-Item -ItemType Directory -Path $venvOk -Force | Out-Null
+        $okHome = Join-Path (Join-Path $root7b 'media-runtime') 'python311'
+        [IO.File]::WriteAllText((Join-Path $venvOk 'pyvenv.cfg'), "home = $okHome`n")
+        $venvForeign = Join-Path (Join-Path (Join-Path $root7b 'media-workspaces') 'other') 'venv'
+        New-Item -ItemType Directory -Path $venvForeign -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $venvForeign 'pyvenv.cfg'), "home = C:\Python312`n")
+        Assert-Equal (@(Get-StaleDataRoot $root7b $trees7)).Count 0 'stale-root: healthy and foreign homes yield no stale root'
+        Assert-Equal (@(Repair-StaleTreePaths $root7b $trees7)).Count 0 'stale-root: a healthy layout is a no-op'
 
         Write-Host "PASS: $script:Passed assertions"
     } finally {
