@@ -142,6 +142,25 @@ the matching surface (a callable fake T5 tokenizer and a
 list-backed index tensor) so StageBoundaryTests still runs the
 real stage functions end to end.
 
+Round 10 (2026-12-22): that "later, different error" was found
+and prototype-verified in round 9, past the mask fix: the call
+reaches encode_prompt's classifier-free-guidance branch (refine
+cfg is 3.5 > 1), which encodes the negative prompt through
+self.text_encoder / self.tokenizer -- both None in stage 2's
+encoder-free pipeline -- and dies with AttributeError:
+'NoneType' object has no attribute 'dtype' in
+_get_t5_prompt_embeds. The production refine path specifies no
+negative prompt, so the pipeline's own default applies
+(`negative_prompt or ""` in the pinned encode_prompt). Stage 1
+now encodes that string through the same production encode call
+at the same length, derives its mask the same way, and hands
+the pair off as the tuple's fifth and sixth elements; _denoise
+forwards both (check_inputs refuses negative embeds without
+their mask, the round-9 error's negative twin). The pinned
+denoise-call test now fails on EITHER seam -- the mask
+ValueError or the CFG AttributeError -- and passes only once
+the call is past both.
+
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
 the engine siblings stubbed and the GPU modules faked at the worker
@@ -1192,9 +1211,22 @@ class StageBoundaryTests(unittest.TestCase):
                                           'max_sequence_length': 256})
         # The handoff carries the Chroma attention mask as its
         # fourth element (round 9), derived through the pipe's T5
-        # tokenizer at the same encode length.
-        self.assertEqual(len(embeds), 4)
+        # tokenizer at the same encode length -- and, since round
+        # 10, the negative prompt's embeds and mask as its fifth
+        # and sixth: stage 2's encoder-free pipeline cannot encode
+        # the negative itself for its CFG branch. The negative is
+        # the pipeline's own default (the refine path specifies
+        # none), encoded through the same call at the same length.
+        self.assertEqual(len(embeds), 6)
         self.assertIsInstance(embeds[3], _FakeIndexTensor)
+        self.assertIsInstance(embeds[5], _FakeIndexTensor)
+        encode_calls = [c for c in self.calls if c[0] == 'encode_prompt']
+        self.assertEqual(len(encode_calls), 2)
+        self.assertEqual(encode_calls[1][1],
+                         (chroma.CHROMA_NEGATIVE_PROMPT,
+                          chroma.CHROMA_NEGATIVE_PROMPT))
+        self.assertEqual(encode_calls[1][2], {'device': 'cpu',
+                                              'max_sequence_length': 256})
         # Both encoders are CONSTRUCTED, in dtype, through the pinned
         # transformers' _from_config -- the only from-config
         # construction 5.15.0 exposes (see RealEncoderConstructionTests
@@ -1205,7 +1237,10 @@ class StageBoundaryTests(unittest.TestCase):
 
     def test_denoise_resolves_only_the_local_skeleton(self):
         mask = _FakeTensor()
-        embeds = (_FakeTensor(), _FakeTensor(), _FakeTensor(), mask)
+        negative_embeds = _FakeTensor()
+        negative_mask = _FakeTensor()
+        embeds = (_FakeTensor(), _FakeTensor(), _FakeTensor(), mask,
+                  negative_embeds, negative_mask)
         with _FakeModules(self.modules):
             image = chroma._denoise(self.paths, 'BASE', embeds,
                                     denoise=0.35, steps=24, cfg=3.5,
@@ -1232,11 +1267,16 @@ class StageBoundaryTests(unittest.TestCase):
         self.assertEqual(pipe_call[1][0], str(self.skeleton))
         self.assertIs(pipe_call[2].get('local_files_only'), True)
         # The Chroma call takes the T5 embeds and their attention
-        # mask: no pooled embeds, no text ids (rounds 8 and 9).
+        # mask, plus the negative pair stage 2 cannot encode for
+        # itself: no pooled embeds, no text ids (rounds 8, 9, 10).
         denoise_call = next(c for c in self.calls
                             if c[0] == 'denoise_call')
         self.assertIn('prompt_embeds', denoise_call[2])
         self.assertIs(denoise_call[2].get('prompt_attention_mask'), mask)
+        self.assertIs(denoise_call[2].get('negative_prompt_embeds'),
+                      negative_embeds)
+        self.assertIs(denoise_call[2].get('negative_prompt_attention_mask'),
+                      negative_mask)
         self.assertNotIn('pooled_prompt_embeds', denoise_call[2])
         self.assertNotIn('text_ids', denoise_call[2])
 
@@ -1675,9 +1715,10 @@ class PinnedTransformerLoadTests(unittest.TestCase):
 class PinnedDenoiseCallTests(unittest.TestCase):
     """The stage 1 -> stage 2 handoff against the REAL pinned stack:
     the production _encode_prompt must hand off the prompt attention
-    mask, and the production _denoise call assembled from that
-    handoff must pass the REAL ChromaImg2ImgPipeline's own input
-    validation.
+    mask AND the negative prompt's embeds + mask, and the production
+    _denoise call assembled from that handoff must pass the REAL
+    ChromaImg2ImgPipeline's own input validation AND its
+    classifier-free-guidance encode branch.
 
     Round 9: stage 2's whole construction was live-verified, and
     the canary died at the denoise invocation itself: ValueError:
@@ -1694,13 +1735,28 @@ class PinnedDenoiseCallTests(unittest.TestCase):
     already covers. The pipeline object is the pinned build's real
     ChromaImg2ImgPipeline around tiny real-class components, so
     its check_inputs is the production validation itself. On
-    pre-fix code the call dies at that validation with the exact
-    live ValueError; after the fix it passes validation and dies
-    later, on a different error, inside the encoder-free pipeline
-    -- so the denoise test fails ONLY on the mask ValueError, and
-    any other outcome is the pass. No GPU denoise runs; argument
-    validation is the seam under test. Skips -- never fakes -- when
-    the pack or the pinned stack is absent.
+    round-9-pre-fix code the call dies at that validation with the
+    exact live ValueError; after the mask fix it passes validation
+    and dies later, on a different error, inside the encoder-free
+    pipeline.
+
+    Round 10: that later error is this round's seam -- found and
+    prototype-verified in round 9, past the mask fix. At cfg 3.5
+    the call reaches encode_prompt's CFG branch, which encodes
+    the negative prompt through self.text_encoder / self.tokenizer
+    -- both None in the encoder-free pipeline -- and dies with
+    AttributeError: 'NoneType' object has no attribute 'dtype' in
+    _get_t5_prompt_embeds. The refine path specifies no negative
+    prompt, so the pipeline's own default (`negative_prompt or
+    ""`) is what stage 1 must encode; it now hands off the
+    negative embeds + mask alongside the positive pair. The
+    denoise test therefore fails on EITHER seam -- the mask
+    ValueError (either mask's twin) or the CFG AttributeError --
+    and any other outcome is the pass: past check_inputs AND past
+    encode_prompt, into the machinery only a real denoise can
+    exercise. No GPU denoise runs; the pipeline's own validation
+    and encode branch are the seams under test. Skips -- never
+    fakes -- when the pack or the pinned stack is absent.
     """
 
     PROBE = 'a photograph of a woman'
@@ -1752,23 +1808,37 @@ class PinnedDenoiseCallTests(unittest.TestCase):
         cls.embeds = None
         gc.collect()
 
-    def test_stage1_handoff_carries_the_chroma_attention_mask(self):
-        prompt_embeds, _pooled, _text_ids, mask = self.embeds
-        self.assertEqual(mask.shape, prompt_embeds.shape[:2])
-        self.assertEqual(mask.dtype, prompt_embeds.dtype)
+    def _assert_pipeline_mask(self, mask, embeds, prompt):
+        """The handed-off mask must be the pinned pipeline's own
+        derivation for `prompt` -- positions 0..non_pad marked (its
+        `<=` leaves one past the last real token), nothing beyond;
+        the tokenizer's raw mask (non_pad ones) would be wrong."""
+        self.assertEqual(mask.shape, embeds.shape[:2])
+        self.assertEqual(mask.dtype, embeds.dtype)
         tokenizer = chroma._load_t5_tokenizer(self.skeleton)
-        inputs = tokenizer([self.PROBE], padding='max_length',
+        inputs = tokenizer([prompt], padding='max_length',
                            max_length=256, truncation=True,
                            return_tensors='pt')
         non_pad = int(inputs.attention_mask.sum())
         row = mask[0]
-        # The pinned Chroma derivation marks positions 0..non_pad
-        # -- its `<=` leaves one past the last real token -- and
-        # nothing beyond; the tokenizer's raw mask (non_pad ones)
-        # would be the wrong handoff.
         self.assertEqual(int(row.sum()), non_pad + 1)
         self.assertTrue(bool((row[:non_pad + 1] == 1).all()))
         self.assertTrue(bool((row[non_pad + 1:] == 0).all()))
+
+    def test_stage1_handoff_carries_the_chroma_attention_mask(self):
+        (prompt_embeds, _pooled, _text_ids, mask,
+         negative_embeds, negative_mask) = self.embeds
+        self._assert_pipeline_mask(mask, prompt_embeds, self.PROBE)
+        # Round 10: the negative pair rides along, encoded from
+        # the pipeline's own default negative (the refine path
+        # specifies none) through the same encode -- same shape
+        # and dtype as the positive embeds, mask derived the
+        # same way. On pre-fix code the handoff has four elements
+        # and this unpacking itself errors.
+        self.assertEqual(negative_embeds.shape, prompt_embeds.shape)
+        self.assertEqual(negative_embeds.dtype, prompt_embeds.dtype)
+        self._assert_pipeline_mask(negative_mask, negative_embeds,
+                                   chroma.CHROMA_NEGATIVE_PROMPT)
 
     def _tiny_real_pipeline(self):
         from diffusers import (AutoencoderKL, ChromaImg2ImgPipeline,
@@ -1810,12 +1880,27 @@ class PinnedDenoiseCallTests(unittest.TestCase):
                                 denoise=0.35, steps=24, cfg=3.5,
                                 seed=424242)
             except ValueError as exc:
+                # check_inputs, either mask's twin of the round-9
+                # death: an embeds/mask pair was not handed off.
                 self.assertNotIn(
-                    'prompt_attention_mask', str(exc),
+                    'attention_mask', str(exc),
                     'the production denoise call still dies at the '
                     f'Chroma pipeline mask validation: {exc}')
+            except AttributeError as exc:
+                # Round 10's seam: encode_prompt's CFG branch
+                # reaching for the encoder-free pipeline's None
+                # text encoder to encode the negative prompt --
+                # 'NoneType' object has no attribute 'dtype' in
+                # _get_t5_prompt_embeds. Only that AttributeError
+                # is the fail; any other is past the branch.
+                self.assertNotIn(
+                    "'NoneType' object has no attribute 'dtype'",
+                    str(exc),
+                    'the production denoise call still dies in the '
+                    'Chroma pipeline CFG branch, encoding the '
+                    f'negative prompt through a None encoder: {exc}')
             except Exception:
-                pass  # past validation; a later failure is the pass
+                pass  # past both seams; a later failure is the pass
 
 
 if __name__ == '__main__':
