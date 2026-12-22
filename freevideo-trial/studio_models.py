@@ -30,8 +30,18 @@ CATALOG={
 DEFAULTS={'writing':'hermes-q4','voice-read':'voice-base-06','voice-design':'voice-design-17','image':'image-qwen','video':'video-h3'}
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,req,fp,code,msg,headers,newurl):
-  host=urllib.parse.urlparse(newurl).hostname or ''
-  if urllib.parse.urlparse(newurl).scheme!='https' or not (host=='huggingface.co' or host.endswith(('.huggingface.co','.hf.co','.xethub.hf.co'))):raise ValueError('Unapproved model download redirect')
+  parsed=urllib.parse.urlparse(newurl);host=parsed.hostname or ''
+  source=urllib.parse.urlparse(req.full_url).hostname or ''
+  # A redirect may stay on the source's own property -- the host itself or a
+  # subdomain of its registrable domain: both approved sources serve large
+  # files from CDN subdomains (HF's LFS/xethub hosts; ModelScope's likewise,
+  # whose spiece.model redirect this check refused, so that pinned skeleton
+  # row could never install). Downloads are still verified against their
+  # pinned size+SHA256 before anything lands, so this check only has to keep
+  # the fetch from wandering off the source's own domain or off https.
+  domain='.'.join(source.split('.')[-2:]) if source.count('.') else source
+  own=bool(source) and (host==source or host.endswith('.'+domain))
+  if parsed.scheme!='https' or not (own or host=='huggingface.co' or host.endswith(('.huggingface.co','.hf.co','.xethub.hf.co'))):raise ValueError('Unapproved model download redirect')
   return super().redirect_request(req,fp,code,msg,headers,newurl)
 class Models:
  def __init__(self,root,busy=lambda:False,opener=None):

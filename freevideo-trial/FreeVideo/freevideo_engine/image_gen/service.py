@@ -315,6 +315,32 @@ class Service:
                                stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace',
                                pass_fds=(descriptor,), supervise=True, start_new_session=True)
 
+    def respawn(self, root, machine, env, descriptor, session):
+        """Replace a worker that handed off its refine and is exiting.
+
+        The old process must be fully dead before the replacement is
+        spawned: process exit is the only release that returns the Qwen
+        stage's whole host heap to the OS (close() + gc freed the
+        weights but left the arenas committed, and the refine gate
+        measured the shortfall), and the fresh worker's gate measures
+        what is free once it is gone.
+        """
+        from .. import processes
+        try:
+            if session.process.poll() is None:
+                session.process.wait(timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if session.process.poll() is None:
+            processes.stop(session.process, grace=5)
+            session.process.wait()
+        session.close()
+        fresh = Worker(self.spawn(root, machine, env, descriptor))
+        with self.mutex:
+            self.worker = fresh
+            self.process = fresh.process
+        return fresh
+
     def work(self, root, machine):
         from ..locking import runtime_lock
         from .. import processes, resident_process
@@ -366,7 +392,20 @@ class Service:
                             with self.mutex:
                                 self.worker = session
                                 self.process = session.process
-                        self.infer(session, value)
+                        try:
+                            session = self.infer(
+                                session, value,
+                                recycle=lambda old: self.respawn(
+                                    root, machine, env, descriptor, old)) or session
+                        finally:
+                            # Sweep a handoff base the refine worker did
+                            # not consume (it consumes its own on every
+                            # exit path it survives; this covers its death).
+                            if value.get('refine'):
+                                try:
+                                    Path(value['path'] + '.base.png').unlink()
+                                except OSError:
+                                    pass
                 finally:
                     # Keep the parent's lease until the whole owned process tree exits.
                     if session is not None:
@@ -392,8 +431,8 @@ class Service:
                                   else dict(phase='failed', error=failure))
                     self._busy = False
 
-    def infer(self, session, value):
-        session.send(action='generate', **value)
+    def infer(self, session, value, action='generate', recycle=None):
+        session.send(action=action, **value)
         cancelled_at = None
         deadline = time.monotonic() + 600
         while True:
@@ -403,7 +442,7 @@ class Service:
             if cancelled_at is not None and time.monotonic() - cancelled_at > CANCEL_GRACE:
                 raise TimeoutError('cancelled')
             if self.session_stop.is_set():
-                return
+                return session
             if time.monotonic() > deadline:
                 raise TimeoutError('worker_exit')
             try:
@@ -423,7 +462,36 @@ class Service:
             elif phase == 'paused':
                 self.session_stop.set()
                 with self.mutex:self.state=dict(phase='paused');self._busy=False
-                return
+                return session
+            elif phase == 'handoff':
+                # The Qwen worker saved the base image and is exiting so
+                # the OS reclaims its heap; the refine half belongs in a
+                # fresh process. Anything but the exact base path this
+                # job's request implies is a protocol violation.
+                base = Path(str(value['path']) + '.base.png')
+                if (action != 'generate' or recycle is None
+                        or row.get('path') != str(base) or base.is_symlink()
+                        or not base.is_file()):
+                    raise RuntimeError('worker_exit')
+                if self.stop.is_set() or self.session_stop.is_set():
+                    try:
+                        base.unlink()
+                    except OSError:
+                        pass
+                    if self.stop.is_set():
+                        with self.mutex:
+                            self.state = dict(phase='cancelled')
+                            self._busy = False
+                    return session
+                seconds = row.get('seconds')
+                if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+                    raise RuntimeError('worker_exit')
+                phase2 = dict(prompt=value['prompt'], width=value['width'],
+                              height=value['height'], seed=value.get('seed'),
+                              path=value['path'], base_path=str(base),
+                              refine=value.get('refine'), plan=row.get('plan'),
+                              prior_seconds=float(seconds))
+                return self.infer(recycle(session), phase2, action='refine')
             elif phase in ('result', 'error'):
                 if self.stop.is_set() or row.get('code') == 'cancelled':
                     result = dict(phase='cancelled')
@@ -453,12 +521,15 @@ class Service:
                     seconds = row.get('seconds')
                     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
                         raise RuntimeError('worker_exit')
+                    prior = value.get('prior_seconds')
+                    if type(prior) in (int, float) and math.isfinite(prior) and prior > 0:
+                        seconds = seconds + prior
                     result = dict(phase='complete', file='freevideo-image/' + path.name,
                                   seconds=seconds, plan=row.get('plan'))
                 with self.mutex:
                     self.state = result
                     self._busy = False
-                return
+                return session
 
 
 def stop_prestart_for_generation(server):

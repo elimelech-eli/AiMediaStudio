@@ -14,10 +14,20 @@ runner sat in a generator/placement reference cycle), and refine() then
 loaded everything at once on top of them. The stages below never
 overlap:
 
-- Handoff (worker calls release_resident_memory after closing the
-  Qwen runner): gc + CUDA cache trim, then MEASURED free memory must
-  clear the stage budgets below, else MemoryError -- the job fails
-  loud with no_memory and saves nothing, as before.
+- Handoff (process recycle): the Qwen worker closes its runner, saves
+  the base image, and EXITS; the Service spawns a fresh worker for the
+  refine, and that worker calls release_resident_memory before Chroma
+  loads. The round-2 in-process gate measured honestly and still
+  failed two live jobs (11.7 and 10.7 GiB found against the 13 GiB
+  budget on an otherwise idle 32 GiB machine): close() + gc freed the
+  weights, but the worker process kept its heap arenas committed, and
+  the memory only returned to the OS minutes later, when the worker
+  idled out and died. Process exit is the one release the OS
+  guarantees, so the gate now measures a machine the Qwen stage no
+  longer occupies -- gc + CUDA cache trim for the fresh process's own
+  residue, then MEASURED free memory must clear the stage budgets
+  below, else MemoryError -- the job fails loud with no_memory and
+  saves nothing, as before.
 - Stage 1, encode (host only, VRAM 0): T5-XXL (4.56 GiB FP8 file,
   dequantized to bf16 at load: 9.4 GiB) + CLIP-L (bf16, 0.5 GiB) encode
   the prompt on the CPU. Peak added host memory ~10.1 GiB. Both
@@ -28,7 +38,7 @@ overlap:
   at 832x1216. VRAM peak ~6.0 GiB.
 
 Whole-job host peak is stage 1's ~12 GiB including the worker base,
-against 32 GiB -- with Qwen verifiably gone, not merely closed.
+against 32 GiB -- with Qwen's worker process gone, not merely closed.
 
 Skeleton: both stages resolve every config, tokenizer and the
 scheduler from the vendored pack skeleton (SKELETON_FILES) with
@@ -155,14 +165,14 @@ def _trim_cuda_cache():
 def release_resident_memory():
     """Handoff gate between the Qwen stage and the Chroma stage.
 
-    The worker calls this after closing the Qwen runner. Closing alone
-    did not free the card or the host (offloader-retained weights,
-    pinned planes, an uncollected reference cycle, a CUDA cache nobody
-    trimmed), so this forces the release and then verifies it against
-    the stage budgets. Unmeasurable memory (no torch, no platform
-    probe) skips that half of the gate rather than guessing; a measured
-    shortfall raises MemoryError, which the worker reports as
-    no_memory -- fail loud, nothing saved.
+    Runs in the fresh refine worker, after the Qwen worker's process
+    has exited and the OS has reclaimed its heap (see the module
+    docstring): gc + CUDA cache trim for this process's own residue,
+    then the measured free memory is verified against the stage
+    budgets. Unmeasurable memory (no torch, no platform probe) skips
+    that half of the gate rather than guessing; a measured shortfall
+    raises MemoryError, which the worker reports as no_memory -- fail
+    loud, nothing saved.
     """
     gc.collect()
     _trim_cuda_cache()
