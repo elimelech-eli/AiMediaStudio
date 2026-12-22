@@ -42,7 +42,7 @@ class Inbox:
                                 self.cancel.set()
                         elif action == 'close':
                             break
-                        elif action == 'generate':
+                        elif action in ('generate', 'refine'):
                             if self.busy:
                                 self.send(phase='error', code='busy')
                             else:
@@ -67,6 +67,41 @@ def _flatten(image):
         base = Image.new('RGBA', rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(base, rgba).convert('RGB')
     return image.convert('RGB')
+
+
+def _refine_phase(pack_dir, value, stack, progress, cancel):
+    """Second half of a refine job, in a worker that never held Qwen.
+
+    The Qwen worker saved the base image and exited so the OS could
+    reclaim its whole heap; this process starts clean, so the verified
+    handoff gate (release_resident_memory) measures the machine as it
+    actually is and still fails loud -- MemoryError, reported as
+    no_memory -- when the memory genuinely is not there. The base file
+    is consumed here on success and on failure alike; if this process
+    dies before it can consume it, the Service sweeps the leftover.
+    """
+    from PIL import Image
+    from .chroma_refine import refine as chroma_refine, release_resident_memory
+    base_path = Path(value['base_path'])
+    try:
+        base = _flatten(stack.enter_context(Image.open(base_path)))
+        release_resident_memory()
+        refine = value['refine']
+        image = chroma_refine(pack_dir, base, value['prompt'],
+                              denoise=refine['denoise'], steps=refine['steps'],
+                              cfg=refine['cfg'], seed=value.get('seed'),
+                              progress=progress, cancel=cancel)
+        if cancel():
+            raise InterruptedError('cancelled')
+        # The parent chooses a fresh path under ComfyUI input.
+        # Exclusive creation never replaces an existing user file.
+        with Path(value['path']).open('xb') as target:
+            image.save(target, format='PNG')
+    finally:
+        try:
+            base_path.unlink()
+        except OSError:
+            pass
 
 
 def load_runner(pack_dir, device, *, progress=None):
@@ -104,52 +139,69 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                     if inbox.cancel.is_set():
                         raise InterruptedError('cancelled')
                     progress = lambda stage, fraction: send(phase='progress', stage=stage, fraction=fraction)
-                    if runner is None:
-                        runner = factory(pack_dir, device, progress=progress)
-                    references = []
-                    for path in value.get('images', []):
-                        image = stack.enter_context(Image.open(path))
-                        references.append(_flatten(image))
-                    loras = []
-                    for entry in value.get('loras', []):
-                        path = Path(pack_dir) / entry['file']
-                        if not path.is_file():
-                            raise ValueError('LoRA not installed: ' + entry['id'])
-                        loras.append((path, entry['strength']))
-                    image = runner.generate(
-                        value['prompt'], width=value['width'], height=value['height'],
-                        seed=value.get('seed'), reference_images=references, loras=loras,
-                        progress=progress,
-                        cancel=inbox.cancel.is_set,**({'checkpoint_directory':value['checkpoint_directory']} if value.get('checkpoint_directory') else {}))
-                    # Read the plan before the refine stage closes the
-                    # runner; stats() on the closed runner raised and every
-                    # refined job failed after generating.
-                    plan = runner.stats().get('plan')
-                    refine=value.get('refine')
-                    if refine:
-                        from .chroma_refine import refine as chroma_refine, release_resident_memory
-                        # Free Qwen VRAM before Chroma loads (8GB card).
-                        runner.close(); runner=None
-                        # Verify the free actually happened before Chroma
-                        # starts spending: close() alone left Qwen's host
-                        # weights and pinned planes resident (offloaders
-                        # retain weights; the runner sat in a reference
-                        # cycle), and the first live refine died with
-                        # no_memory against them. The gate forces the
-                        # release, measures what is actually free, and
-                        # fails loud (MemoryError -> no_memory) if the
-                        # Chroma stages cannot fit.
-                        release_resident_memory()
-                        image=chroma_refine(pack_dir,image,value['prompt'],
-                            denoise=refine['denoise'],steps=refine['steps'],cfg=refine['cfg'],
-                            seed=value.get('seed'),progress=progress,cancel=inbox.cancel.is_set)
-                    if inbox.cancel.is_set():
-                        raise InterruptedError('cancelled')
-                    # The parent chooses a fresh path under ComfyUI input.
-                    # Exclusive creation never replaces an existing user file.
-                    with Path(value['path']).open('xb') as target:
-                        image.save(target, format='PNG')
-                result = dict(phase='result', path=value['path'], seconds=time.monotonic() - started, plan=plan)
+                    if value.get('action') == 'refine':
+                        # Second half of a refine job, dispatched to a
+                        # fresh worker: this process never held Qwen, so
+                        # the handoff gate inside measures a machine the
+                        # Qwen stage no longer occupies.
+                        _refine_phase(pack_dir, value, stack, progress,
+                                      inbox.cancel.is_set)
+                        outcome = dict(phase='result', path=value['path'],
+                                       plan=value.get('plan'))
+                    else:
+                        if runner is None:
+                            runner = factory(pack_dir, device, progress=progress)
+                        references = []
+                        for path in value.get('images', []):
+                            image = stack.enter_context(Image.open(path))
+                            references.append(_flatten(image))
+                        loras = []
+                        for entry in value.get('loras', []):
+                            path = Path(pack_dir) / entry['file']
+                            if not path.is_file():
+                                raise ValueError('LoRA not installed: ' + entry['id'])
+                            loras.append((path, entry['strength']))
+                        image = runner.generate(
+                            value['prompt'], width=value['width'], height=value['height'],
+                            seed=value.get('seed'), reference_images=references, loras=loras,
+                            progress=progress,
+                            cancel=inbox.cancel.is_set,**({'checkpoint_directory':value['checkpoint_directory']} if value.get('checkpoint_directory') else {}))
+                        # Read the plan before the refine handoff closes
+                        # the runner; stats() on the closed runner raised
+                        # and every refined job failed after generating.
+                        plan = runner.stats().get('plan')
+                        refine = value.get('refine')
+                        if refine:
+                            if inbox.cancel.is_set():
+                                raise InterruptedError('cancelled')
+                            # Free Qwen VRAM before Chroma loads (8GB card).
+                            runner.close(); runner = None
+                            # Hand the refine to a FRESH worker process
+                            # and exit: close() + gc verifiably freed the
+                            # weights, but the process heap kept ~13 GiB
+                            # committed, the handoff gate measured the
+                            # shortfall, and two live refine jobs died
+                            # with no_memory on an otherwise idle 32 GiB
+                            # machine. Process exit is the only release
+                            # the OS guarantees, so the base image
+                            # crosses over as a file and the parent
+                            # dispatches the 'refine' action to a new
+                            # worker, whose gate runs in a process that
+                            # never held Qwen.
+                            base_path = value['path'] + '.base.png'
+                            with Path(base_path).open('xb') as target:
+                                image.save(target, format='PNG')
+                            outcome = dict(phase='handoff', path=base_path, plan=plan)
+                            inbox.closed.set()
+                        else:
+                            if inbox.cancel.is_set():
+                                raise InterruptedError('cancelled')
+                            # The parent chooses a fresh path under ComfyUI input.
+                            # Exclusive creation never replaces an existing user file.
+                            with Path(value['path']).open('xb') as target:
+                                image.save(target, format='PNG')
+                            outcome = dict(phase='result', path=value['path'], plan=plan)
+                result = dict(outcome, seconds=time.monotonic() - started)
             except SystemExit as error:
                 if error.code!=77:raise
                 result=dict(phase='paused');inbox.closed.set()

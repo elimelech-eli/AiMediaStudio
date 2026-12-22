@@ -1,6 +1,6 @@
-import hashlib,io,json,tempfile,time,unittest
+import hashlib,io,json,tempfile,time,unittest,urllib.request
 from pathlib import Path
-from studio_models import Models
+from studio_models import Models,SafeRedirect
 class ModelTests(unittest.TestCase):
  def wait(self,m):
   for _ in range(200):
@@ -45,3 +45,20 @@ class ModelTests(unittest.TestCase):
    payload=b'GGUF recovered fixture';sha=hashlib.sha256(payload).hexdigest();name='Hermes-3-Llama-3.1-8B.Q5_K_M.gguf'
    m=Models(Path(tmp));folder=Path(tmp)/'hermes-q5';folder.mkdir();(folder/name).write_bytes(payload);atomic(folder/'verified-model.json',dict(id='hermes-q5',revision='a'*40,bytes=len(payload),files=[dict(file=name,bytes=len(payload),sha256=sha)]))
    m=Models(Path(tmp));self.assertFalse(m.state['installed']['hermes-q5']['verified']);m.select('hermes-q5');self.assertTrue(m.state['installed']['hermes-q5']['verified'])
+class RedirectTests(unittest.TestCase):
+ def redirect(self,source,target):
+  return SafeRedirect().redirect_request(urllib.request.Request(source),None,302,'Found',{},target)
+ def test_modelscope_cdn_subdomain_redirect_is_approved(self):
+  # The pinned Chroma skeleton rows live on ModelScope, which serves
+  # large files (tokenizer_2/spiece.model) from a CDN subdomain of its
+  # own domain; the old HF-only allowlist refused that redirect, so
+  # the row could never install through the Studio.
+  followed=self.redirect('https://www.modelscope.cn/models/black-forest-labs/FLUX.1-schnell/resolve/master/tokenizer_2/spiece.model','https://cdn-lfs-cn-1.modelscope.cn/prod/lfs/spiece.model')
+  self.assertEqual(followed.full_url,'https://cdn-lfs-cn-1.modelscope.cn/prod/lfs/spiece.model')
+ def test_huggingface_redirects_stay_approved(self):
+  followed=self.redirect('https://huggingface.co/repo/resolve/main/x.gguf','https://cas-bridge.xethub.hf.co/x')
+  self.assertIsNotNone(followed)
+ def test_unrelated_domain_and_downgrade_are_refused(self):
+  with self.assertRaises(ValueError):self.redirect('https://www.modelscope.cn/models/x/resolve/master/f','https://cdn.example.net/f')
+  with self.assertRaises(ValueError):self.redirect('https://huggingface.co/x','http://huggingface.co/x')
+  with self.assertRaises(ValueError):self.redirect('https://huggingface.co/x','https://fakehuggingface.co/x')

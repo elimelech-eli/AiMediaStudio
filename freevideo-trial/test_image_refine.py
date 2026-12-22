@@ -22,6 +22,20 @@ local_files_only=True, and a stage failure now carries the exception's
 type + message from the worker through the Service into the Studio's
 event log, so a bare code is never the only evidence again.
 
+Round 4 (2026-12-22): with the skeleton in place, the refine passed
+stage 1 and died at the handoff gate on both live attempts (13 GiB
+required, 11.7 then 10.7 GiB found, the second on a machine verified
+idle-clean at 24.5 GiB free minutes before). The retention was
+structural: close() + gc freed Qwen's weights, but the worker process
+kept its heap arenas committed, and the memory only returned to the
+OS when the worker idled out and exited minutes later. The handoff is
+now a process recycle: the Qwen worker closes the runner, saves the
+base image, reports 'handoff' and exits; the Service waits for the
+exit, spawns a fresh worker and dispatches the 'refine' action to it.
+The gate runs only in the fresh process, where it measures a machine
+Qwen no longer occupies -- and still fails loud when the memory
+genuinely is not there.
+
 The suite loads service.py / worker.py / chroma_refine.py by file path
 under a synthetic package (the test_image_pack_catalog.py pattern), with
 the engine siblings stubbed and the GPU modules faked at the worker
@@ -211,6 +225,21 @@ class FakeRunner:
         self.closed = True
 
 
+def _forbidden_factory(pack_dir, device, progress=None):
+    raise AssertionError('the refine phase must not build a Qwen runner')
+
+
+try:
+    from PIL import Image as _PILImage
+except ImportError:
+    _PILImage = None
+
+
+def _write_png(path, size=(16, 16), color=(200, 30, 30)):
+    _PILImage.new('RGB', size, color).save(path)
+    return path
+
+
 class WorkerRefineTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -224,11 +253,8 @@ class WorkerRefineTests(unittest.TestCase):
         self.calls.append((pack_dir, image, prompt, kwargs, self.runner.closed))
         return FakeImage(b'REFINED-IMAGE')
 
-    def serve(self, refine_value, target):
-        value = dict(JOB, images=[], loras=[], path=str(target))
-        if refine_value is not None:
-            value['refine'] = refine_value
-        stream = LineStream(json.dumps(dict(action='generate', **value)) + '\n')
+    def serve_request(self, request, factory=None):
+        stream = LineStream(json.dumps(request) + '\n')
         output = io.StringIO()
         try:
             import PIL.Image  # noqa: F401 -- real Pillow: no stub needed
@@ -240,7 +266,7 @@ class WorkerRefineTests(unittest.TestCase):
         try:
             worker.serve(str(self.tmp.name), device='cpu', idle_seconds=0.2,
                          stream=stream, output=output,
-                         factory=lambda pack_dir, device, progress=None: self.runner)
+                         factory=factory or (lambda pack_dir, device, progress=None: self.runner))
         finally:
             for name, previous in saved.items():
                 if previous is None:
@@ -250,26 +276,35 @@ class WorkerRefineTests(unittest.TestCase):
         stream.release()
         return [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
 
-    def test_refined_output_is_what_gets_saved(self):
+    def serve(self, refine_value, target):
+        value = dict(JOB, images=[], loras=[], path=str(target))
+        if refine_value is not None:
+            value['refine'] = refine_value
+        return self.serve_request(dict(action='generate', **value))
+
+    def serve_refine(self, base_path, target, plan=None):
+        value = dict(JOB, path=str(target), base_path=str(base_path),
+                     refine=NORMALIZED, plan=plan)
+        return self.serve_request(dict(action='refine', **value),
+                                  factory=_forbidden_factory)
+
+    def test_refine_job_hands_off_and_saves_base(self):
         chroma.refine = self.fake_refine
         target = Path(self.tmp.name) / 'out.png'
         rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
-        results = [row for row in rows if row.get('phase') == 'result']
-        self.assertEqual(len(results), 1, rows)
-        self.assertEqual(results[0]['path'], str(target))
-        # Provenance: the bytes on disk are the refine stage's return value,
-        # not the base image the Qwen runner produced.
-        self.assertEqual(target.read_bytes(), b'REFINED-IMAGE')
-        self.assertEqual(len(self.calls), 1)
-        _, base_image, prompt, kwargs, runner_closed = self.calls[0]
-        self.assertEqual(base_image.marker, b'BASE-IMAGE')
-        self.assertEqual(prompt, JOB['prompt'])
-        self.assertEqual((kwargs['denoise'], kwargs['steps'], kwargs['cfg']),
-                         (0.35, 24, 3.5))
-        # The runner was already closed to free VRAM when Chroma loaded,
-        # and the job still completed -- the plan is read before the
-        # close, not after (the latent stats() crash).
-        self.assertTrue(runner_closed)
+        # The Qwen worker does NOT refine in-process any more: it closes
+        # the runner, saves the base image next to the target, reports
+        # the handoff (with the plan, read before the close -- the latent
+        # stats() crash) and exits for the Service to recycle.
+        self.assertEqual([row.get('phase') for row in rows], ['handoff'])
+        handoff = rows[0]
+        base_path = Path(str(target) + '.base.png')
+        self.assertEqual(handoff['path'], str(base_path))
+        self.assertEqual(handoff['plan'], {'fake': True})
+        self.assertEqual(base_path.read_bytes(), b'BASE-IMAGE')
+        self.assertFalse(target.exists())
+        self.assertTrue(self.runner.closed)
+        self.assertEqual(self.calls, [])
 
     def test_no_refine_saves_base_and_never_calls_chroma(self):
         chroma.refine = self.fake_refine
@@ -278,16 +313,6 @@ class WorkerRefineTests(unittest.TestCase):
         self.assertEqual([row.get('phase') for row in rows], ['result'])
         self.assertEqual(target.read_bytes(), b'BASE-IMAGE')
         self.assertEqual(self.calls, [])
-
-    def test_refine_failure_fails_job_and_saves_nothing(self):
-        def broken(pack_dir, image, prompt, **kwargs):
-            raise ValueError('Chroma refine not installed; download in Settings: x')
-        chroma.refine = broken
-        target = Path(self.tmp.name) / 'out.png'
-        rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
-        self.assertIn('error', [row.get('phase') for row in rows])
-        self.assertNotIn('result', [row.get('phase') for row in rows])
-        self.assertFalse(target.exists())
 
 
 class HandoffGateTests(unittest.TestCase):
@@ -388,9 +413,11 @@ class StagingOrderTests(unittest.TestCase):
         self.assertEqual(self.events, [])
 
 
+@unittest.skipIf(_PILImage is None, 'the refine phase loads the base with PIL')
 class WorkerHandoffTests(WorkerRefineTests):
-    """The worker's refine branch: close the runner, run the verified
-    handoff gate, and only then let Chroma spend memory."""
+    """The worker's refine phase, dispatched to a fresh process: the
+    verified handoff gate runs first, and only then may Chroma spend
+    memory. The base image crosses over as a real PNG file, as live."""
 
     def setUp(self):
         super().setUp()
@@ -399,22 +426,51 @@ class WorkerHandoffTests(WorkerRefineTests):
         self.addCleanup(setattr, chroma, 'release_resident_memory', self._release)
 
     def recording_release(self):
-        self.events.append(('release', self.runner.closed))
+        self.events.append('release')
         return {'vram_free_bytes': None, 'ram_free_bytes': None}
 
     def recording_refine(self, pack_dir, image, prompt, **kwargs):
-        self.events.append(('refine', self.runner.closed))
+        self.events.append('refine')
+        self.calls.append((pack_dir, image, prompt, kwargs, True))
         return FakeImage(b'REFINED-IMAGE')
 
-    def test_handoff_order_close_gate_refine(self):
+    def base_png(self, target):
+        return _write_png(Path(str(target) + '.base.png'))
+
+    def test_refined_output_is_what_gets_saved(self):
         chroma.release_resident_memory = self.recording_release
         chroma.refine = self.recording_refine
         target = Path(self.tmp.name) / 'out.png'
-        rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
-        self.assertIn('result', [row.get('phase') for row in rows])
+        base_path = self.base_png(target)
+        rows = self.serve_refine(base_path, target, plan={'fake': True})
+        results = [row for row in rows if row.get('phase') == 'result']
+        self.assertEqual(len(results), 1, rows)
+        self.assertEqual(results[0]['path'], str(target))
+        self.assertEqual(results[0]['plan'], {'fake': True})
+        # Provenance: the bytes on disk are the refine stage's return
+        # value, and the refine phase consumed the base file.
         self.assertEqual(target.read_bytes(), b'REFINED-IMAGE')
-        # The gate ran after the runner closed and before Chroma.
-        self.assertEqual(self.events, [('release', True), ('refine', True)])
+        self.assertFalse(base_path.exists())
+        # The gate ran before Chroma in this fresh process.
+        self.assertEqual(self.events, ['release', 'refine'])
+        _, base_image, prompt, kwargs, _ = self.calls[0]
+        self.assertEqual(base_image.getpixel((0, 0)), (200, 30, 30))
+        self.assertEqual(prompt, JOB['prompt'])
+        self.assertEqual((kwargs['denoise'], kwargs['steps'], kwargs['cfg']),
+                         (0.35, 24, 3.5))
+
+    def test_refine_failure_fails_job_and_saves_nothing(self):
+        def broken(pack_dir, image, prompt, **kwargs):
+            raise ValueError('Chroma refine not installed; download in Settings: x')
+        chroma.release_resident_memory = self.recording_release
+        chroma.refine = broken
+        target = Path(self.tmp.name) / 'out.png'
+        base_path = self.base_png(target)
+        rows = self.serve_refine(base_path, target)
+        self.assertIn('error', [row.get('phase') for row in rows])
+        self.assertNotIn('result', [row.get('phase') for row in rows])
+        self.assertFalse(target.exists())
+        self.assertFalse(base_path.exists())
 
     def test_gate_failure_is_no_memory_and_saves_nothing(self):
         def starved():
@@ -422,12 +478,14 @@ class WorkerHandoffTests(WorkerRefineTests):
         chroma.release_resident_memory = starved
         chroma.refine = self.recording_refine
         target = Path(self.tmp.name) / 'out.png'
-        rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
+        base_path = self.base_png(target)
+        rows = self.serve_refine(base_path, target)
         errors = [row for row in rows if row.get('phase') == 'error']
         self.assertEqual(len(errors), 1, rows)
         self.assertEqual(errors[0].get('code'), 'no_memory')
         self.assertNotIn('result', [row.get('phase') for row in rows])
         self.assertFalse(target.exists())
+        self.assertFalse(base_path.exists())
         self.assertEqual(self.events, [])
 
     def test_gate_failure_error_row_carries_exception_detail(self):
@@ -436,12 +494,157 @@ class WorkerHandoffTests(WorkerRefineTests):
         chroma.release_resident_memory = starved
         chroma.refine = self.recording_refine
         target = Path(self.tmp.name) / 'out.png'
-        rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
+        rows = self.serve_refine(self.base_png(target), target)
         errors = [row for row in rows if row.get('phase') == 'error']
         self.assertEqual(len(errors), 1, rows)
         self.assertEqual(errors[0].get('error_type'), 'MemoryError')
         self.assertIn('did not release the host',
                       errors[0].get('error_detail', ''))
+
+
+@unittest.skipIf(_PILImage is None, 'the refine phase loads the base with PIL')
+class RetentionRegressionTests(WorkerRefineTests):
+    """Round 4 regression: a Qwen stage whose heap never returns to the
+    OS -- the live failure, where close() freed the weights but the
+    worker process kept ~13 GiB of arenas committed until it idled out
+    -- must not be able to fail the refine, because the retaining
+    process is never the one that runs the gate or Chroma."""
+
+    def setUp(self):
+        super().setUp()
+        self._vram = chroma._vram_free_bytes
+        self._ram = chroma._ram_available_bytes
+        self.addCleanup(setattr, chroma, '_vram_free_bytes', self._vram)
+        self.addCleanup(setattr, chroma, '_ram_available_bytes', self._ram)
+
+    def test_gate_and_chroma_never_run_in_the_qwen_process(self):
+        def forbidden_gate():
+            raise AssertionError('the gate ran in the Qwen process')
+
+        def forbidden_refine(*args, **kwargs):
+            raise AssertionError('Chroma ran in the Qwen process')
+
+        self._release = chroma.release_resident_memory
+        self.addCleanup(setattr, chroma, 'release_resident_memory', self._release)
+        chroma.release_resident_memory = forbidden_gate
+        chroma.refine = forbidden_refine
+        target = Path(self.tmp.name) / 'out.png'
+        rows = self.serve(chroma.validate_refine({'denoise': 0.35}), target)
+        self.assertEqual([row.get('phase') for row in rows], ['handoff'])
+        self.assertTrue(self.runner.closed)
+
+    def test_gate_passes_with_memory_the_exit_reclaimed(self):
+        # The real gate, with the probes reporting what the OS reported
+        # live once the Qwen worker had exited (24.5 GiB free).
+        chroma._vram_free_bytes = lambda: 8 * chroma.GiB
+        chroma._ram_available_bytes = lambda: 24 * chroma.GiB
+        chroma.refine = lambda pack_dir, image, prompt, **kwargs: FakeImage(b'REFINED-IMAGE')
+        target = Path(self.tmp.name) / 'out.png'
+        base_path = _write_png(Path(str(target) + '.base.png'))
+        rows = self.serve_refine(base_path, target)
+        self.assertIn('result', [row.get('phase') for row in rows])
+        self.assertEqual(target.read_bytes(), b'REFINED-IMAGE')
+
+    def test_gate_still_fails_loud_when_memory_genuinely_short(self):
+        # The live shortfall value, but measured in the fresh process:
+        # if the machine really has only 10.7 GiB free, the refine
+        # still refuses -- the recycle is not a gate bypass.
+        chroma._vram_free_bytes = lambda: 8 * chroma.GiB
+        chroma._ram_available_bytes = lambda: int(10.7 * chroma.GiB)
+        chroma.refine = lambda *args, **kwargs: FakeImage(b'REFINED-IMAGE')
+        target = Path(self.tmp.name) / 'out.png'
+        base_path = _write_png(Path(str(target) + '.base.png'))
+        rows = self.serve_refine(base_path, target)
+        errors = [row for row in rows if row.get('phase') == 'error']
+        self.assertEqual(len(errors), 1, rows)
+        self.assertEqual(errors[0].get('code'), 'no_memory')
+        self.assertIn('found 10.7 GiB', errors[0].get('error_detail', ''))
+        self.assertFalse(target.exists())
+
+
+@unittest.skipIf(_PILImage is None, 'Service.infer validates results with PIL')
+class ServiceRecycleTests(unittest.TestCase):
+    """Service.infer and the handoff row: the refine request may only
+    be dispatched to the session the recycle callback returns, after
+    the Qwen session is done, and the job's seconds span both halves."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.service = make_service(self.tmp.name, self.tmp.name)
+        self.service._busy = True
+        self.events = []
+
+    def fake_session(self, rows):
+        import queue as queue_module
+        session = types.SimpleNamespace(
+            rows=queue_module.Queue(), sent=[],
+            process=types.SimpleNamespace(exited=False))
+
+        def send(**kwargs):
+            session.sent.append(kwargs)
+            self.events.append(('send', kwargs.get('action')))
+
+        session.send = send
+        session.close = lambda: None
+        for row in rows:
+            session.rows.put(row)
+        return session
+
+    def test_handoff_recycles_and_dispatches_refine(self):
+        target = Path(self.tmp.name) / 'out.png'
+        base = Path(str(target) + '.base.png')
+        base.write_bytes(b'base')
+        first = self.fake_session([{'phase': 'handoff', 'path': str(base),
+                                    'plan': {'fake': True}, 'seconds': 12.5}])
+        second = self.fake_session([{'phase': 'result', 'path': str(target),
+                                     'seconds': 30.0, 'plan': {'fake': True}}])
+
+        def recycle(old):
+            self.events.append(('recycle', old is first))
+            old.process.exited = True
+            _write_png(target, size=(JOB['width'], JOB['height']))
+            return second
+
+        value = dict(JOB, images=[], loras=[], path=str(target), refine=NORMALIZED)
+        returned = self.service.infer(first, value, recycle=recycle)
+        self.assertIs(returned, second)
+        self.assertEqual(self.events, [('send', 'generate'),
+                                       ('recycle', True),
+                                       ('send', 'refine')])
+        self.assertTrue(first.process.exited)
+        self.assertEqual(len(second.sent), 1)
+        dispatch = second.sent[0]
+        self.assertEqual(dispatch['base_path'], str(base))
+        self.assertEqual(dispatch['refine'], NORMALIZED)
+        self.assertEqual(dispatch['prior_seconds'], 12.5)
+        state = self.service.state
+        self.assertEqual(state['phase'], 'complete')
+        self.assertEqual(state['seconds'], 42.5)
+        self.assertEqual(state['plan'], {'fake': True})
+
+    def test_handoff_without_recycle_is_a_protocol_error(self):
+        target = Path(self.tmp.name) / 'out.png'
+        base = Path(str(target) + '.base.png')
+        base.write_bytes(b'base')
+        first = self.fake_session([{'phase': 'handoff', 'path': str(base),
+                                    'plan': None, 'seconds': 1.0}])
+        value = dict(JOB, images=[], loras=[], path=str(target), refine=NORMALIZED)
+        with self.assertRaises(RuntimeError):
+            self.service.infer(first, value)
+
+    def test_plain_result_never_recycles(self):
+        target = Path(self.tmp.name) / 'out.png'
+        _write_png(target, size=(JOB['width'], JOB['height']))
+        first = self.fake_session([{'phase': 'result', 'path': str(target),
+                                    'seconds': 5.0, 'plan': None}])
+        value = dict(JOB, images=[], loras=[], path=str(target))
+        returned = self.service.infer(
+            first, value,
+            recycle=lambda old: self.fail('recycle on a plain job'))
+        self.assertIs(returned, first)
+        self.assertEqual(self.service.state['phase'], 'complete')
+        self.assertEqual(self.service.state['seconds'], 5.0)
 
 
 class _ExplodingRunner(FakeRunner):
