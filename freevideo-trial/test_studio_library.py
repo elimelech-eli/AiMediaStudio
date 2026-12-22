@@ -86,7 +86,13 @@ class LibraryTests(unittest.TestCase):
         self.assertGreaterEqual(counts['relinked'], 1)
         asset = self.library.get_asset(asset['id'])
         paths = {loc['path'] for loc in asset['locations'] if loc['present']}
-        self.assertIn(str(moved), paths)
+        # Locations are canonical since PR #40, so the expectation is
+        # stated in the index's spelling (as in the rescan tests
+        # below): str(moved) is this test's own raw spelling of the
+        # root, which no library code can own, and it names a
+        # different string than the stored location whenever the two
+        # spellings of the temp tree diverge (Windows 8.3).
+        self.assertIn(studio_library.canonical_path(moved), paths)
         moved.unlink()
         counts = self.library.rescan()
         self.assertGreaterEqual(counts['vanished'], 1)

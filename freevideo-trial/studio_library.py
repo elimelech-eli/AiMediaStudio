@@ -315,8 +315,13 @@ class Library:
                                     metadata.get('dataset'))
         shutil.move(str(staged), str(target))
         asset, _new = self.index_file(target, 'library', metadata)
+        # The receipt speaks the index's canonical spelling, like the
+        # stored location and the duplicate branch above: a raw
+        # str(target) disagrees with both whenever the caller's
+        # spelling of the same file differs (8.3 short name, junction,
+        # alias) -- the Windows-runner failure of the summary suite.
         return {'asset_id': asset['id'], 'sha256': sha256,
-                'duplicate': False, 'path': str(target)}
+                'duplicate': False, 'path': canonical_path(target)}
 
     # -- rescan -----------------------------------------------------------
     def _scan_files(self, folder, skip_trash=False):
