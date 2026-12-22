@@ -61,24 +61,32 @@ class LibrarySummaryTests(unittest.TestCase):
                 self.skipTest('directory links unavailable here')
             library = Library(alias / 'AiStudioMedia')
             self.addCleanup(library.close)
-            library.init()
-            inbox = alias / 'AiStudioMedia' / 'library' / 'inbox'
-            inbox.mkdir(parents=True, exist_ok=True)
-            staged = inbox / 'a.png'
-            staged.write_bytes(b'png-alias')
-            receipt = library.ingest_file(staged, 'a.png',
-                                          {'character': 'Nyxie'})
-            self.assertEqual(
-                receipt['path'],
-                studio_library.canonical_path(receipt['path']))
-            asset = library.list_assets()['assets'][0]
-            self.assertEqual(asset['path'], receipt['path'])
-            dupe_stage = inbox / 'b.png'
-            dupe_stage.write_bytes(b'png-alias')
-            dupe = library.ingest_file(dupe_stage, 'b.png',
-                                        {'character': 'Nyxie'})
-            self.assertTrue(dupe['duplicate'])
-            self.assertEqual(dupe['path'], receipt['path'])
+            try:
+                library.init()
+                inbox = alias / 'AiStudioMedia' / 'library' / 'inbox'
+                inbox.mkdir(parents=True, exist_ok=True)
+                staged = inbox / 'a.png'
+                staged.write_bytes(b'png-alias')
+                receipt = library.ingest_file(staged, 'a.png',
+                                              {'character': 'Nyxie'})
+                self.assertEqual(
+                    receipt['path'],
+                    studio_library.canonical_path(receipt['path']))
+                asset = library.list_assets()['assets'][0]
+                self.assertEqual(asset['path'], receipt['path'])
+                dupe_stage = inbox / 'b.png'
+                dupe_stage.write_bytes(b'png-alias')
+                dupe = library.ingest_file(dupe_stage, 'b.png',
+                                            {'character': 'Nyxie'})
+                self.assertTrue(dupe['duplicate'])
+                self.assertEqual(dupe['path'], receipt['path'])
+            finally:
+                # Close before the TemporaryDirectory cleanup runs:
+                # addCleanup fires only after this method returns, and
+                # on Windows an open SQLite handle makes the rmtree of
+                # library.db fail (WinError 32). close() is idempotent,
+                # so the addCleanup backstop above stays harmless.
+                library.close()
 
     def test_summary_counts_facets_and_assets(self):
         self.ingest('a.png', b'png-1', character='Nyxie',
