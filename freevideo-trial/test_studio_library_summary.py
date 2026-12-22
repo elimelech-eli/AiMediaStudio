@@ -40,6 +40,54 @@ class LibrarySummaryTests(unittest.TestCase):
                          'library/Nyxie/images/a.png')
         self.assertTrue((self.root / asset['rel_path']).is_file())
 
+    def test_paths_agree_when_root_reached_through_alias(self):
+        # Two spellings, one tree: the root is reached through an
+        # alias (a symlink here; an 8.3 short name or a junction on
+        # Windows), so its raw spelling differs from the resolved
+        # one. The index stores canonical paths only (PR #40), so the
+        # ingest receipt and the listing must agree anyway -- on the
+        # Windows runner, whose %TEMP% carries the RUNNER~1 short
+        # spelling, the raw receipt disagreed with the stored
+        # location and the first test in this suite failed.
+        import os
+        import studio_library
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / 'real'
+            real.mkdir()
+            alias = Path(tmp) / 'alias'
+            try:
+                os.symlink(real, alias, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('directory links unavailable here')
+            library = Library(alias / 'AiStudioMedia')
+            self.addCleanup(library.close)
+            try:
+                library.init()
+                inbox = alias / 'AiStudioMedia' / 'library' / 'inbox'
+                inbox.mkdir(parents=True, exist_ok=True)
+                staged = inbox / 'a.png'
+                staged.write_bytes(b'png-alias')
+                receipt = library.ingest_file(staged, 'a.png',
+                                              {'character': 'Nyxie'})
+                self.assertEqual(
+                    receipt['path'],
+                    studio_library.canonical_path(receipt['path']))
+                asset = library.list_assets()['assets'][0]
+                self.assertEqual(asset['path'], receipt['path'])
+                dupe_stage = inbox / 'b.png'
+                dupe_stage.write_bytes(b'png-alias')
+                dupe = library.ingest_file(dupe_stage, 'b.png',
+                                            {'character': 'Nyxie'})
+                self.assertTrue(dupe['duplicate'])
+                self.assertEqual(dupe['path'], receipt['path'])
+            finally:
+                # Close before the TemporaryDirectory cleanup runs:
+                # addCleanup fires only after this method returns, and
+                # on Windows an open SQLite handle makes the rmtree of
+                # library.db fail (WinError 32). close() is idempotent,
+                # so the addCleanup backstop above stays harmless.
+                library.close()
+
     def test_summary_counts_facets_and_assets(self):
         self.ingest('a.png', b'png-1', character='Nyxie',
                     keeper_status='keeper', dataset='nyxie-lora',

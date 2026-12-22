@@ -71,6 +71,26 @@ def safe_segment(value, fallback='unknown'):
     return text or fallback
 
 
+def canonical_path(path):
+    """One spelling per file: the resolved absolute path.
+
+    Locations were recorded under whatever spelling the caller held
+    at the time -- through a junction, via a pre-repair root, with the
+    casing the job row carried. String-compare reconciliation then
+    treats the same file as a different one: the rescan walk reports
+    the file under its own spelling, the stored location keeps its
+    stale one, the vanish pass finds the stored path dead and the
+    asset goes 'missing' while its file sits in the tree (the
+    2026-12-22 index rot: 197 of 298 assets missing, files present).
+    Resolving every path at the index boundary makes equivalent
+    spellings reconcile instead of churning.
+    """
+    try:
+        return str(Path(path).resolve())
+    except (OSError, RuntimeError):
+        return str(path)
+
+
 def hash_file(path, chunk=1024 * 1024):
     digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -190,7 +210,7 @@ class Library:
             'INSERT INTO locations(asset_id,path,root,last_seen,present) '
             'VALUES(?,?,?,?,1) ON CONFLICT(asset_id,path) DO UPDATE SET '
             'root=excluded.root,last_seen=excluded.last_seen,present=1',
-            (asset_id, str(path), root_label, time.time()))
+            (asset_id, canonical_path(path), root_label, time.time()))
 
     def _insert_asset(self, conn, sha256, path, metadata, media):
         now = time.time()
@@ -295,15 +315,34 @@ class Library:
                                     metadata.get('dataset'))
         shutil.move(str(staged), str(target))
         asset, _new = self.index_file(target, 'library', metadata)
+        # The receipt speaks the index's canonical spelling, like the
+        # stored location and the duplicate branch above: a raw
+        # str(target) disagrees with both whenever the caller's
+        # spelling of the same file differs (8.3 short name, junction,
+        # alias) -- the Windows-runner failure of the summary suite.
         return {'asset_id': asset['id'], 'sha256': sha256,
-                'duplicate': False, 'path': str(target)}
+                'duplicate': False, 'path': canonical_path(target)}
 
     # -- rescan -----------------------------------------------------------
     def _scan_files(self, folder, skip_trash=False):
         folder = Path(folder)
         if not folder.is_dir():
             return
-        for directory, dirs, files in os.walk(folder, followlinks=False):
+        # Follow directory junctions/symlinks: this install's trees are
+        # stitched together with junctions, and os.walk's default
+        # (followlinks=False) lists a junction but never descends into
+        # it -- every file behind one was invisible to rescan, so its
+        # asset stayed 'missing' while the file sat in the tree serving
+        # happily via /library-file/. The resolved-directory guard
+        # keeps a junction loop from walking forever and keeps a tree
+        # reachable under two spellings from being hashed twice.
+        seen_dirs = set()
+        for directory, dirs, files in os.walk(folder, followlinks=True):
+            real = os.path.realpath(directory)
+            if real in seen_dirs:
+                dirs[:] = []
+                continue
+            seen_dirs.add(real)
             dirs[:] = [d for d in dirs if d != '__pycache__'
                        and not (skip_trash and Path(directory) == self.root
                                 and d == 'trash')]
@@ -316,13 +355,18 @@ class Library:
                 if is_media(candidate):
                     yield candidate
 
-    def rescan(self, extra_folder=None, mode='index', character=None):
+    def rescan(self, extra_folder=None, mode='index', character=None,
+               scan_roots=None):
         """Reconcile the index with disk: adopt, re-link, mark vanished.
 
-        Scans the library root always; ``extra_folder`` is adopted in
+        Scans the library root always; ``scan_roots`` names additional
+        trees reconciled in place (the Studio workspaces root, where
+        job outputs live -- their locations were recorded under the
+        pre-separation data root and a library-only walk could never
+        heal them after the move). ``extra_folder`` is adopted in
         place (mode='index') or copied into the taxonomy (mode=
         'consolidate', originals untouched). This one function backs
-        the app button, the remote API and the future Space gallery.
+        the app button, the remote API and the Space gallery.
         """
         if mode not in ('index', 'consolidate'):
             raise ValueError("mode must be 'index' or 'consolidate'")
@@ -336,22 +380,30 @@ class Library:
                 before_paths = set()
                 if before is not None:
                     before_paths = {
-                        l['path'] for l in
+                        canonical_path(l['path']) for l in
                         self.get_asset(before['id'])['locations']
                         if l['present']}
                 asset, new = self.index_file(path, root_label,
                                              adopt_metadata)
-                seen_paths.add(str(path))
+                seen_paths.add(canonical_path(path))
                 counts['seen'] += 1
                 if new:
                     counts['adopted'] += 1
-                elif before is not None and str(path) not in before_paths:
+                elif before is not None and \
+                        canonical_path(path) not in before_paths:
                     counts['relinked'] += 1
             except Exception:
                 counts['errors'] += 1
 
         for path in self._scan_files(self.root, skip_trash=True):
             visit(path, 'library')
+        for scan_root in scan_roots or []:
+            scan_root = Path(scan_root)
+            if not scan_root.is_dir() or \
+                    canonical_path(scan_root) == canonical_path(self.root):
+                continue
+            for path in self._scan_files(scan_root):
+                visit(path, 'studio-data')
         if extra_folder:
             extra = Path(extra_folder)
             if not extra.is_dir():
@@ -383,7 +435,7 @@ class Library:
                 'SELECT id,asset_id,path FROM locations WHERE present=1'
             ).fetchall()
             for row in rows:
-                if row['path'] not in seen_paths and \
+                if canonical_path(row['path']) not in seen_paths and \
                         not Path(row['path']).is_file():
                     conn.execute('UPDATE locations SET present=0 WHERE id=?',
                                  (row['id'],))
@@ -428,7 +480,7 @@ class Library:
                 shutil.move(str(source), str(target))
                 conn = self._connect()
                 conn.execute('UPDATE locations SET path=? WHERE asset_id=? '
-                             'AND path=?', (str(target), asset_id,
+                             'AND path=?', (canonical_path(target), asset_id,
                                             str(source)))
                 if character:
                     conn.execute('UPDATE assets SET character=? WHERE id=?',
@@ -455,7 +507,7 @@ class Library:
                          'WHERE id=?', (time.time(), asset_id))
             conn.execute('UPDATE locations SET path=?,present=1 WHERE '
                          'asset_id=? AND path=?',
-                         (str(stored), asset_id, str(source)))
+                         (canonical_path(stored), asset_id, str(source)))
             conn.commit()
             return self.get_asset(asset_id)
 
@@ -474,7 +526,8 @@ class Library:
             conn.execute("UPDATE assets SET state='active',updated_at=? "
                          'WHERE id=?', (time.time(), asset_id))
             conn.execute('UPDATE locations SET path=? WHERE asset_id=? '
-                         'AND path=?', (str(target), asset_id, str(stored)))
+                         'AND path=?', (canonical_path(target), asset_id,
+                                        str(stored)))
             conn.commit()
             return self.get_asset(asset_id)
 

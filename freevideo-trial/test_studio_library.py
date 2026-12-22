@@ -86,12 +86,101 @@ class LibraryTests(unittest.TestCase):
         self.assertGreaterEqual(counts['relinked'], 1)
         asset = self.library.get_asset(asset['id'])
         paths = {loc['path'] for loc in asset['locations'] if loc['present']}
-        self.assertIn(str(moved), paths)
+        # Locations are canonical since PR #40, so the expectation is
+        # stated in the index's spelling (as in the rescan tests
+        # below): str(moved) is this test's own raw spelling of the
+        # root, which no library code can own, and it names a
+        # different string than the stored location whenever the two
+        # spellings of the temp tree diverge (Windows 8.3).
+        self.assertIn(studio_library.canonical_path(moved), paths)
         moved.unlink()
         counts = self.library.rescan()
         self.assertGreaterEqual(counts['vanished'], 1)
         asset = self.library.get_asset(asset['id'])
         self.assertEqual(asset['state'], 'missing')
+
+    def test_rescan_heals_stale_location_when_file_in_tree(self):
+        # The 2026-12-22 rot in miniature: the asset's only recorded
+        # location is a dead pre-move spelling, while the file itself
+        # sits in the library tree. Rescan must return the row to
+        # active with the correct path -- 'missing' may only mean the
+        # file is genuinely absent.
+        self.library.init()
+        receipt = self.library.ingest_file(
+            self.stage('keeper.png', b'keeper-bytes'), 'keeper.png',
+            {'character': 'Nyxie', 'keeper_status': 'keeper'})
+        asset_id = receipt['asset_id']
+        real = Path(receipt['path'])
+        conn = self.library._connect()
+        conn.execute('UPDATE locations SET path=? WHERE asset_id=?',
+                     (str(self.root / 'library' / 'old-layout' / 'gone.png'),
+                      asset_id))
+        conn.commit()
+        counts = self.library.rescan()
+        asset = self.library.get_asset(asset_id)
+        self.assertEqual(asset['state'], 'active')
+        present = {loc['path'] for loc in asset['locations']
+                   if loc['present']}
+        self.assertEqual(present, {studio_library.canonical_path(real)})
+        self.assertGreaterEqual(counts['relinked'], 1)
+
+    def test_rescan_reconciles_job_outputs_via_scan_roots(self):
+        # Job outputs live under the workspaces tree (data root), not
+        # the library root. After a tree move their stored location is
+        # a dead string; only a rescan that also walks the workspaces
+        # root can heal them by hash.
+        self.library.init()
+        workspaces = Path(self._tmp.name) / 'data' / 'media-workspaces'
+        job_dir = workspaces / 'free-work' / 'jobs' / 'job1'
+        job_dir.mkdir(parents=True)
+        output = job_dir / 'out.png'
+        output.write_bytes(b'job-output-bytes')
+        asset, _new = self.library.index_file(output, 'studio-data')
+        moved = workspaces / 'free-work-moved'
+        (workspaces / 'free-work').rename(moved)
+        counts = self.library.rescan()
+        self.assertEqual(self.library.get_asset(asset['id'])['state'],
+                         'missing')
+        counts = self.library.rescan(scan_roots=[workspaces])
+        healed = self.library.get_asset(asset['id'])
+        self.assertEqual(healed['state'], 'active')
+        present = {loc['path'] for loc in healed['locations']
+                   if loc['present']}
+        self.assertEqual(present, {studio_library.canonical_path(
+            moved / 'jobs' / 'job1' / 'out.png')})
+        self.assertGreaterEqual(counts['relinked'], 1)
+
+    def test_rescan_follows_linked_subtree(self):
+        # A subtree reached only through a directory link (junction)
+        # must still be walked: with followlinks off, os.walk lists
+        # the link but never descends, and the asset behind it rots
+        # as 'missing' while its file serves fine by direct path.
+        self.library.init()
+        vault = Path(self._tmp.name) / 'vault'
+        vault.mkdir()
+        kept = vault / 'linked.png'
+        kept.write_bytes(b'linked-bytes')
+        asset, _new = self.library.index_file(kept, 'studio-data')
+        link = self.root / 'library' / 'vault-link'
+        try:
+            os.symlink(vault, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('directory links unavailable on this platform')
+        moved = Path(self._tmp.name) / 'vault-moved'
+        vault.rename(moved)
+        link.unlink()
+        try:
+            os.symlink(moved, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('directory links unavailable on this platform')
+        counts = self.library.rescan()
+        healed = self.library.get_asset(asset['id'])
+        self.assertEqual(healed['state'], 'active')
+        present = {loc['path'] for loc in healed['locations']
+                   if loc['present']}
+        self.assertEqual(present, {studio_library.canonical_path(
+            moved / 'linked.png')})
+        self.assertGreaterEqual(counts['relinked'], 1)
 
     def test_rescan_consolidate_copies_and_keeps_original(self):
         self.library.init()

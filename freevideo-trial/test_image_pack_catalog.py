@@ -75,6 +75,16 @@ class ShippedCatalogTest(unittest.TestCase):
         components = {row['component'] for row in optional}
         # The Chroma refine family is part of the shipped contract.
         self.assertTrue({'chroma_dit', 'chroma_te', 'chroma_vae'} <= components)
+        # So is the Z-Image-Turbo family (catalogued + downloadable;
+        # generation wiring is a separate engine step).
+        self.assertTrue({'zimage_dit', 'zimage_te', 'zimage_vae'} <= components)
+        zimage = [row for row in optional
+                  if row['component'].startswith('zimage_')]
+        self.assertEqual(len(zimage), 3)
+        for row in zimage:
+            self.assertIsNotNone(row['sha256'])
+            self.assertTrue(row['sources'][0]['url'].startswith(
+                'https://huggingface.co/Comfy-Org/Z-Image-Turbo/'))
 
 
 class ValidatorTeethTest(unittest.TestCase):
@@ -87,6 +97,12 @@ class ValidatorTeethTest(unittest.TestCase):
     def test_chroma_component_still_rejected_for_required_rows(self):
         spec = copy.deepcopy(SPEC)
         spec['groups']['image'][0]['component'] = 'chroma_dit'
+        with self.assertRaises(PACK.PackError):
+            PACK.validate_catalog(spec)
+
+    def test_zimage_component_still_rejected_for_required_rows(self):
+        spec = copy.deepcopy(SPEC)
+        spec['groups']['image'][0]['component'] = 'zimage_dit'
         with self.assertRaises(PACK.PackError):
             PACK.validate_catalog(spec)
 

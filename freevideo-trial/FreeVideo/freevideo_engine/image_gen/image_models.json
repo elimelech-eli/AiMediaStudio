@@ -246,7 +246,7 @@
         "file": "chroma/Chroma1-HD-Q4_K_M.gguf",
         "component": "chroma_dit",
         "bytes": 5566533792,
-        "sha256": "2c338c9809efacb89136d24e16426f8c9d981073bb494249c85d46708bfe99fd",
+        "sha256": "086f561e371d442b82b2c3689149da75046754c62a35293932cda397fc2bf9d2",
         "community": true,
         "sources": [
           {
@@ -263,7 +263,7 @@
         "file": "chroma/t5xxl_fp8_e4m3fn.safetensors",
         "component": "chroma_te",
         "bytes": 4893934904,
-        "sha256": "ca49b49b9b4ef106396a18f76600a52b6a07cd1322408c83337483ce56b803ba",
+        "sha256": "7d330da4816157540d6bb7838bf63a0f02f573fc48ca4d8de34bb0cbfd514f09",
         "community": true,
         "sources": [
           {
@@ -280,7 +280,7 @@
         "file": "chroma/clip_l.safetensors",
         "component": "chroma_te",
         "bytes": 246144152,
-        "sha256": "645ba23540a1ce97d9c44332759ded7c2b5b8449914b8890eefd73d88e6e0229",
+        "sha256": "660c6f5b1abae9dc498ac2d21e1347d2abdb0cf6c0c0c8576cd796491d9a6cdd",
         "community": true,
         "sources": [
           {
@@ -297,12 +297,63 @@
         "file": "chroma/ae.safetensors",
         "component": "chroma_vae",
         "bytes": 335304388,
-        "sha256": "f73eecf7c469ff442523dc712cc161d631df071bf4d9d793494fbf00cdd80a82",
+        "sha256": "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38",
         "community": true,
         "sources": [
           {
             "id": "community",
             "url": "https://huggingface.co/lodestones/Chroma/resolve/main/ae.safetensors"
+          }
+        ]
+      },
+      {
+        "id": "image-zimage-dit",
+        "name": "Z-Image-Turbo DiT · INT8 ConvRot (optional image model)",
+        "license": "Apache 2.0",
+        "description": "Z-Image-Turbo (Alibaba Tongyi-MAI, 2025-11-27) diffusion transformer, Comfy-Org INT8 ConvRot build -- the same quantization family as the Qwen pack, sized for 8 GB VRAM with offload. EXPERIMENTAL: catalogued and downloadable now; generation wiring (a Z-Image pipeline in the engine) is NOT in place yet -- the Qwen pipeline cannot load these weights. All three Z-Image rows required.",
+        "file": "zimage/z_image_turbo_int8_convrot.safetensors",
+        "component": "zimage_dit",
+        "bytes": 6201001296,
+        "sha256": "be517ebd47c912a5626a588e1aeea43e6be4a43c0cdcd2b48a2a780d9f358635",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/main/split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors"
+          }
+        ]
+      },
+      {
+        "id": "image-zimage-te",
+        "name": "Z-Image-Turbo text encoder · Qwen3-4B FP8 mixed",
+        "license": "Apache 2.0",
+        "description": "Z-Image-Turbo pipeline component: Qwen3-4B text encoder, FP8 mixed build (the bf16 original is 8.0 GB; this is the 8 GB-VRAM-honest variant). All three Z-Image rows required.",
+        "file": "zimage/qwen_3_4b_fp8_mixed.safetensors",
+        "component": "zimage_te",
+        "bytes": 5631994051,
+        "sha256": "72450b19758172c5a7273cf7de729d1c17e7f434a104a00167624cba94f68f15",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/main/split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors"
+          }
+        ]
+      },
+      {
+        "id": "image-zimage-vae",
+        "name": "Z-Image-Turbo VAE · FLUX ae",
+        "license": "Apache 2.0",
+        "description": "Z-Image-Turbo pipeline component: the FLUX ae VAE, byte-identical to the Chroma VAE row's file (same publisher hash) but tracked as its own pack file so each pipeline verifies independently. All three Z-Image rows required.",
+        "file": "zimage/ae.safetensors",
+        "component": "zimage_vae",
+        "bytes": 335304388,
+        "sha256": "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/main/split_files/vae/ae.safetensors"
           }
         ]
       }

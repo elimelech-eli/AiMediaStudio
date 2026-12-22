@@ -10,11 +10,22 @@ CATALOG={
  'rocinante-q4':dict(engine='writing',name='Rocinante-X · 12B · Q4_K_M',repo='bartowski/TheDrummer_Rocinante-X-12B-v1-GGUF',revision='4302599a9fecd0e250c3790d77a38f3bd791fdd4',file='TheDrummer_Rocinante-X-12B-v1-Q4_K_M.gguf',license='See upstream Mistral Nemo license',gpu_mib=9500,chat_template='embedded'),
  'hermes-q4':dict(engine='writing',name='Hermes 3 · 8B · Q4_K_M',repo='NousResearch/Hermes-3-Llama-3.1-8B-GGUF',revision='307a5dfb59aa38d88b6cfd32f44b8ad7c1da9fb8',file='Hermes-3-Llama-3.1-8B.Q4_K_M.gguf',license='Llama 3',gpu_mib=5500),
  'hermes-q5':dict(engine='writing',name='Hermes 3 · 8B · Q5_K_M',repo='NousResearch/Hermes-3-Llama-3.1-8B-GGUF',revision='307a5dfb59aa38d88b6cfd32f44b8ad7c1da9fb8',file='Hermes-3-Llama-3.1-8B.Q5_K_M.gguf',license='Llama 3',gpu_mib=7000),
- 'voice-base-06':dict(engine='voice-read',name='Qwen TTS Base · 0.6B',repo='Qwen/Qwen3-TTS-12Hz-0.6B-Base',license='Apache 2.0',gpu_mib=2800),
- 'voice-base-17':dict(engine='voice-read',name='Qwen TTS Base · 1.7B',repo='Qwen/Qwen3-TTS-12Hz-1.7B-Base',license='Apache 2.0',gpu_mib=4300),
- 'voice-design-17':dict(engine='voice-design',name='Qwen VoiceDesign · 1.7B',repo='Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign',license='Apache 2.0',gpu_mib=4300),
+ # The voice slots already run Qwen3-TTS (2026-01-22, Apache 2.0): these
+ # repos ARE the Qwen3-TTS 12Hz family and the pinned qwen-tts package
+ # (requirements-voice.txt) is its SDK; the names now say so.
+ 'voice-base-06':dict(engine='voice-read',name='Qwen3-TTS Base · 0.6B',repo='Qwen/Qwen3-TTS-12Hz-0.6B-Base',license='Apache 2.0',gpu_mib=2800),
+ 'voice-base-17':dict(engine='voice-read',name='Qwen3-TTS Base · 1.7B',repo='Qwen/Qwen3-TTS-12Hz-1.7B-Base',license='Apache 2.0',gpu_mib=4300),
+ 'voice-design-17':dict(engine='voice-design',name='Qwen3-TTS VoiceDesign · 1.7B',repo='Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign',license='Apache 2.0',gpu_mib=4300),
  'image-qwen':dict(engine='image',name='Qwen Image 2.1 Turbo · FreeVideo pack',license='See installed pack notices',managed=True),
  'video-h3':dict(engine='video',name='VDN-H3 · installed FreeVideo profile',license='See installed engine/model notices',managed=True),
+ # HyperFlow H3 Flash (Video Rebirth, 2026-11-04): catalogued for tracking
+ # only. The build is a GGUF for ComfyUI-style loaders; the Studio video
+ # engine runs the VDN AdaLN FP8-slim format and has no GGUF loader, and
+ # the vendor's offload testing used ~69 GB of system RAM against this
+ # machine's 32 GB, so runtime viability is unverified. plan()/install()
+ # refuse it with the reason in 'unsupported'; gpu_mib is the Q4_K_M
+ # file size in MiB, not a measured runtime footprint.
+ 'video-h3-flash-gguf':dict(engine='video',name='HyperFlow H3 Flash · 14B · Q4_K_M GGUF (EXPERIMENTAL — unsupported)',repo='VideoRebirthAI/hyperflow-h3-flash',revision='6834923e1a9ca4d15a2349a622b6677bea1404cb',file='fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q4_K_M.gguf',license='MiniMax H3 Community License',gpu_mib=8634,unsupported='HyperFlow H3 Flash is a GGUF build for ComfyUI-style loaders; the Studio video engine runs the VDN AdaLN FP8-slim format and has no GGUF loader, so this model cannot be downloaded or run here yet. Vendor offload testing also used ~69 GB of system RAM (this machine has 32 GB), so runtime viability is unverified. Catalogued for tracking only.'),
 }
 DEFAULTS={'writing':'hermes-q4','voice-read':'voice-base-06','voice-design':'voice-design-17','image':'image-qwen','video':'video-h3'}
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -63,6 +74,8 @@ class Models:
  def fetch_json(self,url):
   with self.opener.open(url,timeout=30) as r:return json.loads(r.read(8*1024*1024))
  def plan(self,id):
+  entry=CATALOG.get(id)
+  if entry and entry.get('unsupported'):raise ValueError(entry['unsupported'])
   cached=self.root/'plans'/(str(id)+'.json')
   if id in CATALOG and cached.is_file():return json.loads(cached.read_text(encoding='utf-8'))
   if id not in CATALOG:raise ValueError('Unsupported model')
@@ -87,6 +100,8 @@ class Models:
   with self.lock:
    if self.busy() or (self.worker and self.worker.is_alive()) or self.download and self.download['state']=='downloading':raise ValueError('Wait for the active job/download')
    id=plan['id']
+   entry=CATALOG.get(id)
+   if entry and entry.get('unsupported'):raise ValueError(entry['unsupported'])
    if source and len(plan['files'])!=1:raise ValueError('This model requires multiple files; use the verified download')
    if id in self.state['installed']:raise ValueError('Model is already installed; its active copy is never overwritten')
    if shutil.disk_usage(self.root).free<plan['bytes']+128*1024**2:raise ValueError('Not enough storage for this model')
