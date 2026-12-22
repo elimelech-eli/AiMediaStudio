@@ -1,5 +1,6 @@
 """One image job at a time, with a leased worker retained until idle or video work."""
 import atexit
+from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
@@ -16,6 +17,52 @@ BODY_LIMIT = 64 * 1024
 CANCEL_GRACE = 5.
 MAX_IMAGES = 4
 ERRORS = {'no_memory', 'cancelled', 'generation_failed', 'invalid_request', 'busy'}
+LEASE_WAIT_SECONDS = 90.
+
+
+def _blocking_failure(error):
+    """Name a BlockingIOError from the image worker thread honestly.
+
+    The worker raises BlockingIOError('busy_video') deliberately when a
+    video generation owns the machine. The runtime lease raises the
+    same exception type with its own message ('Another process holds
+    the installation lease') when a straggler -- the installer that
+    just updated the app, a worker orphaned by a backend restart --
+    still holds it. Mapping both to busy_video sent the first image
+    job after a deploy/restart to a false 'a video is being generated'
+    refusal (2026-12-22, twice; no video job existed either time).
+    """
+    return 'busy_video' if error.args[:1] == ('busy_video',) else 'lease_held'
+
+
+@contextmanager
+def _runtime_lease(root, wait_seconds=LEASE_WAIT_SECONDS):
+    """The installation lease for the image worker, with a bounded wait.
+
+    The lease take is non-blocking; in the first minute or so after a
+    backend (re)start the previous life's stragglers can still hold
+    it, and a hard refusal killed the job for a condition that clears
+    on its own (~90 s both times it was seen live). Poll until the
+    deadline; a lease still held then raises the BlockingIOError
+    unchanged, to be named by _blocking_failure. Only the take is
+    retried -- a refusal raised by the leased body (the deliberate
+    busy_video check inside it) propagates at once.
+    """
+    from ..locking import runtime_lock
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        lease = runtime_lock(Path(root) / 'engine.lock', inherit=False)
+        try:
+            descriptor = lease.__enter__()
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1.)
+    try:
+        yield descriptor
+    finally:
+        lease.__exit__(None, None, None)
 
 
 class Worker:
@@ -342,10 +389,10 @@ class Service:
         return fresh
 
     def work(self, root, machine):
-        from ..locking import runtime_lock
         from .. import processes, resident_process
         session = None
         failure = 'worker_exit'
+        failure_detail = None
         try:
             from ..background_compile import COMPILE
             from ..encoder_prewarm import IDLE
@@ -354,7 +401,7 @@ class Service:
                 raise BlockingIOError('busy_video')
             resident_process.OWNER.stop_prewarm()
             IDLE.stop()
-            with runtime_lock(Path(root) / 'engine.lock', inherit=False) as descriptor:
+            with _runtime_lease(root) as descriptor:
                 try:
                     if self.session_stop.is_set():
                         return
@@ -418,8 +465,10 @@ class Service:
                         processes.stop(session.process, grace=5)
                         session.process.wait()
                         session.close()
-        except BlockingIOError:
-            failure = 'busy_video'
+        except BlockingIOError as error:
+            failure = _blocking_failure(error)
+            if failure != 'busy_video':
+                failure_detail = str(error)
         except Exception:
             failure = 'worker_exit'
         finally:
@@ -427,8 +476,12 @@ class Service:
                 self.process = self.worker = None
                 self.session_stop.set()
                 if self.busy():
-                    self.state = (dict(phase='cancelled') if self.stop.is_set()
-                                  else dict(phase='failed', error=failure))
+                    if self.stop.is_set():
+                        self.state = dict(phase='cancelled')
+                    else:
+                        self.state = dict(phase='failed', error=failure)
+                        if failure_detail:
+                            self.state['error_detail'] = failure_detail
                     self._busy = False
 
     def infer(self, session, value, action='generate', recycle=None):

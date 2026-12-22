@@ -126,6 +126,7 @@ IMAGE_ERRORS = {
     'too_many_images': 'Use at most four reference pictures.',
     'busy': 'Another picture is being generated; this picture is waiting for it.',
     'busy_video': 'A video is being generated; this picture is waiting for it.',
+    'lease_held': 'Another Studio process holds the installation lease (the installer that just updated the app, or a worker left over from before a restart); this picture is waiting for it.',
     'pack_missing': 'The image model is not installed on this computer; tell the user to install it in FreeVideo first and do not retry.',
     'unknown_job': 'The image service no longer has this picture job.',
     'closed': 'The image service has shut down.',
@@ -138,7 +139,7 @@ IMAGE_ERRORS = {
 for _code, _message in IMAGE_ERRORS.items():
     if _code not in ERRORS:
         ERRORS[_code] = (503 if _code in ('pack_missing', 'closed', 'image_unavailable') else 422,
-                        _code in ('busy_video', 'unknown_job', 'closed', 'image_unavailable', 'worker_exit'),
+                        _code in ('busy_video', 'lease_held', 'unknown_job', 'closed', 'image_unavailable', 'worker_exit'),
                         _message, 'Read the picture job before submitting a corrected request with a new ref.')
 ERRORS['pack_missing'] = (503, False, IMAGE_ERRORS['pack_missing'],
                         'Tell the user to install the image model in FreeVideo first; do not retry.')
