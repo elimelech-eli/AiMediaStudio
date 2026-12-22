@@ -1,11 +1,37 @@
 """Chroma1-HD img2img photoreal refine stage (pipeline step 2).
 
 Qwen does identity/composition; Chroma repaints skin/photorealism at low
-denoise. Uses diffusers FluxImg2ImgPipeline with GGUF-quantized Chroma
-transformer + T5-XXL FP8 + CLIP-L + FLUX VAE, all catalog-pinned.
-Fail-loud: missing files/deps raise with the fix, never silent skip.
-8GB: Q4_K_M 5.57GB + T5 FP8 offloaded to CPU after encode, VAE tiled.
+denoise. GGUF-quantized Chroma transformer + T5-XXL FP8 + CLIP-L + FLUX
+VAE, all catalog-pinned. Fail-loud: missing files/deps raise with the
+fix, never silent skip.
+
+Memory choreography (8 GiB card, 32 GiB host) -- the reason this module
+is staged the way it is. The first live refine job (2026-12-22, after
+the refine field was threaded through) died with no_memory: the Qwen
+runner's close() left its ~16 GiB of host weights and pinned planes
+resident (the offloaders retain every CPU weight by design, and the
+runner sat in a generator/placement reference cycle), and refine() then
+loaded everything at once on top of them. The stages below never
+overlap:
+
+- Handoff (worker calls release_resident_memory after closing the
+  Qwen runner): gc + CUDA cache trim, then MEASURED free memory must
+  clear the stage budgets below, else MemoryError -- the job fails
+  loud with no_memory and saves nothing, as before.
+- Stage 1, encode (host only, VRAM 0): T5-XXL (4.56 GiB FP8 file,
+  dequantized to bf16 at load: 9.4 GiB) + CLIP-L (bf16, 0.5 GiB) encode
+  the prompt on the CPU. Peak added host memory ~10.1 GiB. Both
+  encoders are freed before stage 2 opens the transformer file.
+- Stage 2, denoise: GGUF transformer resident on the host (5.2 GiB);
+  model CPU offload keeps one module on the card at a time -- VAE
+  (tiled) ~0.9 GiB peak, transformer 5.18 GiB + ~0.8 GiB activations
+  at 832x1216. VRAM peak ~6.0 GiB.
+
+Whole-job host peak is stage 1's ~12 GiB including the worker base,
+against 32 GiB -- with Qwen verifiably gone, not merely closed.
 """
+import gc
+import inspect
 from pathlib import Path
 
 FILES = {
@@ -14,6 +40,17 @@ FILES = {
     "clip": "chroma/clip_l.safetensors",
     "vae": "chroma/ae.safetensors",
 }
+
+# Config/tokenizer/scheduler skeleton only; every weight comes from the
+# pinned local files above (the skeleton's own weights are never used).
+SKELETON = "black-forest-labs/FLUX.1-schnell"
+
+GiB = 2**30
+# Handoff gate: free memory the two stages need, with margin. Stage 2's
+# VRAM peak is ~6.0 GiB; stage 1's host peak is ~12 GiB including the
+# worker's own base, so 13 GiB free at the gate keeps it off the floor.
+HANDOFF_MIN_VRAM_FREE = int(6.5 * GiB)
+HANDOFF_MIN_RAM_FREE = int(13 * GiB)
 
 
 def missing_files(pack_dir):
@@ -54,42 +91,182 @@ def validate_refine(value):
             "trait_fix": bool(value.get("trait_fix", False))}
 
 
-def refine(pack_dir, image, prompt, *, denoise=0.35, steps=24, cfg=3.5,
-           seed=None, progress=None, cancel=None):
-    pack = Path(pack_dir)
-    paths = {k: pack / v for k, v in FILES.items()}
-    require_installed(pack)
+def _ram_available_bytes():
+    try:
+        from ..system import system_memory
+        memory = system_memory()
+    except Exception:
+        return None
+    return memory.get('physical_available_bytes') or memory.get('available_bytes')
+
+
+def _vram_free_bytes():
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        free, _total = torch.cuda.mem_get_info()
+        return int(free)
+    except Exception:
+        return None
+
+
+def _trim_cuda_cache():
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def release_resident_memory():
+    """Handoff gate between the Qwen stage and the Chroma stage.
+
+    The worker calls this after closing the Qwen runner. Closing alone
+    did not free the card or the host (offloader-retained weights,
+    pinned planes, an uncollected reference cycle, a CUDA cache nobody
+    trimmed), so this forces the release and then verifies it against
+    the stage budgets. Unmeasurable memory (no torch, no platform
+    probe) skips that half of the gate rather than guessing; a measured
+    shortfall raises MemoryError, which the worker reports as
+    no_memory -- fail loud, nothing saved.
+    """
+    gc.collect()
+    _trim_cuda_cache()
+    vram_free = _vram_free_bytes()
+    ram_free = _ram_available_bytes()
+    if vram_free is not None and vram_free < HANDOFF_MIN_VRAM_FREE:
+        raise MemoryError(
+            f"Chroma refine needs {HANDOFF_MIN_VRAM_FREE / GiB:.1f} GiB of free "
+            f"GPU memory after the Qwen stage, found {vram_free / GiB:.1f} GiB; "
+            "the previous stage did not release the card.")
+    if ram_free is not None and ram_free < HANDOFF_MIN_RAM_FREE:
+        raise MemoryError(
+            f"Chroma refine needs {HANDOFF_MIN_RAM_FREE / GiB:.0f} GiB of free "
+            f"system memory after the Qwen stage, found {ram_free / GiB:.1f} GiB; "
+            "the previous stage did not release the host.")
+    return {'vram_free_bytes': vram_free, 'ram_free_bytes': ram_free}
+
+
+def _load_text_encoder(model_cls, config, path, dtype):
+    """Build an encoder from its config and pour the pinned single-file
+    checkpoint into it. FP8 weights land in a bf16 model (the state-dict
+    copy casts); any key mismatch means the pinned file is not the
+    config's model, which must fail loud rather than refine with a
+    half-loaded encoder."""
+    from safetensors.torch import load_file
+    model = model_cls.from_config(config, torch_dtype=dtype)
+    state = load_file(str(path))
+    try:
+        incompatible = model.load_state_dict(state, strict=False)
+    finally:
+        del state
+    missing = list(incompatible.missing_keys)
+    unexpected = list(incompatible.unexpected_keys)
+    if missing or unexpected:
+        raise ValueError(
+            f"Chroma text encoder {path.name} does not match its config "
+            f"(missing: {missing[:3]}, unexpected: {unexpected[:3]}); "
+            "the pinned encoder files need re-verifying.")
+    return model
+
+
+def _encode_prompt(paths, prompt, progress=None, cancel=None):
+    """Stage 1: encode the prompt with the pinned T5-XXL + CLIP-L.
+
+    Host-only and alone: the encoders are the fattest host residents of
+    the whole refine (T5 is 9.4 GiB in bf16), so they load, encode on
+    the CPU, and are freed before the transformer file is even opened.
+    Returns (prompt_embeds, pooled_prompt_embeds, text_ids) on the CPU.
+    """
+    try:
+        import torch
+        from transformers import (CLIPTextConfig, CLIPTextModel, CLIPTokenizer,
+                                  T5Config, T5EncoderModel, T5TokenizerFast)
+        from diffusers import FluxImg2ImgPipeline
+    except ImportError as exc:
+        raise ValueError(f"Chroma refine needs transformers/diffusers: {exc}") from exc
+    if progress:
+        progress("text", 0.0)
+    clip = t5 = encoder_pipe = None
+    try:
+        clip = _load_text_encoder(
+            CLIPTextModel, CLIPTextConfig.from_pretrained(SKELETON, subfolder="text_encoder"),
+            paths["clip"], torch.bfloat16)
+        t5 = _load_text_encoder(
+            T5EncoderModel, T5Config.from_pretrained(SKELETON, subfolder="text_encoder_2"),
+            paths["t5"], torch.bfloat16)
+        encoder_pipe = FluxImg2ImgPipeline.from_pretrained(
+            SKELETON, transformer=None, vae=None,
+            text_encoder=clip, tokenizer=CLIPTokenizer.from_pretrained(SKELETON, subfolder="tokenizer"),
+            text_encoder_2=t5, tokenizer_2=T5TokenizerFast.from_pretrained(SKELETON, subfolder="tokenizer_2"),
+            torch_dtype=torch.bfloat16)
+        with torch.no_grad():
+            prompt_embeds, pooled, text_ids = encoder_pipe.encode_prompt(
+                prompt, prompt, device="cpu", max_sequence_length=256)
+        return prompt_embeds.cpu(), pooled.cpu(), text_ids.cpu()
+    finally:
+        # Freed here, before stage 2: rebinding drops the only
+        # references, then the collect makes it deterministic.
+        clip = t5 = encoder_pipe = None
+        gc.collect()
+        _trim_cuda_cache()
+
+
+def _denoise(paths, image, embeds, *, denoise, steps, cfg, seed,
+             progress=None, cancel=None):
+    """Stage 2: the GGUF transformer + FLUX VAE repaint the base image.
+
+    Runs on the pre-encoded embeds from stage 1 -- the pipeline is
+    built with no text encoders at all, so nothing from stage 1 can
+    still be resident. Model CPU offload keeps one module on the card
+    at a time; the VAE is tiled.
+    """
+    prompt_embeds, pooled, text_ids = embeds
     try:
         import torch
         from diffusers import (FluxImg2ImgPipeline, FluxTransformer2DModel,
                                GGUFQuantizationConfig, AutoencoderKL)
-        from transformers import (CLIPTextModel, CLIPTokenizer,
-                                  T5EncoderModel, T5TokenizerFast)
     except ImportError as exc:
         raise ValueError(f"Chroma refine needs diffusers GGUF support: {exc}") from exc
     if progress:
-        progress("chroma-load", 0.0)
+        progress("load", 0.0)
     transformer = FluxTransformer2DModel.from_single_file(
         str(paths["transformer"]),
         quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
         torch_dtype=torch.bfloat16)
     pipe = FluxImg2ImgPipeline.from_pretrained(
-        "black-forest-labs/FLUX.1-schnell", transformer=transformer,
+        SKELETON, transformer=transformer,
         text_encoder=None, tokenizer=None, text_encoder_2=None, tokenizer_2=None,
         vae=AutoencoderKL.from_single_file(str(paths["vae"]), torch_dtype=torch.bfloat16),
         torch_dtype=torch.bfloat16)
-    # NOTE: encoders loaded from pinned local files in full implementation;
-    # from_pretrained above must be replaced with local config dirs on Eli's
-    # machine validation (see CHANGES.md gaps). Fail-loud until verified.
     pipe.enable_model_cpu_offload()
     pipe.vae.enable_tiling()
     if progress:
-        progress("chroma-refine", 0.1)
+        progress("denoise", 0.1)
     gen = torch.Generator("cpu").manual_seed(seed) if seed is not None else None
-    out = pipe(prompt=prompt, image=image, strength=denoise,
-               num_inference_steps=steps, guidance_scale=cfg, generator=gen)
+    kwargs = dict(prompt_embeds=prompt_embeds, pooled_prompt_embeds=pooled,
+                  image=image, strength=denoise, num_inference_steps=steps,
+                  guidance_scale=cfg, generator=gen)
+    if "text_ids" in inspect.signature(pipe.__call__).parameters:
+        kwargs["text_ids"] = text_ids
+    out = pipe(**kwargs)
     if cancel and cancel():
         raise InterruptedError("cancelled")
     if progress:
-        progress("chroma-refine", 1.0)
+        progress("denoise", 1.0)
     return out.images[0]
+
+
+def refine(pack_dir, image, prompt, *, denoise=0.35, steps=24, cfg=3.5,
+           seed=None, progress=None, cancel=None):
+    pack = Path(pack_dir)
+    paths = {k: pack / v for k, v in FILES.items()}
+    require_installed(pack)
+    embeds = _encode_prompt(paths, prompt, progress=progress, cancel=cancel)
+    if cancel and cancel():
+        raise InterruptedError("cancelled")
+    return _denoise(paths, image, embeds, denoise=denoise, steps=steps,
+                    cfg=cfg, seed=seed, progress=progress, cancel=cancel)
