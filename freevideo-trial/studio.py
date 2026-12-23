@@ -31,6 +31,54 @@ UPLOADS = DATA / 'uploads'
 JOBS = DATA / 'jobs'
 PORT = 57846
 TOKEN = secrets.token_urlsafe(32)
+# --- Trusted public origin for the local guard (PR #53) ---
+# Eli's Studio is also reachable through a public gate (Tailscale
+# Funnel -> Caddy -> this local listener). Browsers arriving through
+# the gate send Origin: https://<public-host>, which the local-request
+# guard in workspace_POST historically rejected, leaving the gated UI
+# read-only in practice (every mutation 403'd). The guard now accepts
+# ONE configured public origin in addition to the local origin; the
+# per-boot token above stays required and arbitrary origins stay
+# rejected. Configure via the STUDIO_PUBLIC_ORIGIN env var at boot, or
+# a JSON file public-origin.json in the studio-data root:
+# {"origin": "https://host"} (scheme + host, no path). The hostname is
+# deployment configuration, never hard-coded here. The file is
+# re-read when it changes, so the gate can be rewired without a
+# backend restart.
+PUBLIC_ORIGIN_ENV = os.environ.get('STUDIO_PUBLIC_ORIGIN', '').strip()
+PUBLIC_ORIGIN_FILE = DATA / 'public-origin.json'
+_public_origin_cache = {'key': None, 'value': None}
+def _normalize_origin(value):
+    # Canonical 'scheme://host[:port]' or None. An Origin has no path,
+    # query or fragment; a trailing slash in config is tolerated.
+    if not value or not isinstance(value, str):return None
+    parts = urlparse(value.strip().rstrip('/'))
+    if parts.scheme not in ('http', 'https') or not parts.netloc or parts.path or parts.query or parts.fragment:return None
+    return '%s://%s' % (parts.scheme.lower(), parts.netloc.lower())
+def public_origin():
+    configured = _normalize_origin(PUBLIC_ORIGIN_ENV)
+    if configured:return configured
+    try:
+        stat = PUBLIC_ORIGIN_FILE.stat()
+        key = (stat.st_mtime_ns, stat.st_size)
+        if _public_origin_cache['key'] == key:return _public_origin_cache['value']
+        data = json.loads(PUBLIC_ORIGIN_FILE.read_text(encoding='utf-8-sig'))
+        value = _normalize_origin(data.get('origin') if isinstance(data, dict) else None)
+    except (OSError, ValueError):
+        key, value = None, None
+    _public_origin_cache.update(key=key, value=value)
+    return value
+def _active_audits():
+    # Audit WIP for /api/state and /api/queue (PR #53): the local
+    # auditor registers runs as status files under the auditor root
+    # (Install-Studio.ps1 installs it at <workspaces>/auditor, which
+    # is also studio_auditor's default root). Guarded: a broken
+    # activity directory must never break state.
+    try:
+        from studio_audit_activity import active_audits
+        return active_audits(WORKSPACES / 'auditor')
+    except Exception:
+        return []
 # --- Opt-in Tailscale remote access (off unless STUDIO_REMOTE_ENABLE=1) ---
 # The remote listener binds only to the PC's Tailscale address, requires a
 # bearer token, and serves a route allowlist. Localhost behavior is unchanged.
@@ -841,7 +889,8 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/chat/runtime':
             from studio_chat import StudioChat
             return self.json(StudioChat.runtime_state())
-        if path=='/api/queue':return self.json(self.server.hub.queue.state())
+        if path=='/api/queue':
+            value=self.server.hub.queue.state();value['audits']=_active_audits();return self.json(value)
         if path=='/api/chat/state':
             hub=self.server.hub;id=self.headers.get('X-Studio-Chat')
             return self.json({'chat':hub.conversations.instance(self.studio.workspace_id,id).state() if id else {'messages':[],'busy':False},'active':hub.active()})
@@ -914,11 +963,11 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/health':
             # Lightweight liveness for the Electron launcher: no state
             # aggregation, cannot fail on fresh-install gaps.
-            return self.json({'ok':True,'version':52})
+            return self.json({'ok':True,'version':53})
         if path=='/api/state':
             hub=getattr(self.server,'hub',None)
             extra=hub.workspace_state(self.headers.get('X-Studio-Workspace') or self.studio.workspace_id) if hub else {}
-            return self.json({'jobs':self.studio.history(),'images':self.studio.images(),'image_model':self.studio.image_info(),'voices':self.studio.voice.state(),'active':self.studio.current or self.studio.image_current or self.studio.voice.current or (hub.active()['id'] if hub and hub.active() else None),'video_active':self.studio.current,'image_active':self.studio.image_current,'chat':(hub.conversations.instance(self.studio.workspace_id,self.headers.get('X-Studio-Chat')).state() if hub and self.headers.get('X-Studio-Chat') else self.studio.chat.state()),'thermal':hub.queue.thermal.state() if hub else None,'version':52,'library':_library_state(),**extra})
+            return self.json({'jobs':self.studio.history(),'images':self.studio.images(),'image_model':self.studio.image_info(),'voices':self.studio.voice.state(),'active':self.studio.current or self.studio.image_current or self.studio.voice.current or (hub.active()['id'] if hub and hub.active() else None),'video_active':self.studio.current,'image_active':self.studio.image_current,'chat':(hub.conversations.instance(self.studio.workspace_id,self.headers.get('X-Studio-Chat')).state() if hub and self.headers.get('X-Studio-Chat') else self.studio.chat.state()),'thermal':hub.queue.thermal.state() if hub else None,'version':53,'audits':_active_audits(),'library':_library_state(),**extra})
         if path.startswith('/audio/') or path.startswith('/audio-chain/') or path.startswith('/voice-reference/'):
             parts=path.split('/')
             try:file=self.studio.voice.file('profiles',parts[2],'reference.wav') if path.startswith('/voice-reference/') and len(parts)==3 else self.studio.voice.file('jobs',parts[2],'combined.wav' if path.startswith('/audio-chain/') else 'audio.wav') if len(parts)==3 else None
@@ -1039,9 +1088,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             # Encoded-bytes compare: a non-ASCII header must not raise
             # TypeError out of compare_digest (unhandled 500).
+            origin=self.headers.get('Origin')
+            trusted=public_origin()
+            origin_ok=origin==f'http://127.0.0.1:{PORT}' or (trusted is not None and origin==trusted)
             local_ok=(self.valid_host()
                 and secrets.compare_digest((self.headers.get('X-Studio-Token') or '').encode('utf-8','surrogateescape'),TOKEN.encode('utf-8'))
-                and self.headers.get('Origin')==f'http://127.0.0.1:{PORT}')
+                and origin_ok)
         if not local_ok:
             return self.reject_request(403,'Invalid local request')
         try:
