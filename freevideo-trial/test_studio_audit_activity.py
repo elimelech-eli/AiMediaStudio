@@ -266,6 +266,10 @@ class GuardHttpTests(unittest.TestCase):
     GATE = 'https://gate.example.ts.net'
 
     def setUp(self):
+        # freevideo-trial/tmp is gitignored and absent in a fresh
+        # checkout; it only existed when studio-warmup's suite won the
+        # parallel race to create it. Create it deterministically.
+        (studio.ROOT / 'tmp').mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=studio.ROOT / 'tmp')
         self.root = Path(self.temp.name)
         self.patches = [patch.object(studio, 'UPLOADS', self.root / 'uploads'),
