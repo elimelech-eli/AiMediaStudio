@@ -71,6 +71,12 @@ an install stamp, a venv beside the models, import verification.
     python studio_auditor.py FOLDER --character nyxie \
         --out ledger.json [--root DIR] [--threshold 0.40]
 
+Audit and build-refs runs register as in-progress work with the
+Studio (studio_audit_activity: a status file under <root>/activity/,
+plus start/finish entries in the Studio events log) so the queue
+shows the audit as WIP instead of an idle Studio. Registration is on
+by default; --no-activity opts out.
+
 Run the audit/build-refs commands with any python: when the heavy
 packages are not importable and an installed venv exists under the
 auditor root, the tool re-executes itself with the venv interpreter.
@@ -78,6 +84,20 @@ auditor root, the tool re-executes itself with the venv interpreter.
 import hashlib, io, json, math, os, shutil, subprocess, sys, time
 import urllib.request, zipfile
 from pathlib import Path
+
+# Audit visibility (PR #53): a run registers as Studio WIP through
+# studio_audit_activity and brackets itself with events in the Studio
+# events log, so a running audit no longer looks like an idle Studio.
+# Both are best-effort -- a registration or logging failure must never
+# break the audit itself.
+try:
+    import studio_audit_activity
+except Exception:  # pragma: no cover - module ships beside this file
+    studio_audit_activity = None
+try:
+    from studio_diagnostics import Diagnostics
+except Exception:  # pragma: no cover - module ships beside this file
+    Diagnostics = None
 
 IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
 DEFAULT_THRESHOLD = 0.40
@@ -559,16 +579,18 @@ def load_refs(root, character):
     return vectors, sources
 
 
-def build_refs(root, character, folder, detectors=None):
+def build_refs(root, character, folder, detectors=None, progress=None):
     """Embed the largest face of every image in FOLDER -> refs npz."""
     import cv2
     import numpy as np
     detectors = detectors or Detectors(root)
     folder = Path(folder)
     vectors, sources, skipped = [], [], []
-    for image_path in sorted(folder.iterdir()):
-        if image_path.suffix.lower() not in IMAGE_SUFFIXES:
-            continue
+    images = [p for p in sorted(folder.iterdir())
+              if p.suffix.lower() in IMAGE_SUFFIXES]
+    for index, image_path in enumerate(images):
+        if progress:
+            progress('building-refs', index, len(images))
         image = cv2.imread(str(image_path))
         if image is None:
             skipped.append(image_path.name)
@@ -689,14 +711,17 @@ def audit_image(path, character, refs, detectors, threshold):
     return entry
 
 
-def audit_folder(folder, character, out, root, threshold):
-    detectors = Detectors(root)
+def audit_folder(folder, character, out, root, threshold,
+                 detectors=None, progress=None):
+    detectors = detectors or Detectors(root)
     refs = load_refs(root, character)
     entries = []
     folder = Path(folder)
-    for path in sorted(folder.iterdir()):
-        if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file():
-            continue
+    images = [p for p in sorted(folder.iterdir())
+              if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file()]
+    for index, path in enumerate(images):
+        if progress:
+            progress('auditing', index, len(images))
         entries.append(audit_image(path, character, refs, detectors,
                                    threshold))
     summary = {'total': len(entries),
@@ -746,12 +771,48 @@ def _arg(argv, name, default=None):
     return default
 
 
+def _emit_event(level, message, details=None):
+    """Best-effort Studio events-log entry (component 'audit').
+
+    Diagnostics() with its default directory is the same log the
+    backend's LOG writes, so auditor events land in the Studio's
+    Activity & logs view beside the generation events.
+    """
+    if Diagnostics is None:
+        return
+    try:
+        Diagnostics().record(level, 'audit', message, details=details)
+    except Exception:
+        pass
+
+
+class _NullActivity:
+    """No-op twin of studio_audit_activity.Activity (--no-activity)."""
+
+    def start(self):
+        return self
+
+    def update(self, **kwargs):
+        pass
+
+    def finish(self, **kwargs):
+        pass
+
+
+def _activity(root, kind, character, folder, enabled):
+    if enabled and studio_audit_activity is not None:
+        return studio_audit_activity.Activity(root, kind, character,
+                                              folder)
+    return _NullActivity()
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
         print(__doc__)
         return 2
     root = Path(_arg(argv, '--root') or default_root())
+    track = '--no-activity' not in argv
     if argv[0] == 'install':
         print(json.dumps(install_auditor(root), indent=1))
         return 0
@@ -764,7 +825,24 @@ def main(argv=None):
         if not character or not folder:
             print('build-refs needs --character and --from')
             return 2
-        print(json.dumps(build_refs(root, character, folder), indent=1))
+        act = _activity(root, 'build-refs', character, folder, track)
+        act.start()
+        _emit_event('info', 'Audit started: building references for '
+                            '%s from %s' % (character, folder))
+        try:
+            result = build_refs(
+                root, character, folder,
+                progress=lambda ph, d, t: act.update(phase=ph, done=d,
+                                                     total=t))
+        except Exception as exc:
+            act.finish(error=exc)
+            _emit_event('error', 'Audit failed: building references '
+                                 'for %s' % character, str(exc))
+            raise
+        act.finish(summary={'references': result['references']})
+        _emit_event('info', 'Audit finished: built %d references for '
+                            '%s' % (result['references'], character))
+        print(json.dumps(result, indent=1))
         return 0
     # audit: FOLDER --character NAME --out LEDGER [--threshold T]
     relaunch = _maybe_relaunch(argv, root)
@@ -777,7 +855,25 @@ def main(argv=None):
         print('audit needs a folder, --character and --out')
         return 2
     threshold = float(_arg(argv, '--threshold', DEFAULT_THRESHOLD))
-    ledger = audit_folder(folder, character, out, root, threshold)
+    act = _activity(root, 'audit', character, folder, track)
+    act.start()
+    _emit_event('info', 'Audit started: %s in %s' % (character, folder))
+    try:
+        ledger = audit_folder(
+            folder, character, out, root, threshold,
+            progress=lambda ph, d, t: act.update(phase=ph, done=d,
+                                                 total=t))
+    except Exception as exc:
+        act.finish(error=exc)
+        _emit_event('error', 'Audit failed: %s in %s'
+                             % (character, folder), str(exc))
+        raise
+    act.finish(summary=ledger['summary'])
+    _emit_event('info', 'Audit finished: %s in %s -- PASS %d, FLAG %d, '
+                        'FAIL %d' % (character, folder,
+                                     ledger['summary']['PASS'],
+                                     ledger['summary']['FLAG'],
+                                     ledger['summary']['FAIL']))
     print(json.dumps(ledger['summary'], indent=1))
     return 0
 
