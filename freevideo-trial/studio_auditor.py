@@ -1,0 +1,786 @@
+"""Local media auditor: identity + anatomy accounting for dataset shots.
+
+Phase 1 of moving dataset-candidate triage onto Eli's machine. The
+Studio's built-in audit gate (studio_audit) already flags crude counts
+inside the job pipeline, and studio_identity scores a job's face
+against enrolled profiles -- but dataset candidates arrive as FOLDERS
+of stills, judged against the strict keeper bar (limb accounting,
+finger counts, proportions, face identity first). This tool audits a
+whole folder offline, on CPU, and writes a JSON ledger an agent can
+read for the price of a text file instead of opening every image:
+
+    file            image file name
+    face_count      faces detected (InsightFace buffalo_l)
+    identity_score  best cosine of any face vs the character's
+                    reference embeddings (leave-one-out: a reference
+                    image is never scored against itself), or None
+    person_count    persons detected (YOLO11n ONNX, COCO class 0)
+    limbs           {"arms": n, "legs": n} pose-accounted limbs
+                    (MediaPipe Pose; a limb counts when shoulder/hip,
+                    elbow/knee and wrist/ankle are all visibility
+                    > 0.5 -- the studio_audit convention)
+    leg_torso_ratio mean hip->ankle distance / shoulder-midpoint to
+                    hip-midpoint distance (2D image coordinates), or
+                    None when the legs/torso are not both in frame
+    hands           [{"finger_count_extended": n}] per detected hand
+                    (MediaPipe Hands landmarks; a finger counts as
+                    extended when its tip is clearly farther from the
+                    wrist than its PIP/IP joint)
+    flags           machine-readable reasons (vocabulary shared with
+                    studio_audit / studio_identity where they overlap)
+    verdict         PASS | FLAG | FAIL
+
+Verdict rules v1 (solo-subject dataset shots):
+  FAIL  identity_mismatch   a clearly visible face (detector
+                            confidence >= 0.6, |yaw| <= 45 deg, not a
+                            thumbnail) scores below the character
+                            threshold (default 0.40, Eli-approved)
+        extra_person        person_count > 1
+        duplicate_face      2+ faces and the second face is a real
+                            figure (>= 25% of the largest face's area,
+                            confidence >= 0.6), not a poster fleck
+        extra_hand          more than 2 hands detected
+  FLAG  limb_unaccounted    a limb chain whose shoulder/hip is in
+                            frame and visible, but whose remaining
+                            joints sit in frame with visibility
+                            <= 0.2. Calibration v1 (34/34 keepers,
+                            2026-12-23) showed pose visibility on
+                            generated images is too noisy for this to
+                            carry a FAIL alone -- legitimate occlusion
+                            (arm behind back, folded leg) trips it --
+                            so it flags for human review instead.
+        any applicable check that could not be performed (face
+        hidden, hands out of frame, pose not found, proportions
+        unverifiable or out of the sane band, detector disagreement
+        on head orientation). Unverifiable is never a PASS on that
+        axis; PASS requires every applicable check to have run and
+        passed.
+  The auditor FLAGS and FAILS on accounting only. Photorealism,
+  trait-by-trait identity and taste stay with the human audit; Eli
+  remains the final keeper judge.
+
+Own venv, own models: the auditor does NOT live in the unified engine
+env (MediaPipe's numpy pin fights it -- see requirements-audit.txt).
+Install-Studio.ps1 calls the install hook below, which mirrors
+studio_training.install_toolkit: pinned downloads, SHA256 verified,
+an install stamp, a venv beside the models, import verification.
+
+    python studio_auditor.py install --root DIR
+    python studio_auditor.py build-refs --character nyxie \
+        --from FOLDER [--root DIR]
+    python studio_auditor.py FOLDER --character nyxie \
+        --out ledger.json [--root DIR] [--threshold 0.40]
+
+Run the audit/build-refs commands with any python: when the heavy
+packages are not importable and an installed venv exists under the
+auditor root, the tool re-executes itself with the venv interpreter.
+"""
+import hashlib, io, json, math, os, shutil, subprocess, sys, time
+import urllib.request, zipfile
+from pathlib import Path
+
+IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+DEFAULT_THRESHOLD = 0.40
+# A face counts as "clearly visible" for the identity FAIL at these
+# bounds (mirrors studio_identity: MIN_FACE_CONFIDENCE / MAX_YAW).
+MIN_FACE_CONFIDENCE = 0.6
+MAX_YAW_DEGREES = 45.0
+MIN_FACE_AREA_FRACTION = 0.015   # of the whole image; below = fleck
+DUPLICATE_FACE_AREA_RATIO = 0.25  # 2nd face vs largest, to be a figure
+PERSON_CONFIDENCE = 0.35
+POSE_VIS = 0.5                    # studio_audit limb-visibility bar
+MISSING_LIMB_VIS = 0.2
+RATIO_BAND = (0.95, 2.1)          # sane leg/torso range; FLAG outside
+
+MODELS = {
+    'buffalo_l': {
+        'url': 'https://github.com/deepinsight/insightface/releases/'
+               'download/v0.7/buffalo_l.zip',
+        'sha256': '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef'
+                  '46ebb28218a7b0ca2f',
+        'kind': 'zip',
+    },
+    'yolo11n': {
+        'url': 'https://github.com/ultralytics/assets/releases/'
+               'download/v8.3.0/yolo11n.onnx',
+        'sha256': '634279b40c07c6391472c51ad45b81ebc48706a9a1fe72'
+                  'dd3396322acd0c053b',
+        'kind': 'file',
+        'file': 'yolo11n.onnx',
+    },
+}
+REQUIREMENTS = Path(__file__).with_name('requirements-auditor.txt')
+
+
+# ------------------------------------------------------------------ paths
+
+def default_root():
+    env = os.environ.get('STUDIO_AUDITOR_ROOT')
+    if env:
+        return Path(env)
+    return (Path(__file__).resolve().parent.parent / 'data'
+            / 'media-workspaces' / 'auditor')
+
+
+def venv_python(root):
+    root = Path(root)
+    if os.name == 'nt':
+        return root / 'venv' / 'Scripts' / 'python.exe'
+    return root / 'venv' / 'bin' / 'python'
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic(path, data):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(data, indent=1), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------------ install
+
+def _download(url, opener=None):
+    opener = opener or urllib.request.urlopen
+    with opener(url, timeout=300) as response:
+        return response.read()
+
+
+def install_auditor(root, runner=subprocess.run, opener=None):
+    """Idempotent install hook (mirrors studio_training.install_toolkit).
+
+    Pinned model downloads -> models/, own venv -> venv/, pinned pip
+    requirements, import verification, install stamp. Re-running
+    verifies the downloads against the stamp and does nothing when
+    everything already matches.
+    """
+    root = Path(root)
+    stamp_file = root / 'install-stamp.json'
+    downloads = root / 'downloads'
+    models = root / 'models'
+    downloads.mkdir(parents=True, exist_ok=True)
+    models.mkdir(parents=True, exist_ok=True)
+    expected = {name: spec['sha256'] for name, spec in MODELS.items()}
+    req_sha = digest(REQUIREMENTS) if REQUIREMENTS.is_file() else None
+    if stamp_file.is_file():
+        try:
+            stamp = json.loads(stamp_file.read_text(encoding='utf-8'))
+        except Exception:
+            stamp = {}
+        intact = stamp.get('models') == expected \
+            and stamp.get('requirements_sha256') == req_sha
+        if intact:
+            for name, spec in MODELS.items():
+                kept = downloads / (name + ('.zip' if spec['kind'] == 'zip'
+                                            else '.onnx'))
+                if kept.is_file() and digest(kept) != spec['sha256']:
+                    intact = False
+        if intact and venv_python(root).is_file():
+            return {'installed': True, 'state': 'already-installed',
+                    'root': str(root)}
+    for name, spec in MODELS.items():
+        kept = downloads / (name + ('.zip' if spec['kind'] == 'zip'
+                                    else '.onnx'))
+        if not (kept.is_file() and digest(kept) == spec['sha256']):
+            data = _download(spec['url'], opener)
+            sha = hashlib.sha256(data).hexdigest()
+            if sha != spec['sha256']:
+                raise ValueError(
+                    '%s download SHA256 mismatch: got %s, pinned %s'
+                    % (name, sha, spec['sha256']))
+            kept.write_bytes(data)
+        if spec['kind'] == 'zip':
+            # buffalo_l.zip holds its .onnx files at the top level;
+            # InsightFace wants them under models/buffalo_l/.
+            target = models / name
+            target.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(kept.read_bytes())) as zf:
+                zf.extractall(target)
+        else:
+            shutil.copyfile(kept, models / spec['file'])
+    venv = root / 'venv'
+    if not venv.exists():
+        runner([sys.executable, '-m', 'venv', str(venv)], check=True)
+    python = venv_python(root)
+    runner([str(python), '-m', 'pip', 'install',
+            '--disable-pip-version-check', '-r', str(REQUIREMENTS)],
+           check=True)
+    verify_auditor_imports(python, runner)
+    atomic(stamp_file, {'models': expected,
+                        'requirements_sha256': req_sha,
+                        'installed_at': time.time()})
+    return {'installed': True, 'state': 'installed', 'root': str(root)}
+
+
+def verify_auditor_imports(python, runner=subprocess.run):
+    probe = ('import cv2, onnxruntime, insightface, mediapipe; '
+             'print("auditor imports ok")')
+    result = runner([str(python), '-c', probe], capture_output=True,
+                    text=True)
+    if result.returncode != 0:
+        raise ValueError('auditor venv import verification failed: '
+                         + (result.stderr or '')[-400:])
+
+
+# ------------------------------------------------------------------ math
+
+def cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def _dist(p, q):
+    return math.hypot(p[0] - q[0], p[1] - q[1])
+
+
+# Finger chains in MediaPipe's 21-landmark hand: (tip, reference
+# joint); a finger is extended when its tip is clearly farther from
+# the wrist than the reference joint. Thumb uses its IP joint and a
+# smaller margin (it folds sideways, not back).
+FINGER_CHAINS = ((8, 6, 1.12), (12, 10, 1.12), (16, 14, 1.12),
+                 (20, 18, 1.12), (4, 3, 1.08))
+
+
+def count_extended_fingers(landmarks):
+    """Extended-finger count 0..5 from 21 (x, y) hand landmarks."""
+    if not landmarks or len(landmarks) < 21:
+        return None
+    wrist = landmarks[0]
+    count = 0
+    for tip, ref, margin in FINGER_CHAINS:
+        if _dist(landmarks[tip], wrist) > _dist(landmarks[ref], wrist) \
+                * margin:
+            count += 1
+    return count
+
+
+def nms(boxes, scores, iou_threshold=0.45):
+    """Greedy NMS on xyxy boxes; returns kept indices. Pure python."""
+    order = sorted(range(len(boxes)), key=lambda i: -scores[i])
+    kept = []
+    while order:
+        best = order.pop(0)
+        kept.append(best)
+        rest = []
+        for i in order:
+            a, b = boxes[best], boxes[i]
+            x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+            x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+            inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+            area_a = (a[2] - a[0]) * (a[3] - a[1])
+            area_b = (b[2] - b[0]) * (b[3] - b[1])
+            union = area_a + area_b - inter
+            if union <= 0 or inter / union <= iou_threshold:
+                rest.append(i)
+        order = rest
+    return kept
+
+
+def decode_yolo(output, image_wh, conf_threshold=PERSON_CONFIDENCE,
+                class_index=0):
+    """YOLOv8/v11 ONNX output -> [(xyxy, score)] for one class.
+
+    output is the raw [84, 8400]-shaped prediction sequence (rows:
+    cx, cy, w, h in 640-letterbox pixels, then per-class scores).
+    Letterbox geometry is recomputed from image_wh.
+    """
+    width, height = image_wh
+    scale = min(640 / width, 640 / height)
+    new_w, new_h = round(width * scale), round(height * scale)
+    pad_x, pad_y = (640 - new_w) // 2, (640 - new_h) // 2
+    rows = list(zip(*output))  # 8400 x 84
+    boxes, scores = [], []
+    for row in rows:
+        score = row[4 + class_index]
+        if score < conf_threshold:
+            continue
+        cx, cy, w, h = row[0], row[1], row[2], row[3]
+        x1 = (cx - w / 2 - pad_x) / scale
+        y1 = (cy - h / 2 - pad_y) / scale
+        x2 = (cx + w / 2 - pad_x) / scale
+        y2 = (cy + h / 2 - pad_y) / scale
+        boxes.append((x1, y1, x2, y2))
+        scores.append(float(score))
+    kept = nms(boxes, scores)
+    return [(boxes[i], scores[i]) for i in kept]
+
+
+# ------------------------------------------------------------------ verdict
+
+def decide(checks):
+    """Pure verdict assembly. Returns (verdict, flags).
+
+    checks keys (all optional; a missing/None value means the check
+    could not be performed and is reported, never silently passed):
+      faces           [{area_fraction, confidence, yaw, identity}]
+                      identity = best LOO cosine for that face or None
+      threshold       identity threshold in force
+      persons         int | None
+      arms, legs      int | None (pose-accounted limb counts)
+      missing_limb    bool (an accountable limb region seen empty)
+      pose_found      bool
+      ratio           float | None
+      ratio_applicable bool (legs + torso in frame)
+      hands           [finger counts] | None ([] = ran, no hands)
+      hands_expected  bool (a wrist is in frame and visible)
+      head_mismatch   bool (frontal face vs back-facing pose cues)
+    """
+    flags = []
+    failed = False
+    threshold = checks.get('threshold', DEFAULT_THRESHOLD)
+    faces = checks.get('faces') or []
+    if faces:
+        largest = max(faces, key=lambda f: f['area_fraction'])
+        clear = [f for f in faces
+                 if f['confidence'] >= MIN_FACE_CONFIDENCE
+                 and (f['yaw'] is None or f['yaw'] <= MAX_YAW_DEGREES)
+                 and f['area_fraction'] >= MIN_FACE_AREA_FRACTION]
+        if clear:
+            best = max(clear, key=lambda f: f['area_fraction'])
+            if best['identity'] is None:
+                flags.append('IDENTITY_UNVERIFIED')
+            elif best['identity'] < threshold:
+                flags.append('IDENTITY_MISMATCH')
+                failed = True
+        else:
+            flags.append('IDENTITY_UNVERIFIED')
+        substantial = [f for f in faces if f is not largest
+                       and f['area_fraction']
+                       >= largest['area_fraction']
+                       * DUPLICATE_FACE_AREA_RATIO
+                       and f['confidence'] >= MIN_FACE_CONFIDENCE]
+        if substantial:
+            flags.append('DUPLICATE_FACE')
+            failed = True
+        elif len(faces) > 1:
+            flags.append('BACKGROUND_FACE')
+    else:
+        flags.append('NO_FACE')
+    persons = checks.get('persons')
+    if persons is None:
+        flags.append('PERSON_UNVERIFIED')
+    elif persons > 1:
+        flags.append('EXTRA_PERSON')
+        failed = True
+    elif persons == 0:
+        flags.append('PERSON_UNVERIFIED')
+    if not checks.get('pose_found'):
+        flags.append('POSE_UNVERIFIED')
+    else:
+        if checks.get('missing_limb'):
+            flags.append('LIMB_UNACCOUNTED')
+        if checks.get('head_mismatch'):
+            flags.append('HEAD_ORIENTATION_MISMATCH')
+    ratio = checks.get('ratio')
+    if checks.get('ratio_applicable'):
+        if ratio is None:
+            flags.append('PROPORTION_UNVERIFIED')
+        elif not (RATIO_BAND[0] <= ratio <= RATIO_BAND[1]):
+            flags.append('PROPORTION_OUTLIER')
+    hands = checks.get('hands')
+    if hands is None:
+        if checks.get('hands_expected'):
+            flags.append('HANDS_UNVERIFIED')
+    elif len(hands) > 2:
+        flags.append('EXTRA_HAND')
+        failed = True
+    if failed:
+        return 'FAIL', flags
+    if flags:
+        return 'FLAG', flags
+    return 'PASS', flags
+
+
+# ------------------------------------------------------------------ detectors
+
+class Detectors:
+    """All heavy models, lazily built. CPU only."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self._face_app = None
+        self._yolo = None
+        self._mp = None
+
+    def faces(self, image):
+        import insightface
+        if self._face_app is None:
+            self._face_app = insightface.app.FaceAnalysis(
+                name='buffalo_l', root=str(self.root),
+                providers=['CPUExecutionProvider'])
+            self._face_app.prepare(ctx_id=-1, det_size=(640, 640))
+        found = self._face_app.get(image)
+        out = []
+        for face in found:
+            x1, y1, x2, y2 = (float(v) for v in face.bbox)
+            yaw = None
+            if getattr(face, 'pose', None) is not None:
+                yaw = abs(float(face.pose[1]))
+            out.append({'bbox': (x1, y1, x2, y2),
+                        'confidence': float(face.det_score),
+                        'yaw': yaw,
+                        'embedding': [float(v)
+                                      for v in face.normed_embedding]})
+        return out
+
+    def persons(self, image):
+        import cv2
+        import numpy as np
+        import onnxruntime as ort
+        if self._yolo is None:
+            self._yolo = ort.InferenceSession(
+                str(self.root / 'models' / 'yolo11n.onnx'),
+                providers=['CPUExecutionProvider'])
+        height, width = image.shape[:2]
+        scale = min(640 / width, 640 / height)
+        new_w, new_h = round(width * scale), round(height * scale)
+        resized = cv2.resize(image, (new_w, new_h))
+        canvas = np.full((640, 640, 3), 114, dtype=np.uint8)
+        pad_x, pad_y = (640 - new_w) // 2, (640 - new_h) // 2
+        canvas[pad_y:pad_y + new_h, pad_x:pad_x + new_w] = resized
+        blob = canvas[:, :, ::-1].transpose(2, 0, 1)[None]
+        blob = blob.astype(np.float32) / 255.0
+        output = self._yolo.run(None, {'images': blob})[0][0]
+        return decode_yolo(output.tolist(), (width, height))
+
+    def _mediapipe(self):
+        if self._mp is None:
+            import mediapipe as mp
+            self._mp = mp
+        return self._mp
+
+    def pose(self, image_rgb):
+        mp = self._mediapipe()
+        with mp.solutions.pose.Pose(
+                static_image_mode=True, model_complexity=2,
+                min_detection_confidence=0.5) as pose:
+            result = pose.process(image_rgb)
+        if not result.pose_landmarks:
+            return None
+        return [(lm.x, lm.y, lm.visibility)
+                for lm in result.pose_landmarks.landmark]
+
+    def hands(self, image_rgb):
+        mp = self._mediapipe()
+        with mp.solutions.hands.Hands(
+                static_image_mode=True, max_num_hands=4,
+                min_detection_confidence=0.5) as hands:
+            result = hands.process(image_rgb)
+        if not result.multi_hand_landmarks:
+            return []
+        return [[(lm.x, lm.y) for lm in hand.landmark]
+                for hand in result.multi_hand_landmarks]
+
+
+# Pose landmark chains (MediaPipe 33-point topology), studio_audit
+# convention: (shoulder, elbow, wrist) / (hip, knee, ankle).
+ARM_CHAINS = ((11, 13, 15), (12, 14, 16))
+LEG_CHAINS = ((23, 25, 27), (24, 26, 28))
+
+
+def analyse_pose(landmarks):
+    """Pose accounting from 33 (x, y, visibility) landmarks."""
+    def vis(i):
+        return landmarks[i][2]
+
+    def in_frame(i):
+        x, y = landmarks[i][0], landmarks[i][1]
+        return 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0
+
+    arms = legs = 0
+    missing = False
+    for chains, is_arm in ((ARM_CHAINS, True), (LEG_CHAINS, False)):
+        for chain in chains:
+            joint_vis = [vis(i) for i in chain]
+            if all(v > POSE_VIS for v in joint_vis):
+                if is_arm:
+                    arms += 1
+                else:
+                    legs += 1
+            elif vis(chain[0]) > POSE_VIS and in_frame(chain[0]) \
+                    and all(in_frame(i) for i in chain[1:]) \
+                    and all(vis(i) <= MISSING_LIMB_VIS
+                            for i in chain[1:]):
+                missing = True
+    ratio = None
+    ratio_applicable = False
+    mid_shoulder = ((landmarks[11][0] + landmarks[12][0]) / 2,
+                    (landmarks[11][1] + landmarks[12][1]) / 2)
+    mid_hip = ((landmarks[23][0] + landmarks[24][0]) / 2,
+               (landmarks[23][1] + landmarks[24][1]) / 2)
+    leg_lengths = []
+    for hip, knee, ankle in LEG_CHAINS:
+        if in_frame(hip) and in_frame(ankle) and vis(hip) > 0.3 \
+                and vis(ankle) > 0.3:
+            leg_lengths.append(_dist(landmarks[hip][:2],
+                                     landmarks[ankle][:2]))
+    torso = _dist(mid_shoulder, mid_hip)
+    if leg_lengths and torso > 0.02 and in_frame(23) and in_frame(24):
+        ratio = round((sum(leg_lengths) / len(leg_lengths)) / torso, 3)
+        ratio_applicable = True
+    # Head-orientation disagreement: a head the pose model cannot see
+    # facing forward (nose/eyes low visibility) while the shoulders
+    # are clearly modelled. Combined with a frontal InsightFace face
+    # by the caller -- the Exorcist pattern (face on a back-facing
+    # torso).
+    face_vis = [vis(i) for i in (0, 2, 5)]
+    head_unseen = all(v < 0.3 for v in face_vis) \
+        and vis(11) > POSE_VIS and vis(12) > POSE_VIS
+    wrists_visible = any(vis(i) > POSE_VIS and in_frame(i)
+                         for i in (15, 16))
+    return {'arms': arms, 'legs': legs, 'missing_limb': missing,
+            'ratio': ratio, 'ratio_applicable': ratio_applicable,
+            'head_unseen': head_unseen, 'wrists_visible': wrists_visible}
+
+
+# ------------------------------------------------------------------ refs
+
+def refs_path(root, character):
+    return Path(root) / 'refs' / (character.lower() + '.npz')
+
+
+def load_refs(root, character):
+    """(vectors, source_filenames) or None when no refs enrolled."""
+    path = refs_path(root, character)
+    if not path.is_file():
+        return None
+    import numpy as np
+    data = np.load(path, allow_pickle=False)
+    vectors = [[float(v) for v in row] for row in data['vectors']]
+    sources = [str(s) for s in data['sources']]
+    return vectors, sources
+
+
+def build_refs(root, character, folder, detectors=None):
+    """Embed the largest face of every image in FOLDER -> refs npz."""
+    import cv2
+    import numpy as np
+    detectors = detectors or Detectors(root)
+    folder = Path(folder)
+    vectors, sources, skipped = [], [], []
+    for image_path in sorted(folder.iterdir()):
+        if image_path.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        image = cv2.imread(str(image_path))
+        if image is None:
+            skipped.append(image_path.name)
+            continue
+        faces = detectors.faces(image)
+        if not faces:
+            skipped.append(image_path.name)
+            continue
+        best = max(faces, key=lambda f: (f['bbox'][2] - f['bbox'][0])
+                   * (f['bbox'][3] - f['bbox'][1]))
+        vectors.append(best['embedding'])
+        sources.append(image_path.name)
+    if not vectors:
+        raise ValueError('no faces found in any reference image')
+    target = refs_path(root, character)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(target, vectors=np.array(vectors, dtype=np.float32),
+             sources=np.array(sources))
+    return {'character': character, 'references': len(vectors),
+            'skipped': skipped, 'file': str(target)}
+
+
+def identity_score(embedding, refs, audited_name):
+    """Best cosine vs refs, leave-one-out by source file name."""
+    if not refs:
+        return None
+    vectors, sources = refs
+    best = None
+    for vector, source in zip(vectors, sources):
+        if source == audited_name:
+            continue
+        score = cosine(embedding, vector)
+        if best is None or score > best:
+            best = score
+    return best
+
+
+# ------------------------------------------------------------------ audit
+
+def audit_image(path, character, refs, detectors, threshold):
+    import cv2
+    entry = {'file': path.name, 'face_count': None,
+             'identity_score': None, 'person_count': None,
+             'limbs': {'arms': None, 'legs': None},
+             'leg_torso_ratio': None, 'hands': [],
+             'flags': [], 'verdict': 'FLAG'}
+    image = cv2.imread(str(path))
+    if image is None:
+        entry['flags'] = ['UNDECODABLE']
+        return entry
+    height, width = image.shape[:2]
+    image_area = float(width * height)
+    checks = {'threshold': threshold}
+    face_rows = []
+    try:
+        faces = detectors.faces(image)
+        entry['face_count'] = len(faces)
+        for face in faces:
+            x1, y1, x2, y2 = face['bbox']
+            score = identity_score(face['embedding'], refs, path.name)
+            face_rows.append({
+                'area_fraction': (x2 - x1) * (y2 - y1) / image_area,
+                'confidence': face['confidence'], 'yaw': face['yaw'],
+                'identity': score})
+        if face_rows:
+            scored = [f['identity'] for f in face_rows
+                      if f['identity'] is not None]
+            if scored:
+                entry['identity_score'] = round(max(scored), 4)
+    except Exception:
+        entry['face_count'] = None
+    checks['faces'] = face_rows
+    try:
+        found = detectors.persons(image)
+        entry['person_count'] = len(found)
+        checks['persons'] = len(found)
+    except Exception:
+        checks['persons'] = None
+    pose_info = None
+    try:
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        landmarks = detectors.pose(rgb)
+        if landmarks:
+            pose_info = analyse_pose(landmarks)
+            checks['pose_found'] = True
+            checks['missing_limb'] = pose_info['missing_limb']
+            checks['ratio'] = pose_info['ratio']
+            checks['ratio_applicable'] = pose_info['ratio_applicable']
+            entry['limbs'] = {'arms': pose_info['arms'],
+                              'legs': pose_info['legs']}
+            entry['leg_torso_ratio'] = pose_info['ratio']
+            frontal = any(f['confidence'] >= MIN_FACE_CONFIDENCE
+                          and (f['yaw'] is None
+                               or f['yaw'] <= 30.0)
+                          for f in face_rows)
+            checks['head_mismatch'] = bool(frontal
+                                           and pose_info['head_unseen'])
+            checks['hands_expected'] = pose_info['wrists_visible']
+        else:
+            checks['pose_found'] = False
+            checks['hands_expected'] = False
+    except Exception:
+        checks['pose_found'] = False
+        checks['hands_expected'] = False
+    try:
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        hand_rows = detectors.hands(rgb)
+        counts = [count_extended_fingers(h) for h in hand_rows]
+        entry['hands'] = [{'finger_count_extended': c} for c in counts]
+        checks['hands'] = counts
+    except Exception:
+        entry['hands'] = []
+        checks['hands'] = None
+        checks.setdefault('hands_expected', True)
+    verdict, flags = decide(checks)
+    entry['flags'] = flags
+    entry['verdict'] = verdict
+    return entry
+
+
+def audit_folder(folder, character, out, root, threshold):
+    detectors = Detectors(root)
+    refs = load_refs(root, character)
+    entries = []
+    folder = Path(folder)
+    for path in sorted(folder.iterdir()):
+        if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file():
+            continue
+        entries.append(audit_image(path, character, refs, detectors,
+                                   threshold))
+    summary = {'total': len(entries),
+               'PASS': sum(1 for e in entries if e['verdict'] == 'PASS'),
+               'FLAG': sum(1 for e in entries if e['verdict'] == 'FLAG'),
+               'FAIL': sum(1 for e in entries if e['verdict'] == 'FAIL')}
+    ledger = {'tool': 'studio_auditor', 'version': 1,
+              'character': character, 'threshold': threshold,
+              'references': (len(refs[0]) if refs else 0),
+              'generated_at': time.time(), 'summary': summary,
+              'entries': entries}
+    Path(out).write_text(json.dumps(ledger, indent=1), encoding='utf-8')
+    return ledger
+
+
+# ------------------------------------------------------------------ CLI
+
+def _heavy_imports_available():
+    try:
+        import insightface  # noqa: F401
+        import mediapipe  # noqa: F401
+        import onnxruntime  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _maybe_relaunch(argv, root):
+    """Re-exec under the auditor venv when heavy deps are missing."""
+    if os.environ.get('STUDIO_AUDITOR_VENV') == '1':
+        return None
+    if _heavy_imports_available():
+        return None
+    python = venv_python(root)
+    if not python.is_file() or Path(sys.executable).resolve() \
+            == python.resolve():
+        return None
+    env = dict(os.environ, STUDIO_AUDITOR_VENV='1')
+    result = subprocess.run(
+        [str(python), str(Path(__file__).resolve())] + argv, env=env)
+    return result.returncode
+
+
+def _arg(argv, name, default=None):
+    if name in argv:
+        return argv[argv.index(name) + 1]
+    return default
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        print(__doc__)
+        return 2
+    root = Path(_arg(argv, '--root') or default_root())
+    if argv[0] == 'install':
+        print(json.dumps(install_auditor(root), indent=1))
+        return 0
+    if argv[0] == 'build-refs':
+        relaunch = _maybe_relaunch(argv, root)
+        if relaunch is not None:
+            return relaunch
+        character = _arg(argv, '--character')
+        folder = _arg(argv, '--from')
+        if not character or not folder:
+            print('build-refs needs --character and --from')
+            return 2
+        print(json.dumps(build_refs(root, character, folder), indent=1))
+        return 0
+    # audit: FOLDER --character NAME --out LEDGER [--threshold T]
+    relaunch = _maybe_relaunch(argv, root)
+    if relaunch is not None:
+        return relaunch
+    folder = argv[0]
+    character = _arg(argv, '--character')
+    out = _arg(argv, '--out')
+    if not character or not out:
+        print('audit needs a folder, --character and --out')
+        return 2
+    threshold = float(_arg(argv, '--threshold', DEFAULT_THRESHOLD))
+    ledger = audit_folder(folder, character, out, root, threshold)
+    print(json.dumps(ledger['summary'], indent=1))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

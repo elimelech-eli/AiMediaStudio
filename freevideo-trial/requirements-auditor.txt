@@ -1,0 +1,13 @@
+# Local media auditor (studio_auditor.py): installed into the
+# auditor's OWN venv under media-workspaces\auditor by the
+# studio_auditor.py install hook -- never into the unified engine
+# env, because MediaPipe requires numpy<2 and its opencv-contrib
+# would fight the engine stack (the same reason requirements-audit
+# keeps MediaPipe out). numpy is pinned to the last 1.x for
+# MediaPipe; onnxruntime is newer than the identity pin because
+# the pinned YOLO11 detector is stamped ONNX opset 22, which
+# onnxruntime 1.20 refuses to load.
+numpy==1.26.4
+onnxruntime==1.23.2
+insightface==0.7.3
+mediapipe==0.10.21

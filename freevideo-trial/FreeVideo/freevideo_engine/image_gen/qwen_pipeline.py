@@ -347,7 +347,7 @@ class QwenImageGenerator:
         from ..studio_checkpoint import directory,identity,image_load,image_boundary
         checkpoint=directory(checkpoint_directory) if checkpoint_directory else None
         key=identity(dict(prompt=prompt,width=width,height=height,seed=seed,steps=steps,sigmas=list(self.sample_sigmas),references=[__import__('hashlib').sha256(image.tobytes()).hexdigest() for image in images or []]))
-        restored=image_load(checkpoint,key,torch,self.device);start_step=0
+        restored=image_load(checkpoint,key,torch,self.device,steps);start_step=0
         if restored is not None:start_step,latents=restored
         image_boundary(checkpoint,key,start_step,latents,torch)
         with self._stage("denoise"):
