@@ -591,11 +591,36 @@ class Studio:
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
                 from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))
+                # PR #54: the Studio itself now fires the PC auditor
+                # (PR #52) on the finished image -- previously nothing
+                # triggered one and verdicts needed a manual invoke per
+                # shot. On a daemon thread so it can never block or
+                # fail this job; the thread merges row['audit'] into
+                # job.json when the auditor lands (AUD activity rows
+                # from PR #53 show the run in the queue meanwhile).
+                threading.Thread(target=self.finish_auto_audit,args=(folder,row,uploads_root()/row['image']),daemon=True).start()
             try:write_json(folder/'job.json',row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
             finally:
                 with self.lock:self.image_current=None
+
+    def finish_auto_audit(self,folder,row,image):
+        # Daemon-thread tail of finish_image: run the auditor against a
+        # copy, then merge ONLY the audit field into the job record as
+        # it stands on disk (the completion write may have landed after
+        # this thread started). Every failure is already recorded on
+        # the copy as audit_failed by studio_auto_audit; a failure here
+        # leaves the completed job exactly as it was.
+        try:
+            from studio_auto_audit import audit_completed_image
+            audited=dict(row);audit_completed_image(audited,image,folder=folder,root=WORKSPACES/'auditor')
+            if 'audit' not in audited:return
+            row['audit']=audited['audit']
+            try:current=json.loads((folder/'job.json').read_text(encoding='utf-8'))
+            except (OSError,ValueError):current=row
+            current['audit']=audited['audit'];write_json(folder/'job.json',current)
+        except Exception:pass
 
     def cancel_image(self):
         if self.image_current and self.image_service:self.image_service.cancel(self.image_service.key)
