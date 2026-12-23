@@ -16,6 +16,38 @@ class CheckpointTests(unittest.TestCase):
   with self.assertRaises(PauseSaved):image_boundary(self.folder,key,4,value,torch)
   step,saved=image_load(self.folder,key,torch,'cpu');self.assertEqual(step,4);self.assertTrue(torch.equal(value,saved))
   with self.assertRaisesRegex(ValueError,'does not match'):image_load(self.folder,'other',torch,'cpu')
+ def test_image_checkpoint_step_bound_follows_active_schedule(self):
+  import torch
+  key=identity({'seed':7,'prompt':'schedule'});value=torch.tensor([1.,2.,3.]);self.request()
+  with self.assertRaises(PauseSaved):image_boundary(self.folder,key,25,value,torch)
+  step,saved=image_load(self.folder,key,torch,'cpu',25);self.assertEqual(step,25);self.assertTrue(torch.equal(value,saved))
+  with self.assertRaisesRegex(ValueError,'Invalid image checkpoint'):image_load(self.folder,key,torch,'cpu')
+  with self.assertRaises(PauseSaved):image_boundary(self.folder,key,9,value,torch)
+  with self.assertRaisesRegex(ValueError,'Invalid image checkpoint'):image_load(self.folder,key,torch,'cpu')
+  step,saved=image_load(self.folder,key,torch,'cpu',25);self.assertEqual(step,9);self.assertTrue(torch.equal(value,saved))
+ def test_base_pipeline_resumes_checkpoint_past_turbo_bound(self):
+  import torch,numpy as np
+  from types import SimpleNamespace
+  from freevideo_engine.image_gen.qwen_pipeline import QwenImageGenerator,BASE_SIGMAS
+  calls=[];trigger=[False]
+  class Transformer:
+   config={'in_channels':4}
+   def __call__(inner,**kw):
+    calls.append(1)
+    if trigger[0] and len(calls)==12:self.request()
+    return torch.ones_like(kw['hidden_states'])*.2,
+  class VAE:
+   config={'z_dim':4,'latents_mean':[0]*4,'latents_std':[1]*4}
+   def parameters(inner):return iter(())
+   def decode(inner,value,**kw):return (value[:,:3],)
+  text=SimpleNamespace(encode_prompt=lambda prompt:(torch.ones(1,8,4),None))
+  def make():return QwenImageGenerator(None,device='cpu',transformer=Transformer(),vae=VAE(),text_encoder=text,sample_sigmas=BASE_SIGMAS)
+  fresh=make().generate('test',width=256,height=256,seed=123)
+  self.assertEqual(len(calls),25);calls.clear();trigger[0]=True
+  with self.assertRaises(PauseSaved):make().generate('test',width=256,height=256,seed=123,checkpoint_directory=self.folder)
+  self.assertEqual(len(calls),12);(self.folder/'pause.request').unlink();trigger[0]=False;calls.clear()
+  resumed=make().generate('test',width=256,height=256,seed=123,checkpoint_directory=self.folder)
+  self.assertEqual(len(calls),13);self.assertTrue(np.array_equal(np.asarray(fresh),np.asarray(resumed)))
  def test_video_checkpoint_reuses_completed_sampling_with_provenance(self):
   import torch
   from freevideo_engine.decode_resume import sampling_provenance,save_sampling,load_saved_sampling

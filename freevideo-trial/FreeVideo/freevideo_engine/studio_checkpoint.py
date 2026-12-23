@@ -23,11 +23,14 @@ def ready(folder,fresh=False):
   return receipt.get('version')==1 and (not fresh or receipt.get('saved',0)>=json.loads((folder/'pause.request').read_text(encoding='utf-8'))['requested'])
  except (OSError,ValueError,TypeError,KeyError,AttributeError):return False
 def identity(value):return hashlib.sha256(json.dumps(value,sort_keys=True,default=str).encode()).hexdigest()
-def image_load(folder,identity_value,torch,device):
+def image_load(folder,identity_value,torch,device,max_step=8):
+ # max_step is the active DiT schedule's step count (Turbo 8, Base 25);
+ # the default keeps the historical Turbo bound for callers that do
+ # not thread their schedule through.
  if folder is None or not (folder/'image-state.pt').exists():return None
  saved=torch.load(folder/'image-state.pt',map_location='cpu',weights_only=True)
  if saved.get('identity')!=identity_value:raise ValueError('Image checkpoint does not match this request')
- if not 0<=saved['step']<=8 or not torch.isfinite(saved['latents']).all():raise ValueError('Invalid image checkpoint')
+ if not 0<=saved['step']<=max_step or not torch.isfinite(saved['latents']).all():raise ValueError('Invalid image checkpoint')
  return saved['step'],saved['latents'].to(device)
 def image_boundary(folder,key,step,latents,torch):
  if not requested(folder):return

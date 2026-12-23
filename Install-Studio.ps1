@@ -1456,6 +1456,27 @@ if (-not (Test-File $UnifiedPython)) {
     if ($code -ne 0) { Add-Degraded 'Identity scoring runtime (InsightFace)' "pip install exited $code; identity scoring will report unavailable. Remedy: & `"$UnifiedPython`" -m pip install -r `"$(Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-identity.txt'))`", or re-run Install-Studio.ps1." }
 }
 
+# --- Local media auditor (optional, non-fatal) ----------------------------------
+# studio_auditor.py audits dataset candidate folders offline (identity
+# + anatomy accounting) and writes a JSON ledger. It runs from its OWN
+# venv under media-workspaces\auditor -- MediaPipe's numpy pin must
+# never fight the unified engine env -- with pinned, SHA256-verified
+# model downloads (buffalo_l + YOLO11n). Idempotent: the install hook
+# verifies its stamp and downloads on every run, exactly like the
+# LoRA training runtime above. A failure degrades the auditor only.
+$auditorRoot = Join-Many @($Workspaces, 'auditor')
+if (-not (Test-File $UnifiedPython)) {
+    Write-Step 'Local media auditor'
+    Add-Degraded 'Local media auditor (studio_auditor)' 'Unified Python env not present; not installed. Remedy: re-run Install-Studio.ps1 without -SkipEngine.'
+} elseif (Test-File (Join-Many @($auditorRoot, 'install-stamp.json'))) {
+    Write-Step 'Local media auditor already present (stamp found; the hook verifies it)'
+} else {
+    Write-Step 'Installing local media auditor (pinned models + own venv)'
+    $auditorArgs = @((Join-Many @($RepoRoot, 'freevideo-trial', 'studio_auditor.py')), 'install', '--root', $auditorRoot)
+    $code = Invoke-External $UnifiedPython $auditorArgs 'install local media auditor'
+    if ($code -ne 0) { Add-Degraded 'Local media auditor (studio_auditor)' "install exited $code; folder audits stay unavailable. Remedy: re-run Install-Studio.ps1, or run studio_auditor.py install by hand." }
+}
+
 # --- Voice runtime (optional, non-fatal) -----------------------------------------
 # voice_studio.py launches media-runtime\voice\.venv\Scripts\python.exe
 # to run voice_job.py (imports: qwen_tts + torch, soundfile + numpy,
