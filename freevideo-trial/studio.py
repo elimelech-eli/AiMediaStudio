@@ -425,6 +425,7 @@ class Studio:
         self.current=None
         self.image_current=None
         self.image_service=None
+        self.swap_residency=None  # queue-owned ModelResidency, set by JobQueue.tick per image dispatch (Pluggable Models last hop)
         self.image_states={}
         from voice_studio import VoiceStudio
         self.voice=VoiceStudio(voice_data_root(),profiles=self.shared_profiles,busy=lambda:bool(self.current or self.image_current),release=lambda:self.image_service.stop_for_generation() if self.image_service else None)
@@ -528,6 +529,18 @@ class Studio:
             references=options.get('images',[])
             if not isinstance(references,list) or len(references)>4:raise ValueError('Choose up to four reference images, in order A–D.')
             for reference in references:asset(reference,'image')
+            # Pluggable Models last hop: a job naming an SDXL catalog
+            # entry generates through the queue's resident adapter --
+            # until this branch existed, start_image routed EVERY
+            # image job to the Qwen Service below and the pipeline
+            # _ensure_model had loaded sat unused. Any other model_id
+            # (or none) keeps the Qwen path below bit-for-bit.
+            model_id=options.get('model_id')
+            if model_id:
+                from studio_models import CATALOG
+                entry=CATALOG.get(model_id)
+                if entry is not None and entry.get('adapter')=='sdxl-diffusers':
+                    return self._start_sdxl_image(options,references,model_id)
             if not self.image_info()['ready']:raise ValueError('Image model is still downloading or needs repair.')
             from freevideo_engine.image_gen.service import Service
             if self.image_service is None:
@@ -599,6 +612,72 @@ class Studio:
                 # job.json when the auditor lands (AUD activity rows
                 # from PR #53 show the run in the queue meanwhile).
                 threading.Thread(target=self.finish_auto_audit,args=(folder,row,uploads_root()/row['image']),daemon=True).start()
+            try:write_json(folder/'job.json',row)
+            except OSError as exc:
+                row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
+            finally:
+                with self.lock:self.image_current=None
+
+    def _start_sdxl_image(self,options,references,model_id):
+        # Called from start_image with self.lock held, references
+        # already validated. The adapter comes ONLY from the queue's
+        # residency (JobQueue.tick sets self.swap_residency to the
+        # instance its _ensure_model verified for this job); there is
+        # deliberately no fallback load here -- a direct call with no
+        # verified residency fails clean, named, before any job
+        # folder or GPU work exists.
+        residency=getattr(self,'swap_residency',None)
+        adapter=residency.resident_adapter(model_id) if residency is not None else None
+        if adapter is None:raise ValueError("SDXL model '%s' is not resident; image jobs naming it must run through the queue so the swap protocol loads and verifies it first."%model_id)
+        if options.get('pose_image') is not None:asset(options['pose_image'],'image')
+        seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647)
+        value=dict(prompt=options.get('prompt'),negative_prompt=options.get('negative_prompt',''),width=options.get('width',768),height=options.get('height',768),images=references,seed=seed,model_id=model_id,steps=options.get('steps'),style=options.get('style'),pose_image=options.get('pose_image'),ip_adapter_scale=options.get('ip_adapter_scale'))
+        identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
+        folder=image_jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
+        # checkpoint_capable=False, honestly: the diffusers adapter
+        # generates synchronously and cannot checkpoint-pause or
+        # resume mid-sampling the way the Qwen worker can (SDXL jobs
+        # are short). The queue's pause/thermal paths read this flag
+        # and refuse rather than fake a checkpoint.
+        row=dict(id=identifier,status='running',checkpoint_capable=False,elapsed_base=0,started=time.time(),settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot')))
+        # Establish writable durable metadata before launching any GPU work.
+        write_json(folder/'job.json',row)
+        self.image_current=identifier;self.image_states[identifier]=row
+        LOG.record('info','image','SDXL image generation started (%s)'%model_id,options.get('workspace_id'),identifier)
+        threading.Thread(target=self.finish_sdxl_image,args=(folder,row,adapter,value),daemon=True).start()
+        return row
+
+    def finish_sdxl_image(self,folder,row,adapter,value):
+        # The SDXL hop's completion path: adapter.generate runs here
+        # (its pipeline is already resident; generation is one
+        # synchronous call), the result lands in uploads under a
+        # fresh name, and the completion tail mirrors finish_image
+        # exactly -- media probe, library index, PR #54 auto-audit --
+        # so an SDXL job is indistinguishable downstream from a Qwen
+        # job. An adapter failure fails the job clean with the
+        # adapter's stated reason and releases the image lock.
+        try:
+            from PIL import Image
+            def load_reference(name):
+                with Image.open(asset(name,'image')) as opened:return opened.copy()
+            call=dict(prompt=value['prompt'],negative_prompt=value['negative_prompt'],seed=value['seed'],width=value['width'],height=value['height'])
+            if value.get('steps') is not None:call['steps']=value['steps']
+            if value.get('style') is not None:call['style']=value['style']
+            if value.get('ip_adapter_scale') is not None:call['ip_adapter_scale']=value['ip_adapter_scale']
+            if value['images']:call['reference_image']=load_reference(value['images'][0])
+            if value.get('pose_image'):call['pose_image']=load_reference(value['pose_image'])
+            image=adapter.generate(**call)
+            name=uuid.uuid4().hex+'.png';image.save(uploads_root()/name)
+            row.update(status='completed',image=name)
+        except Exception as exc:
+            row.update(status='failed',message=str(exc))
+        finally:
+            LOG.record('error' if row.get('status')=='failed' else 'info','image','SDXL image generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
+            if row.get('status')=='completed' and row.get('image'):
+                from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
+                from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))
+                threading.Thread(target=self.finish_auto_audit,args=(folder,row,uploads_root()/row['image']),daemon=True).start()
+            row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']);row.pop('phase',None)
             try:write_json(folder/'job.json',row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
