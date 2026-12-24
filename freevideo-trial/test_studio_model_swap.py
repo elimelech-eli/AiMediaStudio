@@ -17,7 +17,7 @@ from studio_models import CATALOG, Models, registry, registry_entry
 from studio_model_swap import (FACEID_LORA, FACEID_WEIGHT,
                                ManagedAdapter, ModelResidency,
                                SdxlAdapter, SwapError, build_prompt,
-                               ip_adapter_target)
+                               faceid_embeds_entry, ip_adapter_target)
 
 
 class FakeAdapter:
@@ -1093,6 +1093,67 @@ def sdxl_residency(adapter):
     return residency
 
 
+class FakeTensor:
+    """Minimal nested-list tensor stand-in for the embeds-entry
+    construction: carries data + dtype, supports .to() and the
+    shape readout the assertions need."""
+
+    def __init__(self, data, dtype=None):
+        self.data = data
+        self.dtype = dtype
+
+    @property
+    def shape(self):
+        dims = []
+        node = self.data
+        while isinstance(node, list):
+            dims.append(len(node))
+            node = node[0] if node else None
+        return tuple(dims)
+
+    def to(self, dtype):
+        return FakeTensor(self.data, dtype)
+
+
+def _zeros_like_data(data):
+    if isinstance(data, list):
+        return [_zeros_like_data(v) for v in data]
+    return 0.0
+
+
+class FakeTorch:
+    """sys.modules stand-in for torch at the tensor boundary: just
+    the operations faceid_embeds_entry and the seeded generator
+    use, over FakeTensor."""
+
+    float32 = 'float32'
+    float16 = 'float16'
+
+    @staticmethod
+    def tensor(data, dtype=None):
+        return FakeTensor(data, dtype)
+
+    @staticmethod
+    def zeros_like(tensor):
+        return FakeTensor(_zeros_like_data(tensor.data), tensor.dtype)
+
+    @staticmethod
+    def cat(tensors, dim=0):
+        assert dim == 0
+        data = []
+        for tensor in tensors:
+            data.extend(tensor.data)
+        return FakeTensor(data, tensors[0].dtype)
+
+    class Generator:
+        def __init__(self, device=None):
+            self.device = device
+
+        def manual_seed(self, seed):
+            self.seed = seed
+            return self
+
+
 class IpAdapterScaleTests(unittest.TestCase):
     def make(self):
         class ScalePipe:
@@ -1111,18 +1172,31 @@ class IpAdapterScaleTests(unittest.TestCase):
         adapter.pipe = ScalePipe()
         adapter.loaded = 'm'
         adapter.ip_loaded = True
+        # The embedder is stubbed at the library boundary: the
+        # generate contract under test is embeds-in, never a picture.
+        adapter._face_embedding = lambda ref: [0.01] * 512
         return adapter
+
+    def generate(self, adapter, **kwargs):
+        import sys
+        from unittest import mock
+        with mock.patch.dict(sys.modules, {'torch': FakeTorch}):
+            return adapter.generate('x', **kwargs)
 
     def test_scale_applied_when_reference_used(self):
         adapter = self.make()
-        adapter.generate('x', reference_image=object(),
-                         ip_adapter_scale=0.8)
+        self.generate(adapter, reference_image=object(),
+                      ip_adapter_scale=0.8)
         self.assertEqual(adapter.pipe.scale, 0.8)
-        self.assertIn('ip_adapter_image', adapter.pipe.kwargs)
+        # Embeds-only contract: the entry rides, the picture does not.
+        self.assertNotIn('ip_adapter_image', adapter.pipe.kwargs)
+        embeds = adapter.pipe.kwargs['ip_adapter_image_embeds']
+        self.assertEqual(len(embeds), 1)
+        self.assertEqual(embeds[0].shape, (2, 1, 512))
 
     def test_no_scale_leaves_pipeline_default(self):
         adapter = self.make()
-        adapter.generate('x', reference_image=object())
+        self.generate(adapter, reference_image=object())
         self.assertIsNone(adapter.pipe.scale)
 
     def test_resident_adapter_accessor(self):
@@ -1135,6 +1209,230 @@ class IpAdapterScaleTests(unittest.TestCase):
         self.assertIsNone(residency.resident_adapter('other'))
         residency.release()
         self.assertIsNone(residency.resident_adapter('m'))
+
+
+class FaceIdEmbedsEntryTests(unittest.TestCase):
+    """The embeds entry the FaceID contract demands: shape
+    (2, 1, 512), unconditional half zeros FIRST (the CFG chunk(2)
+    order), conditional half the reference vector, dtype cast to
+    the pipeline's."""
+
+    def test_entry_shape_order_and_dtype(self):
+        pos = [i / 512.0 for i in range(512)]
+        entry = faceid_embeds_entry(pos, FakeTorch, dtype='float16')
+        self.assertEqual(entry.shape, (2, 1, 512))
+        self.assertEqual(entry.dtype, 'float16')
+        self.assertTrue(all(v == 0.0 for v in entry.data[0][0]))
+        self.assertEqual(entry.data[1][0], pos)
+
+    def test_entry_defaults_to_fp32(self):
+        entry = faceid_embeds_entry([0.5] * 512, FakeTorch)
+        self.assertEqual(entry.dtype, 'float32')
+
+    def test_wrong_length_embedding_fails_clean(self):
+        with self.assertRaisesRegex(SwapError, '512 floats'):
+            faceid_embeds_entry([0.1] * 128, FakeTorch)
+
+
+class FaceIdEmbeddingRouteTests(unittest.TestCase):
+    """_face_embedding's route discipline: in-process InsightFace
+    first, the auditor-venv subprocess on failure, a stated
+    SwapError when both fail or no face is present -- and a cache
+    so a battery's repeated reference embeds once."""
+
+    def make(self, tmp, inprocess, subprocess_route):
+        ref = Path(tmp) / 'ref.png'
+        ref.write_bytes(b'fake-png-bytes')
+        adapter = SdxlAdapter()
+        adapter._embedding_inprocess = inprocess
+        adapter._embedding_subprocess = subprocess_route
+        return adapter, str(ref)
+
+    def test_inprocess_route_wins(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter, ref = self.make(
+                tmp,
+                lambda p: [0.03] * 512,
+                lambda p: calls.append(p) or [0.04] * 512)
+            self.assertEqual(adapter._face_embedding(ref),
+                             [0.03] * 512)
+            self.assertEqual(calls, [])  # fallback never invoked
+
+    def test_inprocess_failure_falls_back_to_subprocess(self):
+        calls = []
+        def broken(p):
+            raise RuntimeError('insightface not importable here')
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter, ref = self.make(
+                tmp, broken,
+                lambda p: calls.append(p) or [0.04] * 512)
+            self.assertEqual(adapter._face_embedding(ref),
+                             [0.04] * 512)
+            self.assertEqual(len(calls), 1)
+
+    def test_both_routes_failing_is_a_stated_swap_error(self):
+        def broken(p):
+            raise RuntimeError('nope')
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter, ref = self.make(tmp, broken, broken)
+            with self.assertRaisesRegex(SwapError,
+                                        'FaceID embedding failed'):
+                adapter._face_embedding(ref)
+
+    def test_no_face_is_a_stated_swap_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter, ref = self.make(tmp, lambda p: None,
+                                     lambda p: [0.0] * 512)
+            with self.assertRaisesRegex(SwapError, 'no face found'):
+                adapter._face_embedding(ref)
+
+    def test_embedding_is_cached_per_reference(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter, ref = self.make(
+                tmp,
+                lambda p: calls.append(p) or [0.05] * 512,
+                lambda p: [0.06] * 512)
+            adapter._face_embedding(ref)
+            adapter._face_embedding(ref)
+            self.assertEqual(len(calls), 1)
+
+
+class _VariantPipeBase:
+    """Weight-boundary stand-in for a diffusers pipeline class:
+    construction returns a fresh recording instance per build."""
+
+    def __init__(self):
+        self.kwargs = None
+        self.ip_calls = []
+        self.dtype = 'float16'
+        self.text_encoder = SimpleNamespace(to=lambda *a, **k: None)
+        self.text_encoder_2 = SimpleNamespace(to=lambda *a, **k: None)
+
+    @classmethod
+    def from_single_file(cls, path, **kwargs):
+        return cls()
+
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        return cls()
+
+    def enable_model_cpu_offload(self):
+        pass
+
+    def load_ip_adapter(self, *args, **kwargs):
+        self.ip_calls.append((args, kwargs))
+
+    def load_lora_weights(self, *args, **kwargs):
+        pass
+
+    def set_ip_adapter_scale(self, scale):
+        self.scale = scale
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        return SimpleNamespace(images=['img'])
+
+
+class _PlainPipe(_VariantPipeBase):
+    pass
+
+
+class _ControlNetPipe(_VariantPipeBase):
+    pass
+
+
+class SdxlVariantSelectionTests(unittest.TestCase):
+    """Real SdxlAdapter.load()/generate() with fake torch/diffusers
+    at the import boundary and recording pipe classes at the weight
+    boundary: the pipeline VARIANT follows the job shape -- plain
+    for reference-only (the ControlNet class would demand an
+    `image` the job does not have), ControlNet for pose jobs, one
+    resident at a time, FaceID re-attached per build, embeds-only
+    on the reference path."""
+
+    def setUp(self):
+        import sys
+        from unittest import mock
+        self.mock = mock
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        tmp = Path(self.temp.name)
+        self.checkpoint = tmp / 'ckpt.safetensors'
+        self.checkpoint.write_bytes(b'x')
+        faceid = tmp / 'faceid'
+        faceid.mkdir()
+        (faceid / FACEID_WEIGHT).write_bytes(b'x')
+        (faceid / FACEID_LORA).write_bytes(b'x')
+        self.cn_dir = tmp / 'controlnet'
+        self.cn_dir.mkdir()
+        fake_diffusers = SimpleNamespace(
+            StableDiffusionXLPipeline=_PlainPipe,
+            StableDiffusionXLControlNetPipeline=_ControlNetPipe,
+            ControlNetModel=type(
+                'FakeControlNet', (),
+                {'from_pretrained': classmethod(
+                    lambda cls, p, **k: SimpleNamespace())}))
+        self.modules = {'torch': FakeTorch, 'diffusers': fake_diffusers}
+        self.faceid = faceid
+
+    def load_adapter(self, with_controlnet=True):
+        import sys
+        components = {'ip-adapter-faceid':
+                      str(self.faceid / FACEID_WEIGHT)}
+        if with_controlnet:
+            components['controlnet-openpose'] = str(self.cn_dir)
+        entry = {'paths': [str(self.checkpoint)], 'loader': {},
+                 'components': components}
+        adapter = SdxlAdapter()
+        adapter._face_embedding = lambda ref: [0.02] * 512
+        with self.mock.patch.dict(sys.modules, self.modules):
+            adapter.load('image-sdxl-realvis', entry)
+        return adapter
+
+    def generate(self, adapter, **kwargs):
+        import sys
+        with self.mock.patch.dict(sys.modules, self.modules):
+            return adapter.generate('a portrait', **kwargs)
+
+    def test_reference_only_job_runs_the_plain_variant(self):
+        adapter = self.load_adapter()
+        # Load preserves the historical initial variant...
+        self.assertIsInstance(adapter.pipe, _ControlNetPipe)
+        self.assertEqual(adapter.pipe_variant, 'controlnet')
+        # ...but a reference-only job switches to plain: the
+        # ControlNet class REQUIRES a conditioning image.
+        self.generate(adapter, reference_image='ref.png')
+        self.assertIsInstance(adapter.pipe, _PlainPipe)
+        self.assertEqual(adapter.pipe_variant, 'plain')
+        self.assertEqual(adapter.variant_switches, ['plain'])
+        kwargs = adapter.pipe.kwargs
+        self.assertNotIn('image', kwargs)
+        self.assertNotIn('ip_adapter_image', kwargs)
+        embeds = kwargs['ip_adapter_image_embeds']
+        self.assertEqual(len(embeds), 1)
+        self.assertEqual(embeds[0].shape, (2, 1, 512))
+        # FaceID was re-attached to the rebuilt variant.
+        self.assertEqual(len(adapter.pipe.ip_calls), 1)
+
+    def test_pose_job_runs_the_controlnet_variant(self):
+        adapter = self.load_adapter()
+        self.generate(adapter, reference_image='ref.png')
+        self.assertIsInstance(adapter.pipe, _PlainPipe)
+        self.generate(adapter, pose_image='pose.png')
+        self.assertIsInstance(adapter.pipe, _ControlNetPipe)
+        self.assertEqual(adapter.pipe_variant, 'controlnet')
+        self.assertEqual(adapter.pipe.kwargs['image'], 'pose.png')
+        self.assertEqual(adapter.variant_switches,
+                         ['plain', 'controlnet'])
+
+    def test_pose_without_controlnet_installed_fails_clean(self):
+        adapter = self.load_adapter(with_controlnet=False)
+        self.assertIsInstance(adapter.pipe, _PlainPipe)
+        with self.assertRaisesRegex(SwapError,
+                                    'OpenPose ControlNet'):
+            self.generate(adapter, pose_image='pose.png')
 
 
 class SdxlLastHopTests(unittest.TestCase):
