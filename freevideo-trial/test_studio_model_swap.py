@@ -952,5 +952,316 @@ class QueueWanWiringTests(unittest.TestCase):
         self.assertEqual(self.job(row)['status'], 'running')
 
 
+# --- Last hop (2026-12-24): start_image actually generating
+# through the resident SDXL adapter. The defect this PR fixes:
+# PR 1/#58 wired residency and path resolution up to dispatch, but
+# studio.start_image routed EVERY image job to the Qwen Service --
+# an SDXL job loaded its pipeline, then generated with Qwen anyway.
+# These tests cover the hop ITSELF: a model_id SDXL job driven
+# through the real start_image (and, at the end, through the real
+# JobQueue tick) produces a completed job whose image came from the
+# ADAPTER, while Qwen jobs keep the Service path exactly. The heavy
+# boundaries are the house-pattern ones: the adapter's pipeline is
+# a fake at the residency boundary, the Qwen Service is a Mock --
+# start_image, residency, queue dispatch and the completion tail
+# are the real production code.
+import time as _time
+
+
+class FakeSdxlAdapter:
+    """Residency-boundary stand-in for SdxlAdapter: load/ready are
+    bookkeeping; generate records its call and returns a distinctive
+    image (magenta, 16x12) no Qwen output could be mistaken for."""
+
+    COLOR = (255, 0, 255)
+    SIZE = (16, 12)
+
+    def __init__(self, fail=None):
+        self.loaded = None
+        self.calls = []
+        self.fail = fail
+
+    def load(self, model_id, entry):
+        self.loaded = model_id
+
+    def unload(self, model_id):
+        if self.loaded == model_id:
+            self.loaded = None
+
+    def ready(self, model_id):
+        return self.loaded == model_id
+
+    def generate(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.fail:
+            raise SwapError(self.fail)
+        from PIL import Image
+        return Image.new('RGB', self.SIZE, self.COLOR)
+
+
+def sdxl_residency(adapter):
+    residency = ModelResidency(
+        adapters={'sdxl-diffusers': adapter},
+        probe=lambda: 1 << 20)
+    residency.ensure('image-sdxl-realvis',
+                     registry_entry('image-sdxl-realvis'))
+    return residency
+
+
+class IpAdapterScaleTests(unittest.TestCase):
+    def make(self):
+        class ScalePipe:
+            def __init__(self):
+                self.kwargs = None
+                self.scale = None
+
+            def set_ip_adapter_scale(self, scale):
+                self.scale = scale
+
+            def __call__(self, **kwargs):
+                self.kwargs = kwargs
+                return SimpleNamespace(images=['img'])
+
+        adapter = SdxlAdapter()
+        adapter.pipe = ScalePipe()
+        adapter.loaded = 'm'
+        adapter.ip_loaded = True
+        return adapter
+
+    def test_scale_applied_when_reference_used(self):
+        adapter = self.make()
+        adapter.generate('x', reference_image=object(),
+                         ip_adapter_scale=0.8)
+        self.assertEqual(adapter.pipe.scale, 0.8)
+        self.assertIn('ip_adapter_image', adapter.pipe.kwargs)
+
+    def test_no_scale_leaves_pipeline_default(self):
+        adapter = self.make()
+        adapter.generate('x', reference_image=object())
+        self.assertIsNone(adapter.pipe.scale)
+
+    def test_resident_adapter_accessor(self):
+        fake = FakeAdapter()
+        residency = ModelResidency(
+            adapters={'fake': fake}, probe=lambda: 1 << 20)
+        self.assertIsNone(residency.resident_adapter('m'))
+        residency.ensure('m', entry())
+        self.assertIs(residency.resident_adapter('m'), fake)
+        self.assertIsNone(residency.resident_adapter('other'))
+        residency.release()
+        self.assertIsNone(residency.resident_adapter('m'))
+
+
+class SdxlLastHopTests(unittest.TestCase):
+    """Real studio.Studio.start_image against patched roots (the
+    test_studio.py pattern), a real ModelResidency holding a fake
+    SDXL adapter, and a booby-trapped Qwen Service."""
+
+    def setUp(self):
+        import studio
+        from unittest.mock import patch
+        self.studio = studio
+        self.patch = patch
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.patches = [
+            patch.object(studio, 'UPLOADS', root / 'uploads'),
+            patch.object(studio, 'JOBS', root / 'jobs'),
+            patch.object(studio, 'IMAGE_JOBS', root / 'image-jobs'),
+            patch.object(studio, 'VOICE_DATA', root / 'voices')]
+        for p in self.patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in self.patches])
+        studio.UPLOADS.mkdir(parents=True)
+        studio.JOBS.mkdir(parents=True)
+        self.app = studio.Studio()
+        self.adapter = FakeSdxlAdapter()
+        self.app.swap_residency = sdxl_residency(self.adapter)
+
+    def wait_done(self):
+        for _ in range(500):
+            if not self.app.image_current:
+                return
+            _time.sleep(0.01)
+        self.fail('image job never finished (lock still held)')
+
+    def saved(self, row):
+        return json.loads(
+            (self.studio.IMAGE_JOBS / row['id'] / 'job.json')
+            .read_text(encoding='utf-8'))
+
+    def write_anchor(self, name='anchor.png', size=(20, 10)):
+        from PIL import Image
+        Image.new('RGB', size, (0, 0, 255)).save(
+            self.studio.UPLOADS / name)
+        return name
+
+    def test_sdxl_job_generates_through_adapter_not_qwen(self):
+        self.write_anchor()
+        with self.patch(
+                'freevideo_engine.image_gen.service.Service',
+                side_effect=AssertionError('Qwen Service constructed')
+        ) as service:
+            row = self.app.start_image(dict(
+                prompt='A portrait', negative_prompt='blurry',
+                model_id='image-sdxl-realvis', images=['anchor.png'],
+                seed=424242, width=832, height=1216,
+                ip_adapter_scale=0.8))
+            self.wait_done()
+        service.assert_not_called()
+        self.assertIsNone(self.app.image_service)
+        saved = self.saved(row)
+        self.assertEqual(saved['status'], 'completed',
+                         saved.get('message'))
+        self.assertEqual(saved['settings']['model_id'],
+                         'image-sdxl-realvis')
+        self.assertFalse(saved['checkpoint_capable'])
+        # The job's image IS the adapter's distinctive output.
+        from PIL import Image
+        with Image.open(self.studio.UPLOADS / saved['image']) as im:
+            self.assertEqual(im.size, FakeSdxlAdapter.SIZE)
+            self.assertEqual(im.convert('RGB').getpixel((0, 0)),
+                             FakeSdxlAdapter.COLOR)
+        # The adapter got the job's fields, reference resolved from
+        # its asset id to the actual image, scale passed through.
+        self.assertEqual(len(self.adapter.calls), 1)
+        call = self.adapter.calls[0]
+        self.assertEqual(call['prompt'], 'A portrait')
+        self.assertEqual(call['negative_prompt'], 'blurry')
+        self.assertEqual(call['seed'], 424242)
+        self.assertEqual((call['width'], call['height']), (832, 1216))
+        self.assertEqual(call['ip_adapter_scale'], 0.8)
+        self.assertEqual(call['reference_image'].size, (20, 10))
+
+    def test_adapter_failure_fails_clean_and_releases_lock(self):
+        self.adapter.fail = 'FaceID weights are not installed (fake)'
+        row = self.app.start_image(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=1))
+        self.wait_done()
+        saved = self.saved(row)
+        self.assertEqual(saved['status'], 'failed')
+        self.assertIn('FaceID weights are not installed',
+                      saved['message'])
+        self.assertIsNone(self.app.image_current)
+        # The lock is truly released: a follow-up job runs.
+        self.adapter.fail = None
+        row2 = self.app.start_image(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=2))
+        self.wait_done()
+        self.assertEqual(self.saved(row2)['status'], 'completed')
+
+    def test_sdxl_model_id_without_residency_fails_named(self):
+        self.app.swap_residency = None
+        with self.assertRaisesRegex(ValueError, 'not resident'):
+            self.app.start_image(dict(
+                prompt='A portrait', model_id='image-sdxl-realvis',
+                images=[], seed=1))
+        self.assertFalse(list(self.studio.IMAGE_JOBS.glob('*/job.json')))
+
+    def qwen_service(self):
+        from unittest.mock import Mock
+        produced = self.studio.UPLOADS / 'freevideo-image'
+        produced.mkdir(exist_ok=True)
+        (produced / 'result.png').write_bytes(b'qwen image')
+        service = Mock()
+        service.start.return_value = {'job': 'private-key'}
+        service.status.return_value = {
+            'phase': 'complete', 'file': 'freevideo-image/result.png',
+            'seconds': 1}
+        self.app.image_info = Mock(return_value={'ready': True})
+        self.app.image_service = service
+        return service
+
+    def test_no_model_id_still_routes_to_qwen_service(self):
+        service = self.qwen_service()
+        row = self.app.start_image(dict(
+            prompt='A green teapot', images=[], width=768,
+            height=768, seed=None))
+        self.wait_done()
+        self.assertEqual(self.saved(row)['status'], 'completed')
+        self.assertEqual(service.start.call_count, 1)
+        value = service.start.call_args.args[1]
+        self.assertNotIn('model_id', value)
+        self.assertFalse(self.adapter.calls)
+
+    def test_non_sdxl_model_id_still_routes_to_qwen_service(self):
+        service = self.qwen_service()
+        row = self.app.start_image(dict(
+            prompt='A green teapot', model_id='image-qwen', images=[],
+            width=768, height=768, seed=None))
+        self.wait_done()
+        self.assertEqual(self.saved(row)['status'], 'completed')
+        self.assertEqual(service.start.call_count, 1)
+        self.assertFalse(self.adapter.calls)
+
+
+class SdxlQueueHopTests(unittest.TestCase):
+    """End to end through the real JobQueue: enqueue an SDXL image
+    job, tick, and the completed job's image is the resident
+    adapter's output -- the queue's residency is the very instance
+    start_image generated through."""
+
+    def setUp(self):
+        import studio
+        from unittest.mock import patch
+        from workspace_store import WorkspaceStore
+        from studio_queue import JobQueue
+        self.studio = studio
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = WorkspaceStore(Path(self.temp.name) / 'root')
+        self.w = self.store.create('SDXL hop test')['id']
+        folder = self.store.folder(self.w)
+        self.app = studio.Studio(folder)
+        self.adapter = FakeSdxlAdapter()
+        hub = SimpleNamespace(
+            store=self.store, gate=threading.RLock(), reserved=False,
+            instances={}, busy=lambda **kw: False)
+        hub.studio = lambda w: self.app
+        self.queue = JobQueue(hub)
+        self.queue.available_gpu = lambda row: True
+        self.queue.residency = ModelResidency(
+            adapters={'sdxl-diffusers': self.adapter},
+            probe=lambda: 1 << 20)
+        from PIL import Image
+        (folder / 'uploads').mkdir(parents=True, exist_ok=True)
+        Image.new('RGB', (20, 10), (0, 0, 255)).save(
+            folder / 'uploads' / 'anchor.png')
+        self.folder = folder
+
+    def test_queue_dispatched_sdxl_job_completes_via_adapter(self):
+        row = self.queue.enqueue(self.w, 'image', dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=['anchor.png'], seed=424242))
+        self.queue.tick()
+        for _ in range(500):
+            if not self.app.image_current:
+                break
+            _time.sleep(0.01)
+        self.assertIsNone(self.app.image_current)
+        saved = json.loads(
+            (self.folder / 'image-jobs' / row['id'] / 'job.json')
+            .read_text(encoding='utf-8'))
+        self.assertEqual(saved['status'], 'completed',
+                         saved.get('message'))
+        self.assertEqual(saved['settings']['model_id'],
+                         'image-sdxl-realvis')
+        self.assertFalse(saved['checkpoint_capable'])
+        from PIL import Image
+        with Image.open(self.folder / 'uploads' / saved['image']) as im:
+            self.assertEqual(im.size, FakeSdxlAdapter.SIZE)
+            self.assertEqual(im.convert('RGB').getpixel((0, 0)),
+                             FakeSdxlAdapter.COLOR)
+        self.assertEqual(len(self.adapter.calls), 1)
+        self.assertIsNone(self.app.image_service)
+        self.queue.tick()
+        job = next(j for j in self.queue.doc['jobs']
+                   if j['id'] == row['id'])
+        self.assertEqual(job['status'], 'completed')
+
+
 if __name__ == '__main__':
     unittest.main()

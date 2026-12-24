@@ -263,7 +263,8 @@ class SdxlAdapter:
 
     def generate(self, prompt, negative_prompt='', style=None,
                  reference_image=None, pose_image=None, steps=25,
-                 seed=None, width=1024, height=1024):
+                 seed=None, width=1024, height=1024,
+                 ip_adapter_scale=None):
         """One SDXL generation through the resident pipeline.
 
         reference_image -> IP-Adapter FaceID identity (the adapter
@@ -278,6 +279,12 @@ class SdxlAdapter:
         style is the caller's own choice and gets NO entry prefix.
         The entry's loader clip_skip (Pony requires 2) is forwarded
         to the pipeline call.
+
+        ip_adapter_scale is the job-level FaceID strength knob
+        (settings.ip_adapter_scale, Pluggable Models last-hop PR):
+        when a reference image is used and a scale is given, it is
+        applied via pipe.set_ip_adapter_scale before the call; when
+        absent, the pipeline's own default stands untouched.
         """
         if not self.ready(self.loaded):
             raise SwapError('SDXL generate called with no resident '
@@ -297,6 +304,9 @@ class SdxlAdapter:
                 raise SwapError('reference image supplied but the '
                                 'IP-Adapter FaceID weights are not '
                                 'installed for this checkpoint')
+            if ip_adapter_scale is not None:
+                self.pipe.set_ip_adapter_scale(
+                    float(ip_adapter_scale))
             kwargs['ip_adapter_image'] = reference_image
         if pose_image is not None:
             if not self.controlnet_loaded:
@@ -549,6 +559,19 @@ class ModelResidency:
         self._resident_adapter = entry.get('adapter')
         return {'model_id': model_id, 'swapped': True,
                 'free_vram_mib': free}
+
+    def resident_adapter(self, model_id):
+        """The adapter holding model_id, or None when model_id is
+        not the verified resident model. The generation hop
+        (studio.start_image's SDXL branch) goes through here so it
+        can only ever reach the pipeline ensure() verified -- never
+        a second load, never a stale adapter."""
+        if self.resident != model_id:
+            return None
+        adapter = self.adapters.get(self._resident_adapter)
+        if adapter is None or not adapter.ready(model_id):
+            return None
+        return adapter
 
     def release(self):
         if self.resident is not None:

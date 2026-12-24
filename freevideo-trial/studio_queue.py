@@ -250,6 +250,12 @@ class JobQueue:
     if not self.available_gpu(row):row['message']='Waiting for GPU resources';return
     swap_error=self._ensure_model(row)
     if swap_error:raise ValueError(swap_error)
+    if row['engine']=='image':
+     # Last-hop wiring (Pluggable Models): start_image's SDXL branch
+     # generates through THIS residency -- the same instance
+     # _ensure_model just verified -- never a second load. Set fresh
+     # on every image dispatch (None for non-model jobs).
+     st.swap_residency=self.residency
     self.hub.reserved=True;row.update(status='running',started=time.time());row.pop('message',None);self.save()
     if row['engine']=='training':self.training.start(row,dict(row['settings']),self.file(row))
     else:{'video':st.start,'image':st.start_image,'voice':st.voice.start}[row['engine']](dict(row['settings']))
