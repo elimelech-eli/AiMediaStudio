@@ -2,6 +2,7 @@
 import hashlib,json,os,shutil,threading,time,urllib.request,urllib.parse
 from pathlib import Path
 from workspace_store import atomic,digest,contained
+import studio_downloads
 ROOT=Path(__file__).resolve().parent;PROJECT=ROOT.parent
 CATALOG={
  'sfx-audioldm2':dict(engine='sound-effects',name='AudioLDM 2 · local sound effects',repo='cvssp/audioldm2',revision='c8e7e189d324425c05c4c2f81214041ef4107983',license='CC-BY-NC-SA-4.0',gpu_mib=4500),
@@ -175,7 +176,48 @@ class Models:
   if status.exists():
    self.download=json.loads(status.read_text(encoding='utf-8'))
    if self.download.get('state')=='downloading':self.download['state']='complete' if self.download.get('id') in self.state['installed'] else 'interrupted'
+  self._sync_downloads()
+ _download=None
+ @property
+ def download(self):
+  # Downloads PR: every read syncs from the worker's status file
+  # first, so surfaces that poll models.download (settings, hub
+  # busy/pins) see the detached worker's truth, not a stale snapshot.
+  self._sync_downloads()
+  return self._download
+ @download.setter
+ def download(self,value):self._download=value
+ def _download_busy(self):
+  """A download is in flight when the optional/import thread runs
+  (in-process paths) or the detached worker reports an active
+  download under a live heartbeat (Downloads PR)."""
+  if self.worker and self.worker.is_alive():return True
+  return studio_downloads.downloads_active(self.root)
+ def _sync_downloads(self):
+  """Downloads PR: truth about downloads lives in the worker's
+  status file (download-worker-state.json), judged by download id +
+  the installed flag -- never by the legacy aggregate state, which
+  read 'complete' from a previous download while idle. Syncing
+  adopts worker-finalized installs from registry.json into memory
+  and mirrors the latest download row for the settings surfaces."""
+  with self.lock:
+   try:disk=json.loads(self.path.read_text(encoding='utf-8'))
+   except (OSError,ValueError):disk=None
+   if isinstance(disk,dict):
+    for id,record in (disk.get('installed') or {}).items():
+     if id not in self.state['installed']:self.state['installed'][id]=record
+   latest=studio_downloads.latest_download(self.root)
+   if latest:
+    row=dict(latest)
+    if row.get('state') in studio_downloads.ACTIVE_STATES and not studio_downloads.worker_alive(self.root):
+     row['state']='complete' if row.get('id') in self.state['installed'] else 'interrupted'
+    current=self.__dict__.get('_download')
+    # Mirror the worker row unless an in-process download (local
+    # import / optional component) is the newer story.
+    if current is None or current.get('download_id')==row.get('download_id') or not (self.worker and self.worker.is_alive()) and (row.get('finished') or row.get('started') or 0)>=(current.get('started') or 0):
+     self._download=row
  def info(self):
+  self._sync_downloads()
   return dict(image_optional=self.image_optional(),image_te=self.image_te(),image_dit=self.image_dit(),catalog=[dict(id=id,**{**{k:v for k,v in registry_entry(id,entry).items() if k!='id'},**entry},installed=id in self.state['installed'],available=(id in self.state['installed'] and self.state['installed'][id].get('verified',False) and Path(self.state['installed'][id]['path']).exists() and (not entry.get('projector') or (Path(self.state['installed'][id]['path']).parent/entry['projector']).is_file())),selected=self.state['selected'].get(entry['engine'])==id) for id,entry in CATALOG.items()],selected=self.state['selected'],download=dict(self.download) if self.download else None,verification=self.verification,free_disk_bytes=shutil.disk_usage(self.root).free,storage=str(self.root))
  def selected(self,engine):
   id=self.state['selected'][engine];record=self.state['installed'][id]
@@ -222,7 +264,7 @@ class Models:
   return reg
  def select(self,id):
   with self.lock:
-   if self.busy() or (self.worker and self.worker.is_alive()) or self.download and self.download['state']=='downloading':raise ValueError('Wait for active jobs/downloads before switching models')
+   if self.busy() or self._download_busy() or self.download and self.download['state']=='downloading':raise ValueError('Wait for active jobs/downloads before switching models')
    if id not in CATALOG or id not in self.state['installed']:raise ValueError('Install and verify this compatible model first')
    if not Path(self.state['installed'][id]['path']).exists():raise ValueError('Installed model path is missing')
    if not self.state['installed'][id].get('verified'):self.verify_recovered(id)
@@ -259,16 +301,31 @@ class Models:
  def install(self,plan,source=None,cleanup_source=False,workspace=None):
   # Source is an app-owned upload containing an exact official GGUF; public API never accepts filesystem paths.
   with self.lock:
-   if self.busy() or (self.worker and self.worker.is_alive()) or self.download and self.download['state']=='downloading':raise ValueError('Wait for the active job/download')
    id=plan['id']
    entry=CATALOG.get(id)
    if entry and entry.get('unsupported'):raise ValueError(entry['unsupported'])
    if source and len(plan['files'])!=1:raise ValueError('This model requires multiple files; use the verified download')
    if id in self.state['installed']:raise ValueError('Model is already installed; its active copy is never overwritten')
    if shutil.disk_usage(self.root).free<plan['bytes']+128*1024**2:raise ValueError('Not enough storage for this model')
-   self.cancel.clear();self.download=dict(id=id,state='downloading',done=0,total=plan['bytes'],started=time.time(),workspace=workspace)
-   atomic(self.root/'download-plan.json',plan);atomic(self.root/'download-state.json',self.download)
-   self.worker=threading.Thread(target=self._install,args=(plan,source,cleanup_source),daemon=True);self.worker.start();return self.download
+   if source:
+    # Local import only: an app-owned upload, copied + verified in
+    # this process (no network). Unchanged pre-PR behavior.
+    if self.busy() or self._download_busy() or self.download and self.download['state']=='downloading':raise ValueError('Wait for the active job/download')
+    self.cancel.clear();self.download=dict(id=id,state='downloading',done=0,total=plan['bytes'],started=time.time(),workspace=workspace)
+    atomic(self.root/'download-plan.json',plan);atomic(self.root/'download-state.json',self.download)
+    self.worker=threading.Thread(target=self._install,args=(plan,source,cleanup_source),daemon=True);self.worker.start();return self.download
+   # Network download (Downloads PR): enqueue the verified manifest
+   # for the DETACHED worker and return immediately -- no download
+   # I/O happens in the backend process, a backend restart cannot
+   # kill the download, and generation jobs are never blocked by it.
+   # If the worker is not installed this fails loudly with the
+   # remedy; there is deliberately no in-process fallback.
+   if not studio_downloads.worker_script().is_file():
+    raise ValueError('Download worker is not installed (%s is missing) -- run Update-Studio.ps1 / the Studio installer first; downloads are never run inside the Studio process' % studio_downloads.worker_script())
+   manifest=dict(plan);manifest['file']=entry.get('file') if entry else None;manifest['engine']=entry['engine'] if entry else None
+   row=studio_downloads.enqueue(self.root,manifest,workspace=workspace)
+   studio_downloads.ensure_worker(self.root)
+   self.download=dict(row);return dict(row)
  def _install(self,plan,source,cleanup_source=False):
   id=plan['id'];stage=self.root/(id+'.partial');stage.mkdir(exist_ok=True)
   try:
@@ -293,11 +350,18 @@ class Models:
   except InterruptedError:self.download['state']='cancelled'
   except Exception as exc:self.download.update(state='failed',error=str(exc))
   finally:atomic(self.root/'download-state.json',self.download)
- def cancel_download(self):self.cancel.set();return {'ok':True}
+ def cancel_download(self):
+  self.cancel.set()
+  # Downloads PR: a worker download is cancelled via its signal
+  # file; the worker stops between chunks and KEEPS the partial, so
+  # a later download of the same model resumes where this stopped.
+  studio_downloads.request_cancel(self.root)
+  return {'ok':True}
 
  def clear_partial(self):
   with self.lock:
-   if not self.download or (self.worker and self.worker.is_alive()) or self.download['state']=='downloading':raise ValueError('No inactive model download to clean')
+   self._sync_downloads()
+   if not self.download or self._download_busy() or self.download['state']=='downloading':raise ValueError('No inactive model download to clean')
    id=self.download['id']
    if id.startswith('image-optional:'):
     row=self._optional_row(id.split(':',1)[1]);partial=self._optional_target(row).with_suffix('.partial')
@@ -369,7 +433,7 @@ class Models:
  def set_image_te(self,mode):
   with self.lock:
    if mode not in ('stock','heretic'):raise ValueError('Text encoder must be stock or heretic')
-   if self.busy() or (self.worker and self.worker.is_alive()):raise ValueError('Wait for active jobs/downloads before switching the text encoder')
+   if self.busy() or self._download_busy():raise ValueError('Wait for active jobs/downloads before switching the text encoder')
    if mode=='heretic':
     row=next((r for r in self.image_optional() if r['component']=='text_encoder'),None)
     if not row or not row['installed']:raise ValueError('Download the Heretic text encoder first (Settings → Images)')
@@ -383,7 +447,7 @@ class Models:
  def set_image_dit(self,mode):
   with self.lock:
    if mode not in ('turbo','base'):raise ValueError('DiT must be turbo or base')
-   if self.busy() or (self.worker and self.worker.is_alive()):raise ValueError('Wait for active jobs/downloads before switching the DiT')
+   if self.busy() or self._download_busy():raise ValueError('Wait for active jobs/downloads before switching the DiT')
    if mode=='base':
     row=next((r for r in self.image_optional() if r['id']=='image-dit-base'),None)
     if not row or not row['installed']:raise ValueError('Download the base DiT first (Settings → Images)')
@@ -393,7 +457,7 @@ class Models:
    return self.info()
  def download_optional(self,id):
   with self.lock:
-   if self.busy() or (self.worker and self.worker.is_alive()) or self.download and self.download['state']=='downloading':raise ValueError('Wait for the active job/download')
+   if self.busy() or self._download_busy() or self.download and self.download['state']=='downloading':raise ValueError('Wait for the active job/download')
    row=self._optional_row(id)
    if not row.get('sha256'):raise ValueError('Optional model has no pinned SHA256; refusing to download unverified weights')
    target=self._optional_target(row)

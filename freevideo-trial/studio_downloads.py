@@ -1,0 +1,320 @@
+"""Detached, agent-free model download worker (Downloads PR, 2026-12-24).
+
+Eli's law (STUDIO_RULES.md, 2026-12-24): model downloads -- especially
+multi-GB ones -- must not compromise running Studio work and must
+consume NO agent usage beyond firing the installing script. So the
+download itself no longer runs in the backend process (the pre-PR
+design ran it on a daemon thread inside studio.py, where a backend
+restart/deploy killed it mid-file and its state file lied about the
+corpse). Instead:
+
+- The backend (studio_models.Models.install) only ENQUEUES a manifest
+  (the verified plan() output: pinned files with sizes + sha256) into
+  download-queue.json and spawns this worker DETACHED, then returns.
+  No download I/O ever happens in the backend process.
+- The worker (studio_download_worker.py, this module's run_worker)
+  is a standalone process: it survives backend restarts, deploys and
+  SSH session deaths, and can equally be started by hand or by a
+  Windows scheduled task with the same CLI. It processes the queue
+  one model at a time, in request order.
+- Downloads resume: each file lands in the same <id>.partial staging
+  folder the old in-process path used, via HTTP Range against the
+  persistent partial -- a killed/restarted worker resumes at the byte
+  offset, never from zero (a server that answers 200 to a Range
+  request is the one honest exception: that file restarts, stated in
+  the status error trail). Every file is verified (size + sha256, or
+  the git blob hash when the pin carries no sha256 -- the exact
+  semantics plan()/_install always used) BEFORE finalize; finalize
+  is atomic (verified-model.json into the staging folder, then one
+  os.replace into place, then and only then the installed record is
+  written to registry.json).
+- Truth lives in download-worker-state.json: per download -- id
+  (model), download_id, state queued/downloading/verifying/complete/
+  failed/cancelled, bytes done/total, current file, error. The
+  backend reads THAT (keyed by download id + the installed flag),
+  never a stale aggregate. Status reads tolerate a missing or
+  half-written file.
+- Coexistence: the worker never touches the GPU, drops its own
+  priority below normal, and throttles to a bandwidth cap --
+  download-settings.json 'bandwidth_cap_bps' in the models root,
+  default DEFAULT_BANDWIDTH_CAP_BPS (20 MiB/s, sized for multi-GB
+  pulls sharing the machine); 0 disables the cap.
+"""
+import hashlib,json,os,sys,time,urllib.request,uuid
+from pathlib import Path
+from workspace_store import atomic,contained
+
+QUEUE_FILE='download-queue.json'
+STATUS_FILE='download-worker-state.json'
+CANCEL_FILE='download-cancel.json'
+SETTINGS_FILE='download-settings.json'
+LOG_FILE='download-worker.log'
+DEFAULT_BANDWIDTH_CAP_BPS=20*1024*1024
+CHUNK=256*1024
+HEARTBEAT_STALE_SECONDS=60
+ACTIVE_STATES=('queued','downloading','verifying')
+
+def _read_json(path):
+ try:return json.loads(Path(path).read_text(encoding='utf-8'))
+ except (OSError,ValueError):return None
+
+def read_status(root):
+ """Tolerant status read: missing/corrupt/half-written -> None."""
+ data=_read_json(Path(root)/STATUS_FILE)
+ return data if isinstance(data,dict) else None
+
+def read_queue(root):
+ data=_read_json(Path(root)/QUEUE_FILE)
+ return data if isinstance(data,list) else []
+
+def bandwidth_cap_bps(root):
+ """Settings value with a sane default; env wins for one-off runs."""
+ env=os.environ.get('STUDIO_DOWNLOAD_CAP_BPS')
+ if env:
+  try:return max(0,int(env))
+  except ValueError:pass
+ data=_read_json(Path(root)/SETTINGS_FILE)
+ if isinstance(data,dict) and isinstance(data.get('bandwidth_cap_bps'),int):
+  return max(0,data['bandwidth_cap_bps'])
+ return DEFAULT_BANDWIDTH_CAP_BPS
+
+def worker_script():
+ return Path(__file__).resolve().parent/'studio_download_worker.py'
+
+def worker_alive(root):
+ status=read_status(root)
+ if not status:return False
+ worker=status.get('worker') or {}
+ return worker.get('state')=='running' and time.time()-float(worker.get('heartbeat') or 0)<HEARTBEAT_STALE_SECONDS
+
+def downloads_active(root):
+ """True while any download is in flight under a live worker."""
+ if not worker_alive(root):return False
+ status=read_status(root) or {}
+ return any(d.get('state') in ACTIVE_STATES for d in status.get('downloads') or [])
+
+def latest_download(root):
+ status=read_status(root)
+ rows=(status or {}).get('downloads') or []
+ return rows[-1] if rows else None
+
+def enqueue(root,plan,workspace=None):
+ """Append a manifest to the queue (deduped per model while one is
+ active/queued) and seed its status row. Returns the download row.
+ Pure file I/O -- no network, no worker spawn (the caller spawns)."""
+ root=Path(root);root.mkdir(parents=True,exist_ok=True)
+ queue=read_queue(root)
+ status=read_status(root) or {'version':1,'worker':{},'downloads':[]}
+ for row in status.get('downloads') or []:
+  if row.get('id')==plan['id'] and row.get('state') in ACTIVE_STATES:
+   return row
+ download_id=uuid.uuid4().hex
+ row=dict(download_id=download_id,id=plan['id'],state='queued',done=0,
+          total=plan['bytes'],file=None,error=None,started=None,
+          finished=None,workspace=workspace)
+ queue.append(dict(download_id=download_id,plan=plan,workspace=workspace,
+                   enqueued=time.time()))
+ atomic(root/QUEUE_FILE,queue)
+ status.setdefault('downloads',[]).append(row)
+ status['downloads']=status['downloads'][-20:]
+ atomic(root/STATUS_FILE,status)
+ return row
+
+def request_cancel(root,download_id=None):
+ """Backend -> worker cancel signal (a file: the worker polls it
+ between chunks; partials stay on disk for a later resume)."""
+ status=read_status(root) or {}
+ rows=status.get('downloads') or []
+ if download_id is None:
+  active=[r for r in rows if r.get('state') in ACTIVE_STATES]
+  if not active:return {'ok':True}
+  download_id=active[-1]['download_id']
+ atomic(Path(root)/CANCEL_FILE,{'download_id':download_id,'at':time.time()})
+ return {'ok':True}
+
+def _cancel_requested(root,download_id):
+ data=_read_json(Path(root)/CANCEL_FILE)
+ return bool(data and data.get('download_id')==download_id)
+
+def ensure_worker(root):
+ """Spawn the worker detached if it is not already running. A second
+ launch for a running worker is a no-op. Raises ValueError with the
+ remedy when the worker script is not installed -- the backend must
+ never silently fall back to in-process downloading."""
+ root=Path(root)
+ if worker_alive(root):return False
+ script=worker_script()
+ if not script.is_file():
+  raise ValueError('Download worker is not installed (%s is missing) -- run Update-Studio.ps1 / the Studio installer first; downloads are never run inside the Studio process' % script)
+ kwargs={}
+ if os.name=='nt':
+  DETACHED_PROCESS=0x00000008;CREATE_NEW_PROCESS_GROUP=0x00000200
+  kwargs['creationflags']=DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP
+ else:
+  kwargs['start_new_session']=True
+ log=open(root/LOG_FILE,'ab')
+ try:
+  import subprocess
+  subprocess.Popen([sys.executable,str(script),'--root',str(root)],
+                   stdin=subprocess.DEVNULL,stdout=log,stderr=log,
+                   close_fds=True,**kwargs)
+ except OSError as exc:
+  raise ValueError('Download worker could not be started: %s' % exc)
+ return True
+
+def lower_priority():
+ """Below-normal priority, best effort, never fatal: Windows via
+ SetPriorityClass(BELOW_NORMAL_PRIORITY_CLASS); POSIX via nice(5)."""
+ try:
+  if os.name=='nt':
+   import ctypes
+   ctypes.windll.kernel32.SetPriorityClass(
+    ctypes.windll.kernel32.GetCurrentProcess(),0x00004000)
+  else:
+   os.nice(5)
+ except Exception:
+  pass
+
+class _Status:
+ def __init__(self,root):
+  self.root=Path(root)
+  self.data=read_status(self.root) or {'version':1,'worker':{},'downloads':[]}
+  self.data.setdefault('downloads',[])
+ def row(self,download_id):
+  for row in self.data['downloads']:
+   if row.get('download_id')==download_id:return row
+  return None
+ def write(self,worker_state='running'):
+  self.data['worker']={'pid':os.getpid(),'state':worker_state,
+                       'heartbeat':time.time()}
+  atomic(self.root/STATUS_FILE,self.data)
+
+class Worker:
+ """Processes the queue one model at a time, in request order.
+ opener is injectable for tests; production passes the Studio's
+ SafeRedirect opener (built by the CLI entry point)."""
+ def __init__(self,root,opener=None,cap_bps=None):
+  self.root=Path(root)
+  self.opener=opener or urllib.request.build_opener()
+  self.cap=bandwidth_cap_bps(self.root) if cap_bps is None else cap_bps
+  self.status=_Status(self.root)
+
+ def run(self):
+  lower_priority()
+  while True:
+   queue=read_queue(self.root)
+   if not queue:
+    self.status.write(worker_state='idle')
+    return
+   item=queue[0]
+   try:self._process(item)
+   finally:
+    queue=read_queue(self.root)
+    queue=[q for q in queue if q.get('download_id')!=item.get('download_id')]
+    atomic(self.root/QUEUE_FILE,queue)
+
+ def _process(self,item):
+  plan=item['plan'];id=plan['id'];download_id=item['download_id']
+  row=self.status.row(download_id)
+  if row is None:
+   row=dict(download_id=download_id,id=id,state='queued',done=0,
+            total=plan['bytes'],file=None,error=None,started=None,
+            finished=None,workspace=item.get('workspace'))
+   self.status.data['downloads'].append(row)
+  row.update(state='downloading',started=row.get('started') or time.time(),
+             error=None)
+  row['done']=self._staged_bytes(plan)
+  self.status.write()
+  stage=self.root/(id+'.partial');stage.mkdir(parents=True,exist_ok=True)
+  try:
+   for file_row in plan['files']:
+    if _cancel_requested(self.root,download_id):
+     raise InterruptedError('Model download cancelled')
+    self._download_file(plan,stage,file_row,row)
+   row['state']='verifying';self.status.write()
+   target=self.root/id
+   if target.exists():
+    raise ValueError('Model destination already exists; no overwrite performed')
+   atomic(stage/'verified-model.json',plan)
+   os.replace(stage,target)
+   self._register_installed(plan,target)
+   row.update(state='complete',done=plan['bytes'],file=None,
+              finished=time.time())
+  except InterruptedError:
+   row.update(state='cancelled',finished=time.time())
+  except Exception as exc:
+   row.update(state='failed',error=str(exc),finished=time.time())
+  self.status.write()
+
+ def _staged_bytes(self,plan):
+  stage=self.root/(plan['id']+'.partial');total=0
+  for file_row in plan['files']:
+   path=stage/file_row['file']
+   if path.is_file():total+=min(path.stat().st_size,file_row['bytes'])
+  return total
+
+ def _register_installed(self,plan,target):
+  entry_file=plan.get('file')
+  model_path=target/entry_file if entry_file else target
+  record=dict(path=str(model_path),verified=True,revision=plan['revision'],
+              adapter=plan.get('engine'),bytes=plan['files'][0]['bytes'] if entry_file else plan['bytes'],
+              sha256=plan['files'][0].get('sha256') if entry_file else None)
+  registry_path=self.root/'registry.json'
+  state=_read_json(registry_path)
+  if not isinstance(state,dict):state={'selected':{},'installed':{}}
+  state.setdefault('installed',{})[plan['id']]=record
+  atomic(registry_path,state)
+
+ def _download_file(self,plan,stage,file_row,row):
+  path=contained(stage,stage/file_row['file'])
+  path.parent.mkdir(parents=True,exist_ok=True)
+  total=file_row['bytes']
+  done=path.stat().st_size if path.is_file() else 0
+  if done>total:path.unlink();done=0
+  sha=hashlib.sha256();git=hashlib.sha1()
+  git.update(('blob '+str(total)+'\0').encode())
+  if done:
+   with path.open('rb') as existing:
+    for block in iter(lambda:existing.read(1024*1024),b''):
+     sha.update(block);git.update(block)
+  row['file']=file_row['file'];self.status.write()
+  if done<total:
+   headers={'Range':'bytes=%d-' % done} if done else {}
+   request=urllib.request.Request(file_row['url'],headers=headers)
+   incoming=self.opener.open(request,timeout=60)
+   status_code=getattr(incoming,'status',200)
+   if done and status_code!=206:
+    # Server ignored the Range request: this one file restarts from
+    # zero (the partial cannot be trusted as a prefix of a 200 body).
+    row['done']-=done
+    done=0;sha=hashlib.sha256();git=hashlib.sha1()
+    git.update(('blob '+str(total)+'\0').encode())
+   started=time.time();session=0
+   def take(block):
+    nonlocal done,session
+    if _cancel_requested(self.root,row['download_id']):
+     raise InterruptedError('Model download cancelled')
+    outgoing.write(block);sha.update(block);git.update(block)
+    done+=len(block);session+=len(block)
+    row['done']+=len(block)
+    if self.cap:
+     lag=session/self.cap-(time.time()-started)
+     if lag>0:time.sleep(min(lag,5))
+    self.status.write()
+   with incoming,path.open('ab' if done else 'wb') as outgoing:
+    try:
+     for block in iter(lambda:incoming.read(CHUNK),b''):
+      take(block)
+    except Exception as exc:
+     # A dropped connection surfaces as IncompleteRead carrying the
+     # bytes it did receive; salvage them into the partial so the
+     # resume offset is honest, then let the failure stand.
+     partial=getattr(exc,'partial',None)
+     if isinstance(partial,(bytes,bytearray)) and partial:take(bytes(partial))
+     raise
+    outgoing.flush();os.fsync(outgoing.fileno())
+  if path.stat().st_size!=total or (file_row.get('sha256') and sha.hexdigest()!=file_row['sha256']) or (not file_row.get('sha256') and git.hexdigest()!=file_row['blob']):
+   raise ValueError('Model checksum or size verification failed')
+
+def run_worker(root,opener=None):
+ Worker(root,opener=opener).run()
