@@ -33,7 +33,15 @@ CPU only in tests: residency is exercised with lightweight fake
 adapters at the adapter boundary and an injected VRAM probe; the
 state machine, VRAM gating, readiness and fail-clean paths are real.
 """
+import hashlib
+import json
+import logging
+import os
 import subprocess
+import tempfile
+from pathlib import Path
+
+LOG = logging.getLogger(__name__)
 
 SAFETY_MIB = 1024
 
@@ -123,6 +131,71 @@ def ip_adapter_target(path):
                                    else None)
 
 
+# ------------------------------------------------------------------
+# FaceID embeddings (PR: generate-contract fix)
+#
+# With image_encoder_folder=None (the FaceID exemption, PR #65),
+# diffusers 0.40's FaceID path is EMBEDS-ONLY: load_ip_adapter warns
+# that ip_adapter_image is unusable without an image encoder, and
+# the pipeline's encode_image dereferences the None encoder. The
+# contract is ip_adapter_image_embeds carrying the reference face's
+# InsightFace buffalo_l normed_embedding -- the exact vector FaceID
+# was trained on (w600k_r50). The Studio already owns that embedder
+# twice over (studio_identity, studio_auditor); the buffalo_l pack
+# lives under the AUDITOR root, installed by studio_auditor -- use
+# THAT root explicitly, never studio_identity's ~/.insightface
+# default (which downloads at first use).
+
+def auditor_root():
+    """The auditor root, resolved exactly as the repo resolves it
+    (studio_auditor.default_root: $STUDIO_AUDITOR_ROOT, else
+    <repo>/data/media-workspaces/auditor). The buffalo_l pack lives
+    at <root>/models/buffalo_l/."""
+    try:
+        from studio_auditor import default_root
+        return Path(default_root())
+    except Exception:
+        pass
+    env = os.environ.get('STUDIO_AUDITOR_ROOT')
+    if env:
+        return Path(env)
+    return (Path(__file__).resolve().parent.parent / 'data'
+            / 'media-workspaces' / 'auditor')
+
+
+def auditor_venv_python(root):
+    """The auditor venv's interpreter (studio_auditor.venv_python's
+    path convention, mirrored so the fallback needs no import of
+    the auditor module itself)."""
+    root = Path(root)
+    if os.name == 'nt':
+        return root / 'venv' / 'Scripts' / 'python.exe'
+    return root / 'venv' / 'bin' / 'python'
+
+
+def faceid_embeds_entry(pos, torch, dtype=None):
+    """Build ONE ip_adapter_image_embeds entry from a buffalo_l
+    normed_embedding (512 floats).
+
+    Entry shape (2, 1, 512): row 0 is the UNCONDITIONAL half, row 1
+    the conditional -- the pipeline's CFG chunk(2) order in
+    diffusers 0.40. The negative half is zeros, mirroring
+    encode_image's own convention for the uncond embeds when a
+    negative adapter image is absent. pos is built fp32 (the
+    normed_embedding's native precision) and cast to the pipeline
+    dtype when one is given.
+    """
+    values = [float(v) for v in pos]
+    if len(values) != 512:
+        raise SwapError(
+            'FaceID embedding must be 512 floats (buffalo_l '
+            'normed_embedding), got %d' % len(values))
+    pos_t = torch.tensor([[values]], dtype=torch.float32)
+    if dtype is not None:
+        pos_t = pos_t.to(dtype)
+    return torch.cat([torch.zeros_like(pos_t), pos_t], dim=0)
+
+
 class ManagedAdapter:
     """Engines whose packs load inside their own service (champion
     routes). Residency bookkeeping only; load/unload are no-ops so
@@ -167,6 +240,19 @@ class SdxlAdapter:
         self.controlnet_loaded = False
         self.prompt_defaults = {}
         self.clip_skip = None
+        # Pipeline-variant state (generate-contract fix): the
+        # ControlNet pipeline class REQUIRES a conditioning `image`
+        # on every call (its check_inputs), so a reference-only job
+        # can never run on it -- pose-less jobs need the PLAIN
+        # pipeline class, pose jobs the ControlNet one. load() keeps
+        # everything a rebuild needs in _load_ctx; generate() builds
+        # the variant the job's shape demands, on demand.
+        self.pipe_variant = None      # 'plain' | 'controlnet' | None
+        self._load_ctx = None
+        self._controlnet_installed = False
+        self.variant_switches = []    # stated record of every switch
+        self._face_app = None
+        self._embedding_cache = {}
 
     def _checkpoint_path(self, entry):
         for path in entry.get('paths') or []:
@@ -180,10 +266,55 @@ class SdxlAdapter:
 
     def load(self, model_id, entry):
         checkpoint = self._checkpoint_path(entry)
-        from pathlib import Path
         if not Path(checkpoint).exists():
             raise SwapError('SDXL checkpoint path is missing: %s'
                             % checkpoint)
+        try:
+            import torch  # noqa: F401 -- stack probe, as before
+            import diffusers  # noqa: F401
+        except Exception as exc:
+            raise SwapError('SDXL stack unavailable (torch/diffusers): '
+                            '%s' % exc)
+        components = entry.get('components') or {}
+        cn_path = components.get('controlnet-openpose')
+        if not (cn_path and Path(cn_path).exists()):
+            cn_path = None
+        ip_path = components.get('ip-adapter-faceid')
+        if not (ip_path and Path(ip_path).exists()):
+            ip_path = None
+        self._load_ctx = {'checkpoint': checkpoint,
+                          'loader': entry.get('loader') or {},
+                          'controlnet_path': cn_path,
+                          'ip_path': ip_path}
+        self._controlnet_installed = cn_path is not None
+        # Initial variant preserves the pre-fix load behavior (the
+        # ControlNet variant when the component is installed);
+        # generate() switches per job shape from here.
+        initial = 'controlnet' if cn_path else 'plain'
+        try:
+            self.pipe = self._build_pipe(initial)
+        except SwapError:
+            self.pipe = None
+            self._load_ctx = None
+            raise
+        except Exception as exc:
+            self.pipe = None
+            self._load_ctx = None
+            raise SwapError('SDXL load failed: %s' % exc)
+        self.pipe_variant = initial
+        self.prompt_defaults = entry.get('prompt_defaults') or {}
+        self.clip_skip = (entry.get('loader') or {}).get('clip_skip')
+        self.loaded = model_id
+
+    def _build_pipe(self, variant):
+        """Construct ONE pipeline variant ('plain' or 'controlnet')
+        from the stored load context, with the FaceID weights (and
+        companion LoRA) attached -- the attach sequence is per-build,
+        so a variant switch re-attaches to the new pipe. Sets
+        ip_loaded / controlnet_loaded for the pipe actually built."""
+        ctx = self._load_ctx or {}
+        checkpoint = ctx.get('checkpoint')
+        loader = ctx.get('loader') or {}
         try:
             import torch
             from diffusers import (StableDiffusionXLPipeline,
@@ -192,70 +323,237 @@ class SdxlAdapter:
         except Exception as exc:
             raise SwapError('SDXL stack unavailable (torch/diffusers): '
                             '%s' % exc)
-        loader = (entry.get('loader') or {})
+        controlnet = None
+        if variant == 'controlnet':
+            cn_path = ctx.get('controlnet_path')
+            if not cn_path:
+                raise SwapError(
+                    'OpenPose ControlNet variant requested but the '
+                    'component is not installed for this checkpoint')
+            controlnet = ControlNetModel.from_pretrained(
+                cn_path, torch_dtype=torch.float16)
+        pipe_cls = (StableDiffusionXLControlNetPipeline
+                    if controlnet else StableDiffusionXLPipeline)
+        kwargs = dict(torch_dtype=torch.float16, use_safetensors=True)
+        if controlnet:
+            kwargs['controlnet'] = controlnet
+        if Path(checkpoint).is_file():
+            pipe = pipe_cls.from_single_file(checkpoint, **kwargs)
+        else:
+            pipe = pipe_cls.from_pretrained(checkpoint, **kwargs)
+        # 8GB discipline: text encoders stay on CPU, the rest of
+        # the model offloads per-module instead of all-resident.
+        if loader.get('text_encoders') == 'cpu':
+            pipe.text_encoder.to('cpu')
+            pipe.text_encoder_2.to('cpu')
+        pipe.enable_model_cpu_offload()
+        self.controlnet_loaded = controlnet is not None
+        self.ip_loaded = False
+        ip_path = ctx.get('ip_path')
+        if ip_path:
+            folder, weight_name, lora_name = ip_adapter_target(ip_path)
+            # FaceID consumes InsightFace embeddings, NOT a CLIP
+            # image encoder -- and diffusers 0.40's
+            # IPAdapterMixin.load_ip_adapter defaults
+            # image_encoder_folder='image_encoder', which makes it
+            # CLIPVisionModelWithProjection.from_pretrained() the
+            # component folder and die seeking model.safetensors
+            # in it (the folder holds only the FaceID .bin + its
+            # LoRA). image_encoder_folder=None is the API's own
+            # FaceID exemption (loaders/ip_adapter.py in the
+            # pinned diffusers: the None branch exists for exactly
+            # this; its feature-extractor fallback even comments
+            # that FaceID adapters don't need the image encoder).
+            pipe.load_ip_adapter(
+                folder, subfolder='', weight_name=weight_name,
+                image_encoder_folder=None)
+            if lora_name:
+                # The companion LoRA ships with the FaceID
+                # component itself; Plus v2 loads with it.
+                pipe.load_lora_weights(folder, weight_name=lora_name)
+            self.ip_loaded = True
+        return pipe
+
+    def _ensure_variant(self, needed):
+        """Make the resident pipe the variant this job's shape
+        demands. A pipeline class's conditioning contract is per
+        job: StableDiffusionXLControlNetPipeline REQUIRES an
+        `image` on every call, so reference-only jobs must run the
+        plain class and pose jobs the ControlNet class. One pipe
+        resident at a time: the other variant is dropped (GC +
+        CUDA cache release) as the new one is built. A switch is a
+        stated, logged event -- never a silent reload. Pipes not
+        built by load() (no load context -- direct injection in
+        tests) are left exactly as they are."""
+        if self._load_ctx is None or self.pipe is None:
+            return
+        if self.pipe_variant == needed:
+            return
+        LOG.info('SDXL pipeline variant switch: %s -> %s',
+                 self.pipe_variant, needed)
+        self.variant_switches.append(needed)
         try:
-            controlnet = None
-            cn_path = (entry.get('components') or {}).get(
-                'controlnet-openpose')
-            if cn_path and Path(cn_path).exists():
-                controlnet = ControlNetModel.from_pretrained(
-                    cn_path, torch_dtype=torch.float16)
-            pipe_cls = (StableDiffusionXLControlNetPipeline
-                        if controlnet else StableDiffusionXLPipeline)
-            kwargs = dict(torch_dtype=torch.float16, use_safetensors=True)
-            if controlnet:
-                kwargs['controlnet'] = controlnet
-            if Path(checkpoint).is_file():
-                self.pipe = pipe_cls.from_single_file(checkpoint,
-                                                      **kwargs)
-            else:
-                self.pipe = pipe_cls.from_pretrained(checkpoint,
-                                                     **kwargs)
-            # 8GB discipline: text encoders stay on CPU, the rest of
-            # the model offloads per-module instead of all-resident.
-            if loader.get('text_encoders') == 'cpu':
-                self.pipe.text_encoder.to('cpu')
-                self.pipe.text_encoder_2.to('cpu')
-            self.pipe.enable_model_cpu_offload()
-            self.controlnet_loaded = controlnet is not None
-            ip_path = (entry.get('components') or {}).get(
-                'ip-adapter-faceid')
-            if ip_path and Path(ip_path).exists():
-                folder, weight_name, lora_name = ip_adapter_target(
-                    ip_path)
-                # FaceID consumes InsightFace embeddings, NOT a CLIP
-                # image encoder -- and diffusers 0.40's
-                # IPAdapterMixin.load_ip_adapter defaults
-                # image_encoder_folder='image_encoder', which makes it
-                # CLIPVisionModelWithProjection.from_pretrained() the
-                # component folder and die seeking model.safetensors
-                # in it (the folder holds only the FaceID .bin + its
-                # LoRA). image_encoder_folder=None is the API's own
-                # FaceID exemption (loaders/ip_adapter.py in the
-                # pinned diffusers: the None branch exists for exactly
-                # this; its feature-extractor fallback even comments
-                # that FaceID adapters don't need the image encoder).
-                self.pipe.load_ip_adapter(
-                    folder, subfolder='', weight_name=weight_name,
-                    image_encoder_folder=None)
-                if lora_name:
-                    # The companion LoRA ships with the FaceID
-                    # component itself; Plus v2 loads with it.
-                    self.pipe.load_lora_weights(
-                        folder, weight_name=lora_name)
-                self.ip_loaded = True
-            self.prompt_defaults = entry.get('prompt_defaults') or {}
-            loader_opts = entry.get('loader') or {}
-            self.clip_skip = loader_opts.get('clip_skip')
+            new_pipe = self._build_pipe(needed)
         except SwapError:
             raise
         except Exception as exc:
-            self.pipe = None
-            raise SwapError('SDXL load failed: %s' % exc)
-        self.loaded = model_id
+            raise SwapError(
+                'SDXL pipeline variant switch to %s failed: %s'
+                % (needed, exc))
+        self.pipe = new_pipe
+        self.pipe_variant = needed
+        try:
+            import gc
+            gc.collect()
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    # --------------------------------------------------------------
+    # FaceID embeddings: in-process InsightFace first (auditor
+    # root's buffalo_l pack), the auditor venv subprocess as the
+    # fallback, a stated SwapError when both routes fail -- never a
+    # silent identity-less generation.
+
+    def _reference_file(self, reference):
+        """Normalize a reference (path or PIL image) to
+        (cache_key, image_path, is_temp). Paths key on
+        path+size+mtime (references repeat across a battery); PIL
+        images are written to a temp file and key on its bytes."""
+        if isinstance(reference, (str, os.PathLike)):
+            p = Path(reference)
+            if not p.is_file():
+                raise SwapError('reference image path is missing: %s'
+                                % p)
+            stat = p.stat()
+            return (('path', str(p), stat.st_size,
+                     stat.st_mtime_ns), p, False)
+        if hasattr(reference, 'save'):
+            fd, name = tempfile.mkstemp(suffix='.png')
+            os.close(fd)
+            p = Path(name)
+            reference.save(str(p))
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            return (('bytes', digest), p, True)
+        raise SwapError(
+            'reference image must be a file path or a PIL image, '
+            'got %s' % type(reference).__name__)
+
+    def _embedding_inprocess(self, image_path):
+        """buffalo_l normed_embedding of the largest face, or None
+        when no face is detected. Raises when the stack or the
+        pack is unavailable in this process."""
+        root = auditor_root()
+        pack = root / 'models' / 'buffalo_l'
+        if not pack.is_dir():
+            raise RuntimeError(
+                'buffalo_l pack not installed under the auditor '
+                'root: %s' % pack)
+        import cv2
+        import insightface
+        if self._face_app is None:
+            self._face_app = insightface.app.FaceAnalysis(
+                name='buffalo_l', root=str(root),
+                providers=['CPUExecutionProvider'])
+            self._face_app.prepare(ctx_id=-1, det_size=(640, 640))
+        image = cv2.imread(str(image_path))
+        if image is None:
+            raise RuntimeError('reference image unreadable: %s'
+                               % image_path)
+        faces = self._face_app.get(image)
+        if not faces:
+            return None
+        face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0])
+                   * (f.bbox[3] - f.bbox[1]))
+        return [float(v) for v in face.normed_embedding]
+
+    def _embedding_subprocess(self, image_path):
+        """The same embedding via the auditor's own provisioned
+        environment (studio_faceid_embed.py under the auditor venv
+        interpreter). Returns the vector, or None for no-face;
+        raises on any helper failure."""
+        root = auditor_root()
+        python = auditor_venv_python(root)
+        helper = Path(__file__).with_name('studio_faceid_embed.py')
+        if not python.is_file():
+            raise RuntimeError(
+                'auditor venv interpreter not found: %s' % python)
+        if not helper.is_file():
+            raise RuntimeError('embed helper missing: %s' % helper)
+        result = subprocess.run(
+            [str(python), str(helper), str(image_path),
+             '--root', str(root)],
+            capture_output=True, text=True, timeout=600)
+        data = None
+        for line in reversed((result.stdout or '').splitlines()):
+            line = line.strip()
+            if line.startswith('{'):
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    data = None
+                break
+        if data is None:
+            raise RuntimeError(
+                'auditor embed helper produced no verdict (exit %s): '
+                '%s' % (result.returncode,
+                        (result.stderr or '')[-300:]))
+        if data.get('error'):
+            raise RuntimeError('auditor embed helper: %s'
+                               % data['error'])
+        return data.get('embedding')
+
+    def _face_embedding(self, reference):
+        """The reference face's buffalo_l normed_embedding (512
+        floats), cached per reference. In-process first, auditor
+        venv subprocess on failure; both failing, or no face in
+        the reference, is a stated SwapError."""
+        key, image_path, is_temp = self._reference_file(reference)
+        try:
+            if key in self._embedding_cache:
+                return self._embedding_cache[key]
+            errors = []
+            pos = None
+            try:
+                pos = self._embedding_inprocess(image_path)
+            except Exception as exc:
+                errors.append('in-process InsightFace: %s' % exc)
+                try:
+                    pos = self._embedding_subprocess(image_path)
+                except Exception as exc2:
+                    errors.append('auditor-venv subprocess: %s'
+                                  % exc2)
+                    raise SwapError(
+                        'FaceID embedding failed for the reference '
+                        'image (%s)' % '; '.join(errors))
+            if pos is None:
+                raise SwapError(
+                    'no face found in the reference image; FaceID '
+                    'identity cannot be computed (a reference with '
+                    'no detectable face is a stated failure, never '
+                    'a silent identity-less generation)')
+            pos = [float(v) for v in pos]
+            if len(pos) != 512:
+                raise SwapError(
+                    'FaceID embedding must be 512 floats (buffalo_l '
+                    'normed_embedding), got %d' % len(pos))
+            self._embedding_cache[key] = pos
+            return pos
+        finally:
+            if is_temp:
+                try:
+                    image_path.unlink()
+                except OSError:
+                    pass
 
     def unload(self, model_id):
         self.pipe = None
+        self.pipe_variant = None
+        self._load_ctx = None
+        self._controlnet_installed = False
+        self._face_app = None
         self.ip_loaded = False
         self.controlnet_loaded = False
         self.prompt_defaults = {}
@@ -302,6 +600,19 @@ class SdxlAdapter:
         if not self.ready(self.loaded):
             raise SwapError('SDXL generate called with no resident '
                             'pipeline')
+        # Pipeline variant is a per-job contract: the ControlNet
+        # pipeline class REQUIRES a conditioning `image` on every
+        # call (check_inputs in the pinned diffusers), so a
+        # reference-only job on that class dies before IP-Adapter
+        # ever runs. Pose jobs build the ControlNet variant,
+        # everything else the plain one.
+        if pose_image is not None and not self._controlnet_installed \
+                and self._load_ctx is not None:
+            raise SwapError('pose image supplied but the OpenPose '
+                            'ControlNet is not installed for this '
+                            'checkpoint')
+        self._ensure_variant(
+            'controlnet' if pose_image is not None else 'plain')
         prefix = None
         if style is None:
             style = self.prompt_defaults.get('style') or 'natural'
@@ -320,7 +631,17 @@ class SdxlAdapter:
             if ip_adapter_scale is not None:
                 self.pipe.set_ip_adapter_scale(
                     float(ip_adapter_scale))
-            kwargs['ip_adapter_image'] = reference_image
+            # FaceID is embeds-only under image_encoder_folder=None:
+            # ip_adapter_image (a picture) is unusable without the
+            # CLIP encoder -- the pipeline dereferences the None
+            # encoder. What the adapter gets is the reference face's
+            # buffalo_l normed_embedding, precomputed, in the
+            # [uncond-zeros, cond] entry the CFG chunk expects.
+            import torch
+            pos = self._face_embedding(reference_image)
+            dtype = getattr(self.pipe, 'dtype', None)
+            kwargs['ip_adapter_image_embeds'] = [
+                faceid_embeds_entry(pos, torch, dtype=dtype)]
         if pose_image is not None:
             if not self.controlnet_loaded:
                 raise SwapError('pose image supplied but the OpenPose '
