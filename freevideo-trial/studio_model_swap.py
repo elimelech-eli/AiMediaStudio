@@ -311,9 +311,178 @@ class SdxlAdapter:
         return self.pipe(**kwargs).images[0]
 
 
+class WanAdapter:
+    """diffusers-class Wan 2.2 TI2V-5B video plugin (PR 2).
+
+    Loads the official diffusers distribution (a folder model) the
+    8GB way, per the catalog entry's declared loader options: the
+    DiT (transformer) loads as fp8-e4m3 -- a load-time cast of the
+    official bf16 weights, halving its resident weight bytes (there
+    is no official quantized artifact, and the GGUF/FP8-file builds
+    that exist target loaders the Studio does not have; see the
+    catalog row's decision note) -- the umt5-xxl text encoder stays
+    bf16 pinned to CPU, the VAE decodes tiled + sliced, and the
+    pipeline runs under model CPU offload. Heavy imports are lazy,
+    exactly like SdxlAdapter: this module imports clean with no
+    torch/diffusers present, and a missing install or missing stack
+    is a stated SwapError, never an import-time crash.
+
+    Segment contract: generate_segment() produces ONE 5-second
+    segment's frames through the resident pipeline (text-to-video,
+    or image-to-video when the job supplies a first frame) and
+    write_segment() exports them to <job folder>/video.mp4 -- the
+    exact artifact the existing segment workflow (generate segment
+    -> audit -> chain, settings.continue_from joining in
+    studio.finish) already consumes. The workflow's contract, the
+    queue's priorities and the audit surfaces are untouched; this
+    adapter only changes WHICH engine renders the segment.
+    """
+
+    # The 8GB segment envelope: 832x480 at 24fps, 121 frames is
+    # 5.04s and satisfies the Wan VAE's 4n+1 frame rule. The
+    # model's native 720p does not fit an 8GB card under offload
+    # alongside the fp8 DiT; jobs may narrow further via settings,
+    # never widen past what residency already gated.
+    SEGMENT_DEFAULTS = {'width': 832, 'height': 480,
+                        'num_frames': 121, 'fps': 24,
+                        'steps': 30, 'guidance': 5.0}
+
+    def __init__(self):
+        self.pipe = None
+        self.loaded = None
+        self.loader_options = {}
+
+    def _model_path(self, entry):
+        for path in entry.get('paths') or []:
+            if path:
+                return path
+        raise SwapError(
+            'Wan 2.2 model is not installed: this entry carries no '
+            'installed model path (generation-time resolution '
+            'supplies it from the catalog install records; install '
+            'the model in Settings → Models first)')
+
+    def load(self, model_id, entry):
+        path = self._model_path(entry)
+        from pathlib import Path
+        if not Path(path).exists():
+            raise SwapError('Wan 2.2 model path is missing: %s' % path)
+        try:
+            import torch
+            from diffusers import (AutoencoderKLWan,
+                                   UMT5EncoderModel, WanPipeline,
+                                   WanTransformer3DModel)
+        except Exception as exc:
+            raise SwapError('Wan stack unavailable (torch/diffusers): '
+                            '%s' % exc)
+        loader = entry.get('loader') or {}
+        try:
+            transformer_dtype = torch.bfloat16
+            if loader.get('transformer_dtype') == 'fp8-e4m3':
+                transformer_dtype = torch.float8_e4m3fn
+            text_encoder = UMT5EncoderModel.from_pretrained(
+                path, subfolder='text_encoder',
+                torch_dtype=torch.bfloat16)
+            transformer = WanTransformer3DModel.from_pretrained(
+                path, subfolder='transformer',
+                torch_dtype=transformer_dtype)
+            vae = AutoencoderKLWan.from_pretrained(
+                path, subfolder='vae', torch_dtype=torch.float32)
+            self.pipe = WanPipeline.from_pretrained(
+                path, text_encoder=text_encoder,
+                transformer=transformer, vae=vae,
+                torch_dtype=torch.bfloat16)
+            # 8GB discipline: the 11GB text encoder never leaves
+            # the CPU; the rest offloads per-module.
+            if loader.get('text_encoders') == 'cpu':
+                self.pipe.text_encoder.to('cpu')
+            self.pipe.enable_model_cpu_offload()
+            if loader.get('vae_tiling'):
+                self.pipe.vae.enable_tiling()
+            if loader.get('vae_slicing'):
+                self.pipe.vae.enable_slicing()
+            self.loader_options = dict(loader)
+        except SwapError:
+            raise
+        except Exception as exc:
+            self.pipe = None
+            raise SwapError('Wan 2.2 load failed: %s' % exc)
+        self.loaded = model_id
+
+    def unload(self, model_id):
+        self.pipe = None
+        self.loader_options = {}
+        if self.loaded == model_id:
+            self.loaded = None
+        try:
+            import gc
+            gc.collect()
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def ready(self, model_id):
+        return self.pipe is not None and self.loaded == model_id
+
+    def generate_segment(self, prompt, image=None,
+                         negative_prompt='', seed=None, **overrides):
+        """One segment's frames through the resident pipeline.
+
+        image=None is text-to-video; an image makes it
+        image-to-video (the TI2V route's first-frame conditioning,
+        e.g. a chained segment's anchor frame). Frame counts must
+        satisfy the Wan VAE's temporal rule (4n+1); anything else
+        is a stated failure here, not a surprise inside the pipe.
+        Returns the frame list; write_segment() puts them on disk
+        as the workflow's video.mp4.
+        """
+        if not self.ready(self.loaded):
+            raise SwapError('Wan 2.2 generate called with no '
+                            'resident pipeline')
+        opts = dict(self.SEGMENT_DEFAULTS)
+        for key in opts:
+            if key in overrides:
+                opts[key] = overrides[key]
+        if (int(opts['num_frames']) - 1) % 4 != 0:
+            raise SwapError(
+                'Wan 2.2 frame count must be 4n+1 (the VAE temporal '
+                'stride), got %s' % (opts['num_frames'],))
+        kwargs = dict(prompt=prompt,
+                      negative_prompt=negative_prompt or None,
+                      height=int(opts['height']),
+                      width=int(opts['width']),
+                      num_frames=int(opts['num_frames']),
+                      num_inference_steps=int(opts['steps']),
+                      guidance_scale=float(opts['guidance']))
+        if image is not None:
+            kwargs['image'] = image
+        if seed is not None:
+            import torch
+            kwargs['generator'] = torch.Generator(
+                device='cpu').manual_seed(int(seed))
+        return self.pipe(**kwargs).frames[0]
+
+    def write_segment(self, frames, folder, fps=None,
+                      exporter=None):
+        """Export segment frames to <folder>/video.mp4 -- the
+        artifact name the segment workflow's finish/join/audit
+        stages already read. Returns the file path."""
+        from pathlib import Path
+        target = Path(folder) / 'video.mp4'
+        if exporter is None:
+            from diffusers.utils import export_to_video
+            exporter = export_to_video
+        exporter(frames, str(target),
+                 fps=int(fps or self.SEGMENT_DEFAULTS['fps']))
+        return str(target)
+
+
 def default_adapters():
     managed = ManagedAdapter()
     return {'sdxl-diffusers': SdxlAdapter(),
+            'wan-diffusers': WanAdapter(),
             'image': managed, 'video': managed, 'voice-read': managed,
             'voice-design': managed, 'sound-effects': managed,
             'writing': managed, 'vision': managed}

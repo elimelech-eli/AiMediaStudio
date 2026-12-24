@@ -68,6 +68,41 @@ CATALOG={
  # ControlNetModel.from_pretrained consumes (config.json + the
  # weights bin) out of the repo's several weight files.
  'image-sdxl-controlnet-openpose':dict(engine='image-sdxl',name='SDXL · ControlNet OpenPose (pose)',repo='thibaud/controlnet-openpose-sdxl-1.0',revision='1db673ed3dad75181fcf2e24f827597fe34e97b7',files=['diffusion_pytorch_model.bin','config.json'],license='OpenRAIL++',gpu_mib=1400,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='controlnet-openpose'),
+ # --- Wan 2.2 TI2V-5B video plugin (Pluggable Models PR 2) ---
+ # A first-class video plugin beside the H3 champion route (which
+ # stays the 'video' engine default, untouched): engine 'video-wan',
+ # adapter 'wan-diffusers' (studio_model_swap.WanAdapter), selected
+ # per job via settings.model_id='video-wan22-ti2v-5b' under the
+ # same one-resident swap protocol as SDXL.
+ # SOURCE + QUANTIZATION DECISION (verified 2026-12-24 against the
+ # repos' own HF API listings): the pin is the OFFICIAL diffusers
+ # distribution, Wan-AI/Wan2.2-TI2V-5B-Diffusers @ b8fff731 --
+ # 'files' pins exactly the 20 model files WanPipeline consumes
+ # (transformer + text_encoder shards/indexes/configs, VAE,
+ # tokenizer, scheduler, model_index), excluding assets/examples/
+ # README. The distribution ships bf16 weights (DiT shards alone
+ # are 19,999,224,632 bytes); there is NO official quantized
+ # artifact, and the quantized builds that do exist are loader-
+ # foreign here: GGUF quants (QuantStack/unsloth Wan2.2-TI2V-5B-
+ # GGUF, Q4_K_M DiT 3,433,116,000 bytes) need a ComfyUI-GGUF-class
+ # loader the Studio does not have -- the same reason the H3 Flash
+ # GGUF row above is 'unsupported' -- and the FP8 single-file
+ # builds (e.g. unsloth/Wan2.2-TI2V-5B-FP8's .pt) target the
+ # original Wan/Comfy checkpoints format, not diffusers folders.
+ # So quantization is a LOAD-TIME cast in the adapter: the DiT
+ # loads as fp8-e4m3 (halving its resident weight bytes), the
+ # umt5-xxl text encoder stays bf16 on CPU, the VAE decodes tiled
+ # + sliced, and the pipeline runs under model CPU offload. That
+ # is the combination that makes the 5B an 8GB citizen; the honest
+ # costs are the install size (34,201,418,400 bytes total, mostly
+ # the bf16 DiT + umt5-xxl on disk) and the segment envelope the
+ # adapter defaults to (832x480, 121 frames = 5s @ 24fps -- the
+ # model's native 720p does not fit 8GB alongside a resident
+ # anything). gpu_mib is that load profile's footprint, not the
+ # file size. Downloads happen ONLY through plan()/install() into
+ # the Studio data tree at install time (a later approved step,
+ # like SDXL's) -- never at import, never in CI/tests.
+ 'video-wan22-ti2v-5b':dict(engine='video-wan',name='Wan 2.2 TI2V · 5B · FP8 load-time (official diffusers)',repo='Wan-AI/Wan2.2-TI2V-5B-Diffusers',revision='b8fff7315c768468a5333511427288870b2e9635',files=['model_index.json','scheduler/scheduler_config.json','text_encoder/config.json','text_encoder/model-00001-of-00003.safetensors','text_encoder/model-00002-of-00003.safetensors','text_encoder/model-00003-of-00003.safetensors','text_encoder/model.safetensors.index.json','tokenizer/special_tokens_map.json','tokenizer/spiece.model','tokenizer/tokenizer.json','tokenizer/tokenizer_config.json','transformer/config.json','transformer/diffusion_pytorch_model-00001-of-00005.safetensors','transformer/diffusion_pytorch_model-00002-of-00005.safetensors','transformer/diffusion_pytorch_model-00003-of-00005.safetensors','transformer/diffusion_pytorch_model-00004-of-00005.safetensors','transformer/diffusion_pytorch_model-00005-of-00005.safetensors','transformer/diffusion_pytorch_model.safetensors.index.json','vae/config.json','vae/diffusion_pytorch_model.safetensors'],license='Apache 2.0',gpu_mib=6800,kind='video',adapter='wan-diffusers',precision='fp8-e4m3-loadtime',loader={'offload':'model-cpu-offload','text_encoders':'cpu','transformer_dtype':'fp8-e4m3','vae_tiling':True,'vae_slicing':True},component='checkpoint',prompt_styles=['natural']),
 }
 # --- Pluggable-model registry (PR 1) ---
 # Every catalog entry normalizes to one registry shape: id, kind,
@@ -80,7 +115,7 @@ CATALOG={
 # both, always equal. The spec's 'vram_mib' and the catalog's
 # 'gpu_mib' are the same number; nothing was renamed under existing
 # consumers.
-ENGINE_KIND={'image':'image','image-sdxl':'image','video':'video','voice-read':'voice','voice-design':'voice','sound-effects':'voice','vision':'vision','writing':'writing'}
+ENGINE_KIND={'image':'image','image-sdxl':'image','video':'video','video-wan':'video','voice-read':'voice','voice-design':'voice','sound-effects':'voice','vision':'vision','writing':'writing'}
 def _precision(entry):
  if entry.get('precision'):return entry['precision']
  text=(entry.get('file') or '')+' '+(entry.get('name') or '')
@@ -168,6 +203,22 @@ class Models:
    return str(path)
   reg=dict(reg);reg['paths']=[installed_path(id,'checkpoint')]
   reg['components']={name:installed_path(cid,name) for name,cid in reg['components'].items()}
+  return reg
+ def resolved_wan_entry(self,id):
+  """Generation-time wiring for the Wan 2.2 plugin (PR 2): the
+  registry entry with paths resolved to the model's installed
+  folder in the data tree (the row is a diffusers folder model --
+  its installed record path IS the folder WanPipeline loads).
+  Strict, like resolved_entry: not installed, or the folder gone,
+  raises ValueError naming the model, so the queue fails the job
+  clean before any load. Called by studio_queue._ensure_model for
+  adapter 'wan-diffusers' checkpoint rows."""
+  reg=registry_entry(id)
+  record=self.state['installed'].get(id)
+  if not record:raise ValueError('Wan 2.2 model not installed: %s — install it in Settings → Models' % id)
+  path=Path(record['path'])
+  if not path.exists():raise ValueError('Wan 2.2 model folder missing: %s at %s' % (id,path))
+  reg=dict(reg);reg['paths']=[str(path)]
   return reg
  def select(self,id):
   with self.lock:

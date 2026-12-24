@@ -133,6 +133,13 @@ class JobQueue:
    # the component named, before any load is attempted.
    try:resolved=models.resolved_entry(model_id)
    except ValueError as exc:return 'Model swap failed: %s' % exc
+  if models is not None and entry.get('adapter')=='wan-diffusers':
+   # Same wiring for the Wan 2.2 plugin (PR 2): the entry reaches
+   # the adapter with its installed folder resolved from the data
+   # tree. Not installed fails the job clean here, named, before
+   # any load is attempted -- and before the H3 route is touched.
+   try:resolved=models.resolved_wan_entry(model_id)
+   except ValueError as exc:return 'Model swap failed: %s' % exc
   try:self.residency.ensure(model_id,resolved)
   except SwapError as exc:return 'Model swap failed: %s' % exc
   return None
