@@ -134,7 +134,7 @@ if REMOTE_ENABLE:
 # is remote, behind bearer token + tailnet IP allowlist + rate limit.
 # '/' is served with the local mutation token redacted (see workspace_GET).
 REMOTE_GET_PATHS={'/','/api/state','/api/job/status','/api/queue','/api/characters','/api/settings/models/optional','/api/logs','/api/tree','/api/settings','/api/settings/instructions','/api/chat/runtime','/api/chat/state','/api/health','/api/settings/thermal','/api/training','/api/library','/studio-training.js','/studio-library.js',
-'/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js'}
+'/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js','/studio-shell.js','/studio-shell.css'}
 REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/','/voice-reference/','/asset/','/project-export/','/training-sample/','/library-file/')
 # Join/frame (video stitching / last-frame export) are remote by default at
 # Eli's direction (2026-12-19), no opt-in flag; bearer token, tailnet IP
@@ -894,7 +894,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host():
             return self.json({'error':'Invalid host'},403)
         path=urlparse(self.path).path
-        if path in ('/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js','/studio-training.js','/studio-library.js'):
+        if path in ('/studio-scene.js','/studio-scene.css','/studio-characters.js','/studio-queue.js','/studio-images.js','/studio-video-tools.js','/studio-voice.js','/studio-chat.js','/studio-settings-view.js','/studio-settings-view.css','/studio-instructions.js','/studio-chat-layout.js','/studio-chat-layout.css','/studio-work-models.js','/studio-admin.js','/studio-projects.js','/studio-tree.js','/studio-chat-cards.js','/studio-diagnostics.js','/studio-training.js','/studio-library.js','/studio-shell.js','/studio-shell.css'):
             data=(ROOT/path[1:]).read_bytes();self.send_response(200);self.send_header('Content-Type','text/css; charset=utf-8' if path.endswith('.css') else 'text/javascript; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.end_headers();return self.wfile.write(data)
         if path=='/api/logs':
             return self.json(LOG.view(getattr(self.server,'hub',None).store if getattr(self.server,'hub',None) else None,parse_qs(urlparse(self.path).query).get('source',['events'])[0]))
