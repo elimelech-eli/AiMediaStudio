@@ -288,6 +288,73 @@ def faceid_clip_embeds(tokens, torch, dtype=None, device=None):
         tokens = tokens.to(**cast)
     return torch.cat([torch.zeros_like(tokens), tokens], dim=0)
 
+
+def _align_clip_embeds_hook(module, args):
+    """Forward pre-hook (the torch hook contract: (module,
+    args), return None to leave the call's args untouched) that
+    aligns a Plus layer's clip_embeds to the incoming ID embeds
+    at CALL time -- device AND dtype.
+
+    Why this exists (PR #69; live defect, job ea7a04dc):
+    _wire_deluxe_projection assigns clip_embeds as a PLAIN
+    tensor attribute, cast to wherever the layer's parameters
+    sit at wiring time. The SDXL pipeline runs under model CPU
+    offload, and accelerate's offload hooks move a module's
+    parameters and buffers to the execution device as the
+    module runs -- a plain attribute is not module state they
+    track, so it never rides along: at the first UNet call
+    proj_in's weight was on cuda:0 while clip_embeds still sat
+    on CPU, and proj_in's addmm died on the device mismatch
+    ('mat1 is on cpu, different from other tensors on cuda:0').
+    Cast-at-wiring cannot fix that: at wiring time the layer
+    legitimately lives on CPU.
+
+    The pre-hook survives this by construction: it fires
+    inside the module's own __call__, before forward, and keys
+    off the incoming id_embeds argument -- a tensor the
+    pipeline has already placed on the execution device/dtype
+    -- so clip_embeds is aligned to exactly where forward is
+    about to execute, regardless of ordering relative to
+    accelerate's own pre-hooks (everyone moves toward the
+    argument's device). The register_buffer alternative was
+    rejected: clip_embeds is per-reference JOB data assigned
+    by hand (the HF #8595 pattern), not model state -- as a
+    buffer it would enter the module's state_dict surface and
+    be treated as weights by .to()/offload bookkeeping, and
+    the class already carries clip_embeds as a plain attribute
+    initialized to None, so register_buffer raises until that
+    attribute is deleted: a fight with the class's own
+    contract for no benefit over the hook.
+
+    An alignment failure raises SwapError inside the hook: the
+    job fails named, never a silent CPU/GPU mix fed into the
+    projection math.
+    """
+    embeds = getattr(module, 'clip_embeds', None)
+    if embeds is None or not args:
+        return None
+    target = args[0]
+    device = getattr(target, 'device', None)
+    dtype = getattr(target, 'dtype', None)
+    if device is None and dtype is None:
+        return None
+    want_device = device if device is not None \
+        else getattr(embeds, 'device', None)
+    want_dtype = dtype if dtype is not None \
+        else getattr(embeds, 'dtype', None)
+    if getattr(embeds, 'device', None) == want_device \
+            and getattr(embeds, 'dtype', None) == want_dtype:
+        return None
+    try:
+        module.clip_embeds = embeds.to(device=want_device,
+                                       dtype=want_dtype)
+    except Exception as exc:
+        raise SwapError(
+            'deluxe FaceID clip_embeds could not be aligned '
+            'to the generation device/dtype (%s / %s): %s'
+            % (want_device, want_dtype, exc))
+    return None
+
 _FACEID_ID_PATH_KEYS = ('proj.0.weight', 'proj.0.bias',
                         'proj.2.weight', 'proj.2.bias',
                         'norm.weight', 'norm.bias')
@@ -438,6 +505,12 @@ class SdxlAdapter:
         # embeddings -- a battery on one anchor encodes once.
         self._deluxe_available = False
         self._clip_tokens_cache = {}
+        # Call-time clip_embeds alignment hooks (PR #69): one
+        # forward pre-hook per wired Plus layer, handles kept
+        # here so re-wire / plain swap / pipe rebuild / unload
+        # remove exactly the hooks this adapter registered --
+        # never stacked, never leaked.
+        self._deluxe_hooks = []
 
     def _checkpoint_path(self, entry):
         for path in entry.get('paths') or []:
@@ -501,6 +574,12 @@ class SdxlAdapter:
         companion LoRA) attached -- the attach sequence is per-build,
         so a variant switch re-attaches to the new pipe. Sets
         ip_loaded / controlnet_loaded for the pipe actually built."""
+        # A (re)build discards the previous pipe's layers, so
+        # the previous wiring's alignment hooks (PR #69) die
+        # with it -- cleared here, at the one funnel every
+        # build passes through; generate() re-wires (and
+        # re-registers) per reference job before any call.
+        self._clear_deluxe_hooks()
         ctx = self._load_ctx or {}
         checkpoint = ctx.get('checkpoint')
         loader = ctx.get('loader') or {}
@@ -646,6 +725,10 @@ class SdxlAdapter:
         untouched. Already-plain projections are a no-op. Any
         detection/construction failure is a stated SwapError
         BEFORE any generation -- never a partial swap."""
+        # The Plus layers this swap replaces are exactly the
+        # layers deluxe wiring arms with alignment hooks
+        # (PR #69); a swap retires any such hooks with them.
+        self._clear_deluxe_hooks()
         self.faceid_projection = None
         unet = getattr(pipe, 'unet', None)
         hid = getattr(unet, 'encoder_hid_proj', None)
@@ -794,6 +877,22 @@ class SdxlAdapter:
                 except OSError:
                     pass
 
+    def _clear_deluxe_hooks(self):
+        """Remove every clip_embeds alignment hook this adapter
+        registered (see _align_clip_embeds_hook). Called at
+        every wiring boundary -- re-wire, plain swap, pipe
+        (re)build, unload -- so a hook never outlives the
+        wiring that created it and hooks never stack across
+        rebuilds. Removal is defensive: a handle whose module
+        is already gone must not turn teardown into a failure.
+        """
+        handles, self._deluxe_hooks = self._deluxe_hooks, []
+        for handle in handles:
+            try:
+                handle.remove()
+            except Exception:
+                pass
+
     def _wire_deluxe_projection(self, pipe, reference):
         """Assign the reference's CLIP tokens to every Plus
         layer on the resident pipe and switch its shortcut on --
@@ -804,7 +903,20 @@ class SdxlAdapter:
         A pipe with no Plus layer to wire, or tokens whose hidden
         size disagrees with the layer's proj_in, is a stated
         SwapError -- the generation never starts on a half-wired
-        projection."""
+        projection.
+
+        The assignment-time cast is only the wiring-time
+        placement: the pipe runs under model CPU offload, so at
+        generation the layer's weights travel to CUDA while a
+        plain attribute would stay behind (PR #69). Each wired
+        layer therefore also gets the call-time alignment
+        pre-hook (_align_clip_embeds_hook), registered here and
+        removed at every wiring boundary via _clear_deluxe_hooks
+        -- re-wiring replaces the hooks, it never stacks them.
+        A layer that cannot take a pre-hook cannot guarantee
+        clip_embeds placement under offload, so it refuses the
+        wiring as a stated SwapError instead of generating into
+        the device mismatch."""
         unet = getattr(pipe, 'unet', None)
         hid = getattr(unet, 'encoder_hid_proj', None)
         layers = getattr(hid, 'image_projection_layers', None) \
@@ -820,6 +932,11 @@ class SdxlAdapter:
                 'have it)')
         tokens = self._clip_tokens(reference)
         import torch
+        # Pass 1: every check that can refuse the wiring runs
+        # BEFORE anything is mutated, so a stated failure never
+        # leaves a half-wired projection (or a stray hook)
+        # behind.
+        plan = []
         for layer in plus:
             proj_in = getattr(layer, 'proj_in', None)
             expected = getattr(proj_in, 'in_features', None)
@@ -838,9 +955,24 @@ class SdxlAdapter:
                 dtype, device = param.dtype, param.device
             except Exception:
                 pass
+            register = getattr(layer,
+                               'register_forward_pre_hook', None)
+            if register is None:
+                raise SwapError(
+                    'deluxe FaceID wiring: the Plus projection '
+                    'layer exposes no register_forward_pre_hook, '
+                    'so clip_embeds device placement under CPU '
+                    'offload cannot be guaranteed (PR #69)')
+            plan.append((layer, register, dtype, device))
+        # Pass 2: drop any previous wiring's hooks, then assign
+        # + arm the call-time alignment on each layer.
+        self._clear_deluxe_hooks()
+        for layer, register, dtype, device in plan:
             layer.clip_embeds = faceid_clip_embeds(
                 tokens, torch, dtype=dtype, device=device)
             layer.shortcut = True
+            self._deluxe_hooks.append(
+                register(_align_clip_embeds_hook))
         self.faceid_projection = FACEID_PROJECTION_PLUS
         LOG.info(
             'SDXL FaceID projection: %s -- clip_embeds wired from '
@@ -1023,6 +1155,7 @@ class SdxlAdapter:
                     pass
 
     def unload(self, model_id):
+        self._clear_deluxe_hooks()
         self.pipe = None
         self.pipe_variant = None
         self._load_ctx = None
