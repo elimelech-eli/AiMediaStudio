@@ -23,6 +23,12 @@ and attaches the verdict to the job record as ``row['audit']``:
     limbs           {arms, legs}    pose-accounted limb counts
     hands           [{finger_count_extended}] per detected hand
     flags           [str]           the auditor's anomaly flags
+    semantic        dict            only when the auditor's ledger
+                                    entry carries one (PR 3): the
+                                    VLM semantic stage's section
+                                    ({status, model, answers,
+                                    mismatches, ...}) merged beside
+                                    the geometry verdict, unchanged
     summary         {total, PASS, FLAG, FAIL} from the auditor ledger
     ledger          str             path of the auditor's ledger file
     error           str             only when status is audit_failed
@@ -174,6 +180,11 @@ def audit_completed_image(row, image_path, folder=None, root=None,
             'summary': ledger.get('summary'),
             'ledger': str(ledger_path),
         }
+        # PR 3: the auditor's semantic section rides along when the
+        # ledger entry carries one -- additive only, so pre-PR-3
+        # ledgers (and a disabled stage) keep the row's exact shape.
+        if entry.get('semantic') is not None:
+            row['audit']['semantic'] = entry['semantic']
     except Exception as exc:
         row['audit'] = {'status': 'audit_failed',
                         'error': str(exc)[:500]}

@@ -104,6 +104,37 @@ CATALOG={
  # the Studio data tree at install time (a later approved step,
  # like SDXL's) -- never at import, never in CI/tests.
  'video-wan22-ti2v-5b':dict(engine='video-wan',name='Wan 2.2 TI2V · 5B · FP8 load-time (official diffusers)',repo='Wan-AI/Wan2.2-TI2V-5B-Diffusers',revision='b8fff7315c768468a5333511427288870b2e9635',files=['model_index.json','scheduler/scheduler_config.json','text_encoder/config.json','text_encoder/model-00001-of-00003.safetensors','text_encoder/model-00002-of-00003.safetensors','text_encoder/model-00003-of-00003.safetensors','text_encoder/model.safetensors.index.json','tokenizer/special_tokens_map.json','tokenizer/spiece.model','tokenizer/tokenizer.json','tokenizer/tokenizer_config.json','transformer/config.json','transformer/diffusion_pytorch_model-00001-of-00005.safetensors','transformer/diffusion_pytorch_model-00002-of-00005.safetensors','transformer/diffusion_pytorch_model-00003-of-00005.safetensors','transformer/diffusion_pytorch_model-00004-of-00005.safetensors','transformer/diffusion_pytorch_model-00005-of-00005.safetensors','transformer/diffusion_pytorch_model.safetensors.index.json','vae/config.json','vae/diffusion_pytorch_model.safetensors'],license='Apache 2.0',gpu_mib=6800,kind='video',adapter='wan-diffusers',precision='fp8-e4m3-loadtime',loader={'offload':'model-cpu-offload','text_encoders':'cpu','transformer_dtype':'fp8-e4m3','vae_tiling':True,'vae_slicing':True},component='checkpoint',prompt_styles=['natural']),
+ # --- Auditor semantic stage VLM (Pluggable Models PR 3) ---
+ # A small quantized VLM that answers the per-character audit
+ # checklist (studio_audit_semantic) as the PC auditor's semantic
+ # stage, beside its geometry/identity checks. NOT a generation
+ # model: role='audit', its engine key 'vision-audit' is claimed
+ # by no generation surface and appears in no DEFAULTS selection,
+ # select() refuses it outright, and its adapter key 'vlm-audit'
+ # is deliberately NOT registered with the swap protocol
+ # (studio_model_swap.default_adapters) -- a generation job naming
+ # this id fails clean in residency instead of loading anything.
+ # It is also a SEPARATE install from 'vision-qwen25-3b' above
+ # (same repo/revision/files, verified against the repo's own HF
+ # API listing 2026-12-24): the chat vision model is user-
+ # selectable and swappable, the audit stage needs a pinned model
+ # whose behaviour cannot change because someone re-pointed chat.
+ # PINS (ggml-org/Qwen2.5-VL-3B-Instruct-GGUF @ 5037fcf1):
+ # Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf 1,929,901,056 B sha256
+ # d02fe9b69ad8cadbbd228e387667af66612c44bed29ffc8eb1e7caf9ac486c12;
+ # mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf 844,757,728 B sha256
+ # 980c9b2f78c04e6cff93d277ada09e768394f112d75db3b4e9dea8a69f9fb904.
+ # Total download 2,774,658,784 B (~2.58 GiB) via plan()/install()
+ # (the detached worker since the Downloads PR) -- a future
+ # approved step, like every other pack; this PR downloads nothing.
+ # RESIDENCY: CPU-only inference via the conversation engine's
+ # llama.cpp CPU runtime (the build the chat vision route already
+ # forces to CPU mode), started by the auditor at audit time and
+ # killed when the audit ends. gpu_mib=0 is literal: the stage
+ # never touches VRAM, never joins ModelResidency, and cannot
+ # contend with a resident generation model; its real footprint
+ # is system RAM (~2.6 GiB weights + KV cache, declared ram_mib).
+ 'audit-vlm-qwen25-3b':dict(engine='vision-audit',name='Auditor VLM · Qwen2.5-VL 3B · Q4_K_M (semantic audit stage)',repo='ggml-org/Qwen2.5-VL-3B-Instruct-GGUF',revision='5037fcf163dd95d1e41d1974465f0898ed108ca2',file='Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf',projector='mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf',license='Apache 2.0',gpu_mib=0,kind='vision',adapter='vlm-audit',role='audit',precision='gguf-q4_k_m',loader={'offload':'cpu-only','runtime':'llama.cpp'},ram_mib=4096,chat_template='embedded'),
 }
 # --- Pluggable-model registry (PR 1) ---
 # Every catalog entry normalizes to one registry shape: id, kind,
@@ -116,7 +147,7 @@ CATALOG={
 # both, always equal. The spec's 'vram_mib' and the catalog's
 # 'gpu_mib' are the same number; nothing was renamed under existing
 # consumers.
-ENGINE_KIND={'image':'image','image-sdxl':'image','video':'video','video-wan':'video','voice-read':'voice','voice-design':'voice','sound-effects':'voice','vision':'vision','writing':'writing'}
+ENGINE_KIND={'image':'image','image-sdxl':'image','video':'video','video-wan':'video','voice-read':'voice','voice-design':'voice','sound-effects':'voice','vision':'vision','vision-audit':'vision','writing':'writing'}
 def _precision(entry):
  if entry.get('precision'):return entry['precision']
  text=(entry.get('file') or '')+' '+(entry.get('name') or '')
@@ -131,7 +162,7 @@ def registry_entry(id,entry=None):
  for cid,centry in CATALOG.items():
   if centry.get('engine')==entry.get('engine') and centry.get('component') and centry.get('component')!='checkpoint':
    components[centry['component']]=cid
- return dict(id=id,kind=entry.get('kind') or ENGINE_KIND.get(entry['engine'],'writing'),engine=entry['engine'],adapter=entry.get('adapter') or entry['engine'],paths=paths,components=components,vram_mib=entry.get('vram_mib',entry.get('gpu_mib')),gpu_mib=entry.get('gpu_mib'),precision=_precision(entry),loader=entry.get('loader') or {'offload':'managed' if entry.get('managed') else 'none'},prompt_styles=entry.get('prompt_styles') or ['natural'],prompt_defaults=entry.get('prompt_defaults'),unsupported=entry.get('unsupported'))
+ return dict(id=id,kind=entry.get('kind') or ENGINE_KIND.get(entry['engine'],'writing'),engine=entry['engine'],adapter=entry.get('adapter') or entry['engine'],role=entry.get('role'),paths=paths,components=components,vram_mib=entry.get('vram_mib',entry.get('gpu_mib')),gpu_mib=entry.get('gpu_mib'),precision=_precision(entry),loader=entry.get('loader') or {'offload':'managed' if entry.get('managed') else 'none'},prompt_styles=entry.get('prompt_styles') or ['natural'],prompt_defaults=entry.get('prompt_defaults'),unsupported=entry.get('unsupported'))
 def registry():
  return [registry_entry(id) for id in CATALOG]
 DEFAULTS={'writing':'hermes-q4','voice-read':'voice-base-06','voice-design':'voice-design-17','image':'image-qwen','video':'video-h3'}
@@ -277,6 +308,7 @@ class Models:
   return reg
  def select(self,id):
   with self.lock:
+   if CATALOG.get(id,{}).get('role')=='audit':raise ValueError('%s is an audit-stage model, not a selectable generation model' % id)
    if self.busy() or self._download_busy() or self.download and self.download['state']=='downloading':raise ValueError('Wait for active jobs/downloads before switching models')
    if id not in CATALOG or id not in self.state['installed']:raise ValueError('Install and verify this compatible model first')
    if not Path(self.state['installed'][id]['path']).exists():raise ValueError('Installed model path is missing')

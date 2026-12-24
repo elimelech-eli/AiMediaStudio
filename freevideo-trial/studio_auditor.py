@@ -77,6 +77,17 @@ plus start/finish entries in the Studio events log) so the queue
 shows the audit as WIP instead of an idle Studio. Registration is on
 by default; --no-activity opts out.
 
+Semantic stage (Pluggable Models PR 3): after the geometry verdict,
+each entry also gains a ``semantic`` section when the stage is
+enabled -- a local VLM's yes/no/unverifiable answers to the
+character's audit checklist (studio_audit_semantic; checklist data
+in audit-checklists.json). The section is data beside the verdict:
+it never changes the verdict or the flags, and every failure mode
+of the stage (model not installed, no checklist, runner error)
+lands as a section with status unavailable/error instead of
+breaking the audit. --no-semantic (or STUDIO_AUDIT_SEMANTIC=off)
+skips the stage entirely and the ledger keeps its pre-PR-3 shape.
+
 Run the audit/build-refs commands with any python: when the heavy
 packages are not importable and an installed venv exists under the
 auditor root, the tool re-executes itself with the venv interpreter.
@@ -630,7 +641,8 @@ def identity_score(embedding, refs, audited_name):
 
 # ------------------------------------------------------------------ audit
 
-def audit_image(path, character, refs, detectors, threshold):
+def audit_image(path, character, refs, detectors, threshold,
+                semantic_stage=None):
     import cv2
     entry = {'file': path.name, 'face_count': None,
              'identity_score': None, 'person_count': None,
@@ -708,22 +720,49 @@ def audit_image(path, character, refs, detectors, threshold):
     verdict, flags = decide(checks)
     entry['flags'] = flags
     entry['verdict'] = verdict
+    if semantic_stage is not None:
+        # PR 3 semantic stage: a distinct section beside the
+        # geometry verdict. SemanticStage.run never raises and
+        # returns None only when the stage is disabled, in which
+        # case the entry keeps its pre-PR-3 shape exactly.
+        section = semantic_stage.run(path, character)
+        if section is not None:
+            entry['semantic'] = section
     return entry
 
 
 def audit_folder(folder, character, out, root, threshold,
-                 detectors=None, progress=None):
+                 detectors=None, progress=None, semantic=True):
     detectors = detectors or Detectors(root)
     refs = load_refs(root, character)
     entries = []
     folder = Path(folder)
     images = [p for p in sorted(folder.iterdir())
               if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file()]
-    for index, path in enumerate(images):
-        if progress:
-            progress('auditing', index, len(images))
-        entries.append(audit_image(path, character, refs, detectors,
-                                   threshold))
+    # PR 3: one stage per folder run, so the VLM server (when
+    # installed) starts once and is killed when the run ends. The
+    # stage is built defensively: any failure to construct it
+    # degrades to no stage at all, never to a broken audit.
+    stage = None
+    if semantic:
+        try:
+            from studio_audit_semantic import (SemanticStage,
+                                               semantic_enabled)
+            stage = SemanticStage(
+                auditor_root=root,
+                enabled=semantic_enabled())
+        except Exception:
+            stage = None
+    try:
+        for index, path in enumerate(images):
+            if progress:
+                progress('auditing', index, len(images))
+            entries.append(audit_image(path, character, refs,
+                                       detectors, threshold,
+                                       semantic_stage=stage))
+    finally:
+        if stage is not None:
+            stage.close()
     summary = {'total': len(entries),
                'PASS': sum(1 for e in entries if e['verdict'] == 'PASS'),
                'FLAG': sum(1 for e in entries if e['verdict'] == 'FLAG'),
@@ -862,7 +901,8 @@ def main(argv=None):
         ledger = audit_folder(
             folder, character, out, root, threshold,
             progress=lambda ph, d, t: act.update(phase=ph, done=d,
-                                                 total=t))
+                                                 total=t),
+            semantic='--no-semantic' not in argv)
     except Exception as exc:
         act.finish(error=exc)
         _emit_event('error', 'Audit failed: %s in %s'
