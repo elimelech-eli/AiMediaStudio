@@ -70,12 +70,12 @@ safetensors==0.8.0
 setuptools==78.1.0
 shellingham==1.5.4
 sympy==1.14.0
-tokenizers==0.23.0rc0
+tokenizers==0.23.2
 torch-c-dlpack-ext==0.1.5
 torch==2.13.0+cu129
 torchvision==0.28.0+cu129
 tqdm==4.70.0
-transformers==5.15.0
+transformers==5.16.1
 triton==3.7.1
 typer==0.27.2
 typing-extensions==4.16.0
