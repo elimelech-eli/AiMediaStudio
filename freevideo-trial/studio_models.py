@@ -26,7 +26,47 @@ CATALOG={
  # refuse it with the reason in 'unsupported'; gpu_mib is the Q4_K_M
  # file size in MiB, not a measured runtime footprint.
  'video-h3-flash-gguf':dict(engine='video',name='HyperFlow H3 Flash · 14B · Q4_K_M GGUF (EXPERIMENTAL — unsupported)',repo='VideoRebirthAI/hyperflow-h3-flash',revision='6834923e1a9ca4d15a2349a622b6677bea1404cb',file='fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q4_K_M.gguf',license='MiniMax H3 Community License',gpu_mib=8634,unsupported='HyperFlow H3 Flash is a GGUF build for ComfyUI-style loaders; the Studio video engine runs the VDN AdaLN FP8-slim format and has no GGUF loader, so this model cannot be downloaded or run here yet. Vendor offload testing also used ~69 GB of system RAM (this machine has 32 GB), so runtime viability is unverified. Catalogued for tracking only.'),
+ # --- SDXL plugin (Pluggable Models PR 1, 2026-12-24) ---
+ # The engine (studio_model_swap.SdxlAdapter) and the swap protocol
+ # land here; the checkpoint itself is chosen at the program's
+ # approval point (photoreal finetune vs Pony/Illustrious class --
+ # Nyxie/Eli pick), so every SDXL row carries 'unsupported' until
+ # then: plan()/install() refuse with the stated reason and NOTHING
+ # downloads early. gpu_mib is the fp16 runtime footprint under the
+ # adapter's CPU-offload loader options, not the file size.
+ 'image-sdxl-checkpoint':dict(engine='image-sdxl',name='SDXL · checkpoint (selection pending)',license='Pending checkpoint selection',gpu_mib=6500,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='checkpoint',prompt_styles=['natural','tags'],unsupported='SDXL checkpoint not selected yet: PR 1 lands the engine, registry and swap layer only. The checkpoint is picked at the program approval point (photoreal adult finetune vs Pony/Illustrious adherence class) before any download.'),
+ 'image-sdxl-ipadapter-faceid':dict(engine='image-sdxl',name='SDXL · IP-Adapter FaceID Plus v2 (identity)',repo='h94/IP-Adapter',file='sdxl_models/ip-adapter-faceid-plusv2_sdxl.bin',license='Apache 2.0 (adapter code); checkpoint terms per model card',gpu_mib=1200,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='ip-adapter-faceid',unsupported='Part of the PR 1 SDXL content pack: downloads only at the checkpoint approval point, together with the selected checkpoint.'),
+ 'image-sdxl-controlnet-openpose':dict(engine='image-sdxl',name='SDXL · ControlNet OpenPose (pose)',repo='thibaud/controlnet-openpose-sdxl-1.0',license='OpenRAIL++',gpu_mib=1400,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='controlnet-openpose',unsupported='Part of the PR 1 SDXL content pack: downloads only at the checkpoint approval point, together with the selected checkpoint.'),
 }
+# --- Pluggable-model registry (PR 1) ---
+# Every catalog entry normalizes to one registry shape: id, kind,
+# adapter (engine adapter key), paths (on-disk file(s) the entry
+# names, relative to its install folder), vram_mib, precision and
+# loader options. NAMING DECISION: the catalog's long-standing
+# footprint field is gpu_mib and every existing consumer (queue GPU
+# gate, settings, shell) reads it, so gpu_mib stays canonical and
+# vram_mib is its registry alias -- registry_entry() always emits
+# both, always equal. The spec's 'vram_mib' and the catalog's
+# 'gpu_mib' are the same number; nothing was renamed under existing
+# consumers.
+ENGINE_KIND={'image':'image','image-sdxl':'image','video':'video','voice-read':'voice','voice-design':'voice','sound-effects':'voice','vision':'vision','writing':'writing'}
+def _precision(entry):
+ if entry.get('precision'):return entry['precision']
+ text=(entry.get('file') or '')+' '+(entry.get('name') or '')
+ for token in ('Q4_K_M','Q5_K_M','Q8_0','Q4','Q5'):
+  if token in text:return 'gguf-'+token.lower()
+ if entry.get('managed'):return 'managed-pack'
+ return 'unknown'
+def registry_entry(id,entry=None):
+ entry=CATALOG[id] if entry is None else entry
+ paths=[p for p in (entry.get('file'),entry.get('projector')) if p]
+ components={}
+ for cid,centry in CATALOG.items():
+  if centry.get('engine')==entry.get('engine') and centry.get('component') and centry.get('component')!='checkpoint':
+   components[centry['component']]=cid
+ return dict(id=id,kind=entry.get('kind') or ENGINE_KIND.get(entry['engine'],'writing'),engine=entry['engine'],adapter=entry.get('adapter') or entry['engine'],paths=paths,components=components,vram_mib=entry.get('vram_mib',entry.get('gpu_mib')),gpu_mib=entry.get('gpu_mib'),precision=_precision(entry),loader=entry.get('loader') or {'offload':'managed' if entry.get('managed') else 'none'},prompt_styles=entry.get('prompt_styles') or ['natural'],unsupported=entry.get('unsupported'))
+def registry():
+ return [registry_entry(id) for id in CATALOG]
 DEFAULTS={'writing':'hermes-q4','voice-read':'voice-base-06','voice-design':'voice-design-17','image':'image-qwen','video':'video-h3'}
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,req,fp,code,msg,headers,newurl):
@@ -70,10 +110,10 @@ class Models:
    self.download=json.loads(status.read_text(encoding='utf-8'))
    if self.download.get('state')=='downloading':self.download['state']='complete' if self.download.get('id') in self.state['installed'] else 'interrupted'
  def info(self):
-  return dict(image_optional=self.image_optional(),image_te=self.image_te(),image_dit=self.image_dit(),catalog=[dict(id=id,**entry,installed=id in self.state['installed'],available=(id in self.state['installed'] and self.state['installed'][id].get('verified',False) and Path(self.state['installed'][id]['path']).exists() and (not entry.get('projector') or (Path(self.state['installed'][id]['path']).parent/entry['projector']).is_file())),selected=self.state['selected'].get(entry['engine'])==id) for id,entry in CATALOG.items()],selected=self.state['selected'],download=dict(self.download) if self.download else None,verification=self.verification,free_disk_bytes=shutil.disk_usage(self.root).free,storage=str(self.root))
+  return dict(image_optional=self.image_optional(),image_te=self.image_te(),image_dit=self.image_dit(),catalog=[dict(id=id,**{**{k:v for k,v in registry_entry(id,entry).items() if k!='id'},**entry},installed=id in self.state['installed'],available=(id in self.state['installed'] and self.state['installed'][id].get('verified',False) and Path(self.state['installed'][id]['path']).exists() and (not entry.get('projector') or (Path(self.state['installed'][id]['path']).parent/entry['projector']).is_file())),selected=self.state['selected'].get(entry['engine'])==id) for id,entry in CATALOG.items()],selected=self.state['selected'],download=dict(self.download) if self.download else None,verification=self.verification,free_disk_bytes=shutil.disk_usage(self.root).free,storage=str(self.root))
  def selected(self,engine):
   id=self.state['selected'][engine];record=self.state['installed'][id]
-  return dict(projector=str(Path(record['path']).parent/CATALOG[id]['projector']) if CATALOG[id].get('projector') else None,id=id,path=record['path'],verified=record.get('verified',False),bytes=record.get('bytes'),sha256=record.get('sha256'),revision=record.get('revision'),gpu_mib=CATALOG[id].get('gpu_mib'),name=CATALOG[id]['name'],chat_template=CATALOG[id].get('chat_template','chatml'))
+  reg=registry_entry(id);return dict(projector=str(Path(record['path']).parent/CATALOG[id]['projector']) if CATALOG[id].get('projector') else None,id=id,path=record['path'],verified=record.get('verified',False),bytes=record.get('bytes'),sha256=record.get('sha256'),revision=record.get('revision'),gpu_mib=CATALOG[id].get('gpu_mib'),vram_mib=reg['vram_mib'],kind=reg['kind'],adapter=reg['adapter'],precision=reg['precision'],loader=reg['loader'],name=CATALOG[id]['name'],chat_template=CATALOG[id].get('chat_template','chatml'))
  def select(self,id):
   with self.lock:
    if self.busy() or (self.worker and self.worker.is_alive()) or self.download and self.download['state']=='downloading':raise ValueError('Wait for active jobs/downloads before switching models')

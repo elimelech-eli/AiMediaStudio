@@ -15,6 +15,7 @@ class JobQueue:
   self.training=TrainingService(hub.store.root/'lora-training',thermal=self.thermal,log=lambda level,component,message,**kw:LOG.record(level,component,message,workspace=kw.get('workspace'),job=kw.get('job')))
   try:hub.training=self.training
   except Exception:pass
+  self.residency=None  # studio_model_swap.ModelResidency, built lazily on the first model_id job
   self.doc=json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {'revision':0,'jobs':[]}
   for row in self.doc['jobs']:
    if row['status'] in ('running','cancelling','pausing'):
@@ -109,6 +110,23 @@ class JobQueue:
     row['status']='cancelling';self.save()
    else:raise ValueError('Job is no longer pending or running')
    return self.state()
+ def _ensure_model(self,row):
+  """Swap protocol (Pluggable Models PR 1): a job may name a
+  model_id; before it runs, residency must hold exactly that model.
+  Returns None when no swap is needed or the swap verified, else the
+  stated failure reason -- the caller fails the job clean with it,
+  before any generation starts, so a swap can never OOM mid-job.
+  Jobs without model_id keep the pre-PR1 behavior exactly."""
+  model_id=row['settings'].get('model_id')
+  if not model_id:return None
+  from studio_models import CATALOG,registry_entry
+  from studio_model_swap import ModelResidency,SwapError
+  entry=CATALOG.get(model_id)
+  if entry is None:return 'Model swap failed: unknown model_id %r' % (model_id,)
+  if self.residency is None:self.residency=ModelResidency()
+  try:self.residency.ensure(model_id,registry_entry(model_id,entry))
+  except SwapError as exc:return 'Model swap failed: %s' % exc
+  return None
  def available_gpu(self,row):
   result=subprocess.run(['nvidia-smi','--query-gpu=memory.total,memory.used,utilization.gpu','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
   total,used,util=map(float,result.stdout.strip().splitlines()[0].split(','));needed=max((row['settings'].get('model_spec') or {}).get('gpu_mib') or 1500,(row['settings'].get('sound_model_spec') or {}).get('gpu_mib',0) or 0)
@@ -214,6 +232,8 @@ class JobQueue:
      if instance.image_service:instance.image_service.stop_for_generation()
     st.chat.stop()
     if not self.available_gpu(row):row['message']='Waiting for GPU resources';return
+    swap_error=self._ensure_model(row)
+    if swap_error:raise ValueError(swap_error)
     self.hub.reserved=True;row.update(status='running',started=time.time());row.pop('message',None);self.save()
     if row['engine']=='training':self.training.start(row,dict(row['settings']),self.file(row))
     else:{'video':st.start,'image':st.start_image,'voice':st.voice.start}[row['engine']](dict(row['settings']))
