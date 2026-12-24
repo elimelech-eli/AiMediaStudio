@@ -623,6 +623,31 @@ function Test-VoiceRuntimePresent([string]$VoicePython) {
     return $true
 }
 
+function Get-VoiceTorchStackArgs {
+    # The pinned CUDA torch stack for the voice venv, mirroring
+    # studio_training.py's TORCH_STACK / TORCH_INDEX exactly: the
+    # same torch==2.9.1 / torchaudio==2.9.1 line that
+    # requirements-voice.txt pins, but installed from the PyTorch
+    # CUDA index. A plain PyPI resolve can land the CPU-only
+    # wheel, which imports fine and then dies inside the first
+    # voice job with "Torch not compiled with CUDA enabled"
+    # (verified live 2026-12-24). Training installs its stack
+    # AFTER its requirements for the same reason (INSTALL_FIXLIST
+    # #14); the voice section below does the same.
+    return @('--index-url', 'https://download.pytorch.org/whl/cu126', 'torch==2.9.1', 'torchaudio==2.9.1')
+}
+
+function Test-VoiceTorchCuda([string]$VoicePython) {
+    # True only when the voice venv's torch imports AND reports a
+    # usable CUDA device. The probe goes through Invoke-Probe, so
+    # a missing or broken torch is the answer "not CUDA-ready",
+    # never an installer error. Callers gate this on a GPU
+    # actually being present ($nvidia): on a GPU-less machine a
+    # CPU torch is the correct build and this is not consulted.
+    $probe = Invoke-Probe $VoicePython @('-c', 'import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)')
+    return ($probe.Code -eq 0)
+}
+
 function Expand-PinnedTarGz([string]$TarFile, [string]$StagingDir, [string]$SourceSubDir, [string]$TargetDir, [string]$MarkerFile) {
     # tar.gz sibling of Expand-PinnedZip (python-build-standalone ships
     # .tar.gz): extract once with the Windows-bundled tar.exe, then copy
@@ -1487,13 +1512,26 @@ if (-not (Test-File $UnifiedPython)) {
 # another install. Any failure degrades voice ONLY (Add-Degraded); the
 # install itself still succeeds. The two voice MODELS (voice-base-06 /
 # voice-design-17) still download in-app via Settings > Models.
+# Voice Fix PR: the torch stack is additionally re-pinned from the
+# PyTorch CUDA index (studio_training.py's mechanism, below) and
+# torch.cuda.is_available() is verified on GPU machines -- a
+# CPU-only torch imports cleanly and only fails inside a job. The
+# model catalog verification section after this one checks that
+# every installed catalog row resolves to its declared files.
 $voiceRoot = Join-Many @($MediaRuntime, 'voice')
 $voicePython = Get-VoiceVenvPython $MediaRuntime
 $voiceBase = Join-Many @($voiceRoot, 'models', 'Base')
 $voiceDesign = Join-Many @($voiceRoot, 'models', 'VoiceDesign')
+# Voice-ready means importable AND, on a machine with an NVIDIA
+# GPU, CUDA-capable: a CPU-only torch passes every import probe
+# and then fails the first real voice job (verified live
+# 2026-12-24), so an importable-but-CPU-torch venv falls through
+# to provisioning below, whose CUDA stack step repairs it in
+# place.
+$voiceCudaReady = (-not $nvidia) -or (Test-VoiceTorchCuda $voicePython)
 if ($SkipVoice) {
     Write-Step 'Voice runtime skipped (-SkipVoice)'
-} elseif (Test-VoiceRuntimePresent $voicePython) {
+} elseif ((Test-VoiceRuntimePresent $voicePython) -and $voiceCudaReady) {
     Write-Step 'Voice runtime already present (qwen_tts + soundfile importable)'
     if ((Test-Dir $voiceBase) -and (Test-Dir $voiceDesign)) {
         Write-Info 'Voice runtime and default Qwen3-TTS models present.'
@@ -1514,11 +1552,43 @@ if ($SkipVoice) {
         $code = Invoke-External $voicePython $voiceArgs 'pip install voice runtime'
         if ($code -ne 0) { $voiceOk = $false }
     }
-    if ($voiceOk -and (Test-VoiceRuntimePresent $voicePython)) {
+    if ($voiceOk) {
+        # Mirror studio_training.py (INSTALL_FIXLIST #14): pin the
+        # torch stack from the CUDA index AFTER the requirements,
+        # so the CUDA build is the one that lands even when the
+        # requirements resolve picked a CPU-only wheel.
+        $voiceStackArgs = @('-m', 'pip', 'install', '--disable-pip-version-check') + (Get-VoiceTorchStackArgs)
+        $code = Invoke-External $voicePython $voiceStackArgs 'pip install voice CUDA torch stack'
+        if ($code -ne 0) { $voiceOk = $false }
+    }
+    if ($voiceOk -and (Test-VoiceRuntimePresent $voicePython) -and ((-not $nvidia) -or (Test-VoiceTorchCuda $voicePython))) {
         Write-Info 'Voice runtime provisioned; download voice-base-06 and voice-design-17 in-app (Settings > Models) to enable voice read/design.'
+    } elseif ($voiceOk -and (Test-VoiceRuntimePresent $voicePython)) {
+        Add-Degraded 'Voice runtime' "the voice venv's torch is not CUDA-enabled (torch.cuda.is_available() is false) although this machine has an NVIDIA GPU; voice jobs will fail with 'Torch not compiled with CUDA enabled'. Remedy: & `"$voicePython`" -m pip install --index-url https://download.pytorch.org/whl/cu126 torch==2.9.1 torchaudio==2.9.1, or re-run Install-Studio.ps1."
     } else {
         Add-Degraded 'Voice runtime' "provisioning failed; voice read/design will not work. Remedy: re-run Install-Studio.ps1, or manually: & `"$(Join-Many @($MediaRuntime, 'python311', 'python.exe'))`" -m venv `"$(Join-Many @($voiceRoot, '.venv'))`" then & `"$voicePython`" -m pip install -r `"$(Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-voice.txt'))`"."
     }
+}
+
+# --- Model catalog verification ----------------------------------------------
+# Voice Fix PR: the install-time self-check that would have caught
+# the 2026-12-24 voice-base-06 defect -- the catalog marked the
+# model installed at a folder that did not exist while the verified
+# files sat under the models root, and nothing checked until a
+# voice job died on the dead path. The check runs the catalog's own
+# logic (studio_models.py verify-install: stale records first
+# re-resolve from the verified publications under the models root,
+# then every installed row's declared files must be present at the
+# resolved path). A failure is a loud, named degraded entry with
+# the check's own output above it -- never a silent pass.
+Write-Step 'Verifying model catalog (installed rows resolve to their declared files)'
+$modelsRoot = Join-Many @($Workspaces, 'models')
+if (-not (Test-File $UnifiedPython)) {
+    Add-Degraded 'Model catalog verification' 'Unified Python env not present; the catalog check did not run. Remedy: re-run Install-Studio.ps1 without -SkipEngine.'
+} else {
+    $catalogArgs = @((Join-Many @($RepoRoot, 'freevideo-trial', 'studio_models.py')), 'verify-install', '--root', $modelsRoot)
+    $code = Invoke-External $UnifiedPython $catalogArgs 'verify model catalog'
+    if ($code -ne 0) { Add-Degraded 'Model catalog verification' "studio_models.py verify-install exited $code; at least one installed catalog row does not resolve to its declared files (see the check output above). Remedy: reinstall the named model in Settings > Models, or run the check by hand: & `"$UnifiedPython`" `"$($catalogArgs[0])`" verify-install --root `"$modelsRoot`"." }
 }
 
 # >>> shortcut functions (extracted by freevideo-trial/Test-InstallerShortcut.ps1) >>>
