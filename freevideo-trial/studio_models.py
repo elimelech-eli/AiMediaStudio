@@ -65,6 +65,39 @@ CATALOG={
  # 'file' names the primary weights file (the installed record
  # path); 'files' pins the exact download set for plan().
  'image-sdxl-ipadapter-faceid':dict(engine='image-sdxl',name='SDXL · IP-Adapter FaceID Plus v2 (identity)',repo='h94/IP-Adapter-FaceID',revision='43907e6f44d079bf1a9102d9a6e56aef7a219bae',file='ip-adapter-faceid-plusv2_sdxl.bin',files=['ip-adapter-faceid-plusv2_sdxl.bin','ip-adapter-faceid-plusv2_sdxl_lora.safetensors'],license='Apache 2.0 (adapter code); checkpoint terms per model card',gpu_mib=1200,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='ip-adapter-faceid'),
+ # The DELUXE half of FaceID Plus v2 (PR: deluxe FaceID build,
+ # Eli-approved 2026-12-24 after the plain projection's live
+ # identity grip proved weak): the CLIP ViT-H/14 image encoder
+ # whose penultimate hidden states the Plus projection's
+ # resampler attends to (its clip_embeds -- the attribute
+ # diffusers 0.40 never assigns; the adapter wires it per
+ # reference job in studio_model_swap). SOURCE VERIFIED against
+ # the repo's own HF API listing + the pinned config.json on
+ # 2026-12-24: h94/IP-Adapter @ 018e4027, subfolder
+ # models/image_encoder -- CLIPVisionModelWithProjection,
+ # hidden_size 1280, 32 layers, patch 14, image 224 (the
+ # clip_config declared below, asserted by the catalog tests).
+ # The sibling sdxl_models/image_encoder was REJECTED as the
+ # source: its config is hidden_size 1664 (the ViT-bigG text-side
+ # tower), which the Plus proj_in (2048x1280) cannot consume.
+ # 'files' pins exactly the pair CLIPVisionModelWithProjection
+ # .from_pretrained consumes: models/image_encoder/config.json
+ # (560 B) + models/image_encoder/model.safetensors
+ # (2,528,373,448 B, sha256 6ca9667da1ca9e0b0f75e46bb030f7e01
+ # 1f44f86cbfb8d5a36590fcd7507b030); total 2,528,374,008 B.
+ # The folder ships NO preprocessor_config.json, so the adapter
+ # builds its CLIPImageProcessor from the pinned config's
+ # image_size + the standard CLIP normalization constants --
+ # deterministic, no extra download. OPTIONAL component: SDXL
+ # jobs resolve and run without it (the PR #67 plain-projection
+ # downgrade stands); resolved_entry omits it from the resolved
+ # components when no install record exists, and the adapter
+ # records on every job which identity path it took. It runs
+ # CPU-side and short-lived (encode once per reference, tokens
+ # cached), never through ModelResidency, so gpu_mib=0 is
+ # literal; its real footprint is system RAM (fp32 weights),
+ # declared ram_mib.
+ 'image-sdxl-faceid-clip-vith':dict(engine='image-sdxl',name='SDXL · FaceID Plus CLIP ViT-H/14 image encoder (deluxe identity)',repo='h94/IP-Adapter',revision='018e402774aeeddd60609b4ecdb7e298259dc729',file='models/image_encoder/model.safetensors',files=['models/image_encoder/config.json','models/image_encoder/model.safetensors'],license='Apache 2.0 (adapter code); checkpoint terms per model card',gpu_mib=0,ram_mib=3072,kind='image',adapter='sdxl-diffusers',precision='fp32',loader={'offload':'cpu','runtime':'clip-image-encoder'},component='faceid-clip-encoder',optional=True,clip_config={'hidden_size':1280,'image_size':224,'patch_size':14,'num_hidden_layers':32,'projection_dim':1024}),
  # A diffusers folder model: 'files' pins exactly the pair
  # ControlNetModel.from_pretrained consumes (config.json + the
  # weights bin) out of the repo's several weight files.
@@ -276,19 +309,32 @@ class Models:
   component that is not installed, or whose installed file is gone,
   raises ValueError naming the component and its catalog id, so the
   caller fails the job clean before any load -- nothing ever falls
-  back to a catalog id or a guessed path. Non-SDXL entries (and
+  back to a catalog id or a guessed path. The one exception is a
+  component row marked optional (the deluxe FaceID CLIP encoder):
+  with no install record it is OMITTED from the resolved components
+  -- the adapter reads the omission as 'deluxe unavailable' and
+  records the fallback identity path on the job; a record whose
+  file is gone still raises. Non-SDXL entries (and
   non-checkpoint SDXL rows) return the plain registry entry; their
   adapters manage their own packs exactly as before."""
   reg=registry_entry(id)
   if reg.get('adapter')!='sdxl-diffusers' or CATALOG[id].get('component')!='checkpoint':return reg
   def installed_path(cid,component):
    record=self.state['installed'].get(cid)
-   if not record:raise ValueError('SDXL component not installed: %s (%s) — install it in Settings → Models' % (component,cid))
+   if not record:
+    # An OPTIONAL component (the deluxe FaceID CLIP encoder) is
+    # simply absent from the resolved entry when it has no
+    # install record: the adapter reads that absence as 'deluxe
+    # unavailable' and takes the named fallback path. A record
+    # that exists but whose file is gone is a corrupt install
+    # and still fails strict, optional or not.
+    if CATALOG[cid].get('optional'):return None
+    raise ValueError('SDXL component not installed: %s (%s) — install it in Settings → Models' % (component,cid))
    path=Path(record['path'])
    if not path.exists():raise ValueError('SDXL component file missing: %s (%s) at %s' % (component,cid,path))
    return str(path)
   reg=dict(reg);reg['paths']=[installed_path(id,'checkpoint')]
-  reg['components']={name:installed_path(cid,name) for name,cid in reg['components'].items()}
+  reg['components']={name:path for name,cid in reg['components'].items() if (path:=installed_path(cid,name)) is not None}
   return reg
  def resolved_wan_entry(self,id):
   """Generation-time wiring for the Wan 2.2 plugin (PR 2): the

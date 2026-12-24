@@ -194,10 +194,99 @@ def auditor_venv_python(root):
 # formulas and renames (loaders/unet.py, the "norm.weight" branch),
 # strict-loaded. What is surrendered is stated, never hidden: the
 # Plus resampler's CLIP global-appearance refinement and the v2
-# shortcut boost. True Plus is a separate, download-gated upgrade.
+# shortcut boost. True Plus arrived as the deluxe build (next
+# section): when the optional CLIP encoder component is
+# installed, the Plus projection is kept and wired instead.
 
 FACEID_PROJECTION_PLAIN = (
     'plain (plus-v2 clip half unavailable in diffusers 0.40)')
+
+# ------------------------------------------------------------------
+# FaceID Plus v2 DELUXE wiring (PR: deluxe FaceID build)
+#
+# The plain downgrade above generates, but its live identity grip
+# proved WEAK (2026-12-24 canary pair: the same stranger at the
+# default scale and at ip_adapter_scale 0.9, the knob verified in
+# the job record -- the scale alone is not an identity fix on the
+# plain path). Eli approved building the deluxe branch the same
+# day: the CLIP ViT-H/14 image encoder the Plus design expects
+# (catalog row 'image-sdxl-faceid-clip-vith', an OPTIONAL
+# component), wired by hand the way the working community usage
+# does it (HF diffusers discussion #8595): per reference job, the
+# reference's penultimate CLIP hidden states are assigned to every
+# Plus layer's clip_embeds and shortcut is set True.
+#
+# Both identity paths are NAMED on the job record (the adapter's
+# faceid_projection state, copied onto the job row by
+# studio.finish_sdxl_image): FACEID_PROJECTION_PLUS when the
+# deluxe wiring ran, FACEID_PROJECTION_PLAIN when it did not. A
+# job never silently changes identity paths: with the encoder
+# installed, a deluxe failure is a stated SwapError BEFORE
+# generation, never a quiet mid-job fall back to plain.
+
+FACEID_PROJECTION_PLUS = 'plus (deluxe clip wired)'
+FACEID_CLIP_COMPONENT = 'faceid-clip-encoder'
+# The Plus resampler's expected CLIP token width: proj_in of the
+# installed Plus v2 checkpoint is (2048, 1280) -- the ViT-H/14
+# penultimate hidden size. The wiring refuses any encoder whose
+# tokens do not match the resident projection's proj_in.
+FACEID_CLIP_HIDDEN = 1280
+
+
+def clip_encoder_folder(path):
+    """Resolve an installed FaceID CLIP encoder component path to
+    the folder CLIPVisionModelWithProjection.from_pretrained
+    consumes (the one holding config.json). The installed record
+    path is the primary weights file (models/image_encoder/
+    model.safetensors under the install root), whose parent IS
+    the encoder folder; a folder record resolves to itself, or
+    to its models/image_encoder subfolder when the record roots
+    at the component install folder. None when no config.json is
+    found at any candidate -- a stated failure at wiring time,
+    never a guessed path. Pure path logic, unit-testable."""
+    p = Path(path)
+    candidates = []
+    if p.is_dir():
+        candidates += [p, p / 'models' / 'image_encoder']
+    else:
+        candidates += [p.parent, p.parent.parent]
+    for folder in candidates:
+        if (folder / 'config.json').is_file():
+            return folder
+    return None
+
+
+def faceid_clip_embeds(tokens, torch, dtype=None, device=None):
+    """Build the 4D clip_embeds the Plus projection's forward
+    consumes from ONE reference's penultimate CLIP hidden states.
+
+    tokens is (1, seq, hidden) -- batch 1, the encoder's
+    hidden_states[-2] for the reference image. The result is
+    (2, 1, seq, hidden): dim 0 is the CFG row pair the ID entry
+    already established (row 0 unconditional, row 1 conditional),
+    dim 1 is num_images=1. Row 0 is ZEROS -- the same convention
+    as the ID entry's negative half (encode_image's uncond
+    treatment) -- and row 1 is the reference's real tokens; the
+    resampler blocks attend to these as their cross-attention
+    context (embeddings.py in the pinned diffusers). Cast to the
+    projection's dtype/device by the caller via dtype/device.
+    """
+    if tokens.dim() == 2:
+        tokens = tokens.unsqueeze(0)
+    if tokens.dim() != 3 or tokens.shape[0] != 1:
+        raise SwapError(
+            'FaceID CLIP tokens must be one reference\'s hidden '
+            'states (1, seq, hidden), got shape %s'
+            % (tuple(tokens.shape),))
+    tokens = tokens.unsqueeze(1)
+    cast = {}
+    if dtype is not None:
+        cast['dtype'] = dtype
+    if device is not None:
+        cast['device'] = device
+    if cast:
+        tokens = tokens.to(**cast)
+    return torch.cat([torch.zeros_like(tokens), tokens], dim=0)
 
 _FACEID_ID_PATH_KEYS = ('proj.0.weight', 'proj.0.bias',
                         'proj.2.weight', 'proj.2.bias',
@@ -337,9 +426,18 @@ class SdxlAdapter:
         # job record's window onto the swap): None until FaceID is
         # attached, 'plain' when the loaded projection already is
         # the plain class, FACEID_PROJECTION_PLAIN when a Plus v2
-        # projection was downgraded by _swap_plus_projection.
+        # projection was downgraded by _swap_plus_projection,
+        # FACEID_PROJECTION_PLUS when the deluxe wiring ran for a
+        # reference job (stamped by _wire_deluxe_projection).
         self.faceid_projection = None
         self._faceid_sd_cache = {}
+        # Deluxe FaceID state: _deluxe_available is set per build
+        # by _apply_faceid_projection (Plus layers present AND
+        # the optional CLIP encoder component installed); the
+        # per-reference CLIP tokens are cached like the ID
+        # embeddings -- a battery on one anchor encodes once.
+        self._deluxe_available = False
+        self._clip_tokens_cache = {}
 
     def _checkpoint_path(self, entry):
         for path in entry.get('paths') or []:
@@ -369,10 +467,14 @@ class SdxlAdapter:
         ip_path = components.get('ip-adapter-faceid')
         if not (ip_path and Path(ip_path).exists()):
             ip_path = None
+        clip_path = components.get(FACEID_CLIP_COMPONENT)
+        if not (clip_path and Path(clip_path).exists()):
+            clip_path = None
         self._load_ctx = {'checkpoint': checkpoint,
                           'loader': entry.get('loader') or {},
                           'controlnet_path': cn_path,
-                          'ip_path': ip_path}
+                          'ip_path': ip_path,
+                          'clip_path': clip_path}
         self._controlnet_installed = cn_path is not None
         # Initial variant preserves the pre-fix load behavior (the
         # ControlNet variant when the component is installed);
@@ -460,7 +562,7 @@ class SdxlAdapter:
                 # component itself; Plus v2 loads with it.
                 pipe.load_lora_weights(folder, weight_name=lora_name)
             self.ip_loaded = True
-            self._swap_plus_projection(pipe, ip_path)
+            self._apply_faceid_projection(pipe, ip_path)
         return pipe
 
     def _faceid_image_proj_state_dict(self, folder, weight_name):
@@ -497,6 +599,37 @@ class SdxlAdapter:
                 'cannot verify the projection branch')
         self._faceid_sd_cache[key] = sd
         return sd
+
+    def _apply_faceid_projection(self, pipe, ip_path):
+        """Decide, per pipe build, which FaceID identity path is
+        in force -- and record it. Plus layers present AND the
+        deluxe CLIP encoder component installed: the Plus
+        projection is KEPT and _deluxe_available is set; the
+        clip_embeds wiring itself happens per reference job in
+        generate() (the tokens are the reference's, not the
+        pipe's), and faceid_projection is stamped
+        FACEID_PROJECTION_PLUS only when that wiring actually
+        runs. Plus layers without the encoder: the PR #67 plain
+        downgrade, exactly as before. No Plus layers: the plain
+        recording _swap_plus_projection already makes."""
+        self._deluxe_available = False
+        unet = getattr(pipe, 'unet', None)
+        hid = getattr(unet, 'encoder_hid_proj', None)
+        layers = getattr(hid, 'image_projection_layers', None)
+        clip_path = (self._load_ctx or {}).get('clip_path')
+        if layers is not None and clip_path and any(
+                type(layer).__name__
+                == 'IPAdapterFaceIDPlusImageProjection'
+                for layer in layers):
+            self._deluxe_available = True
+            self.faceid_projection = None
+            LOG.info(
+                'SDXL FaceID projection: Plus kept -- the deluxe '
+                'CLIP ViT-H encoder is installed (%s); clip_embeds '
+                'will be wired per reference job and recorded as '
+                '%s', clip_path, FACEID_PROJECTION_PLUS)
+            return
+        self._swap_plus_projection(pipe, ip_path)
 
     def _swap_plus_projection(self, pipe, ip_path):
         """Downgrade a Plus v2 FaceID projection to the plain one,
@@ -562,6 +695,158 @@ class SdxlAdapter:
             'nothing assigns); the ArcFace ID path and the '
             'companion LoRA are fully in force',
             FACEID_PROJECTION_PLAIN)
+
+    # --------------------------------------------------------------
+    # Deluxe FaceID: the CLIP ViT-H encode + Plus wiring.
+    #
+    # Placement choice, stated: the encoder is NOT resident and
+    # never joins ModelResidency (it must not evict the SDXL
+    # checkpoint, and gpu_mib=0 on its catalog row is literal).
+    # It loads CPU-side, per NEW reference, inside _clip_tokens,
+    # and is released as soon as that reference's tokens exist;
+    # the tokens themselves are cached per reference on the
+    # adapter, so a battery reusing one anchor pays the encode
+    # exactly once. The cost per new reference: one ~2.5 GB read
+    # plus a CPU forward at 224px -- seconds-to-a-minute of CPU,
+    # zero VRAM, against a generation measured in minutes.
+
+    def _clip_tokens(self, reference):
+        """The reference image's penultimate CLIP ViT-H hidden
+        states, (1, seq, hidden) fp32 on CPU, cached per
+        reference. Any failure -- component path unresolvable,
+        stack missing, encode error, unexpected output shape --
+        is a stated SwapError: with the deluxe path chosen, a
+        failed encode fails the job, it never degrades the job
+        to the plain path mid-flight."""
+        key, image_path, is_temp = self._reference_file(reference)
+        try:
+            if key in self._clip_tokens_cache:
+                return self._clip_tokens_cache[key]
+            clip_path = (self._load_ctx or {}).get('clip_path')
+            if not clip_path:
+                raise SwapError(
+                    'deluxe FaceID wiring requested but the CLIP '
+                    'ViT-H encoder component is not installed for '
+                    'this checkpoint (install '
+                    'image-sdxl-faceid-clip-vith in Settings → '
+                    'Models)')
+            folder = clip_encoder_folder(clip_path)
+            if folder is None:
+                raise SwapError(
+                    'deluxe FaceID encoder folder cannot be '
+                    'resolved from the installed component path '
+                    '%s (no config.json at the encoder folder)'
+                    % clip_path)
+            try:
+                import torch
+                from transformers import (
+                    CLIPImageProcessor, CLIPVisionModelWithProjection)
+            except Exception as exc:
+                raise SwapError(
+                    'deluxe FaceID encoder stack unavailable '
+                    '(transformers): %s' % exc)
+            try:
+                # fp32 on CPU deliberately: the encode is
+                # short-lived and precision is worth more than
+                # the seconds fp16 would save.
+                model = CLIPVisionModelWithProjection.from_pretrained(
+                    str(folder), torch_dtype=torch.float32)
+                model.eval()
+                # The pinned folder ships no
+                # preprocessor_config.json; the processor is the
+                # pinned config's image_size + the standard CLIP
+                # normalization constants -- the exact values the
+                # upstream ViT-H preprocessor carries.
+                size = int(model.config.image_size)
+                processor = CLIPImageProcessor(
+                    size={'shortest_edge': size},
+                    crop_size={'height': size, 'width': size},
+                    image_mean=[0.48145466, 0.4578275, 0.40821073],
+                    image_std=[0.26862954, 0.26130258, 0.27577711],
+                    do_resize=True, do_center_crop=True,
+                    do_normalize=True, do_convert_rgb=True)
+                from PIL import Image
+                with Image.open(image_path) as opened:
+                    image = opened.convert('RGB')
+                inputs = processor(images=image, return_tensors='pt')
+                with torch.no_grad():
+                    outputs = model(**inputs,
+                                    output_hidden_states=True)
+                tokens = outputs.hidden_states[-2].detach().to(
+                    'cpu', torch.float32)
+            except SwapError:
+                raise
+            except Exception as exc:
+                raise SwapError(
+                    'deluxe FaceID CLIP encode failed: %s' % exc)
+            if tokens.dim() != 3 or tokens.shape[0] != 1:
+                raise SwapError(
+                    'deluxe FaceID CLIP encode produced an '
+                    'unexpected hidden-state shape %s (expected '
+                    '(1, seq, %d))'
+                    % (tuple(tokens.shape), FACEID_CLIP_HIDDEN))
+            self._clip_tokens_cache[key] = tokens
+            return tokens
+        finally:
+            if is_temp:
+                try:
+                    image_path.unlink()
+                except OSError:
+                    pass
+
+    def _wire_deluxe_projection(self, pipe, reference):
+        """Assign the reference's CLIP tokens to every Plus
+        layer on the resident pipe and switch its shortcut on --
+        the two steps diffusers 0.40 never performs (community
+        usage, HF discussion #8595, does them by hand). Runs per
+        reference job, BEFORE the pipeline call; the tokens are
+        cast to each layer's own dtype/device at assignment time.
+        A pipe with no Plus layer to wire, or tokens whose hidden
+        size disagrees with the layer's proj_in, is a stated
+        SwapError -- the generation never starts on a half-wired
+        projection."""
+        unet = getattr(pipe, 'unet', None)
+        hid = getattr(unet, 'encoder_hid_proj', None)
+        layers = getattr(hid, 'image_projection_layers', None) \
+            or []
+        plus = [layer for layer in layers
+                if type(layer).__name__
+                == 'IPAdapterFaceIDPlusImageProjection']
+        if not plus:
+            raise SwapError(
+                'deluxe FaceID wiring: the resident pipeline '
+                'carries no Plus projection to wire (the build '
+                'recorded the deluxe path, the pipe does not '
+                'have it)')
+        tokens = self._clip_tokens(reference)
+        import torch
+        for layer in plus:
+            proj_in = getattr(layer, 'proj_in', None)
+            expected = getattr(proj_in, 'in_features', None)
+            if expected is not None \
+                    and int(tokens.shape[-1]) != int(expected):
+                raise SwapError(
+                    'deluxe FaceID CLIP tokens have hidden size '
+                    '%d but the Plus projection expects %d '
+                    '(proj_in) -- the installed encoder is not '
+                    'the ViT-H/14 this checkpoint\'s Plus half '
+                    'consumes'
+                    % (int(tokens.shape[-1]), int(expected)))
+            dtype = device = None
+            try:
+                param = next(layer.parameters())
+                dtype, device = param.dtype, param.device
+            except Exception:
+                pass
+            layer.clip_embeds = faceid_clip_embeds(
+                tokens, torch, dtype=dtype, device=device)
+            layer.shortcut = True
+        self.faceid_projection = FACEID_PROJECTION_PLUS
+        LOG.info(
+            'SDXL FaceID projection: %s -- clip_embeds wired from '
+            'the deluxe CLIP ViT-H encoder (tokens %s), shortcut '
+            'on, on %d Plus layer(s)',
+            FACEID_PROJECTION_PLUS, tuple(tokens.shape), len(plus))
 
     def _ensure_variant(self, needed):
         """Make the resident pipe the variant this job's shape
@@ -745,6 +1030,8 @@ class SdxlAdapter:
         self._face_app = None
         self.ip_loaded = False
         self.faceid_projection = None
+        self._deluxe_available = False
+        self._clip_tokens_cache = {}
         self.controlnet_loaded = False
         self.prompt_defaults = {}
         self.clip_skip = None
@@ -818,6 +1105,15 @@ class SdxlAdapter:
                 raise SwapError('reference image supplied but the '
                                 'IP-Adapter FaceID weights are not '
                                 'installed for this checkpoint')
+            if self._deluxe_available:
+                # Deluxe path, chosen at build time: wire the
+                # Plus projection with THIS reference's CLIP
+                # tokens before anything else touches the pipe.
+                # A wiring failure is a stated SwapError here --
+                # the job fails named, it never falls back to the
+                # plain path mid-job.
+                self._wire_deluxe_projection(self.pipe,
+                                             reference_image)
             if ip_adapter_scale is not None:
                 self.pipe.set_ip_adapter_scale(
                     float(ip_adapter_scale))

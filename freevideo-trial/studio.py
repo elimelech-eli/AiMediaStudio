@@ -672,6 +672,14 @@ class Studio:
         except Exception as exc:
             row.update(status='failed',message=str(exc))
         finally:
+            # The FaceID identity path this job actually took
+            # (deluxe Plus wiring vs the plain downgrade vs an
+            # already-plain projection), named on the record by
+            # the adapter -- a job never silently changes
+            # identity paths, and a failed job's record still
+            # says which path it was on when it failed.
+            projection=getattr(adapter,'faceid_projection',None)
+            if projection:row['faceid_projection']=projection
             LOG.record('error' if row.get('status')=='failed' else 'info','image','SDXL image generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
