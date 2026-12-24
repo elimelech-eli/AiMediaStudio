@@ -669,5 +669,288 @@ class QueueContentPackWiringTests(unittest.TestCase):
         self.assertFalse(seen)
 
 
+# --- Wan 2.2 TI2V-5B plugin (Pluggable Models PR 2) ---
+# Same discipline as the SDXL sections: real CATALOG/registry/
+# residency/JobQueue construction; canned HF manifest carrying the
+# values verified from Wan-AI/Wan2.2-TI2V-5B-Diffusers on
+# 2026-12-24; stub folder installs in a temp data tree; the real
+# pipe boundary is faked only where model weights would be needed.
+# No downloads, no GPU.
+
+from studio_model_swap import WanAdapter, default_adapters
+
+WAN_ID = 'video-wan22-ti2v-5b'
+WAN_FILES = [
+    ('model_index.json', 499, None, 'fe52bfbdc8e5bbc8a6a607dd301f6e1ab0889cd1'),
+    ('scheduler/scheduler_config.json', 820, None, '950d26faea717c8902ee197982026cb9c1b6463e'),
+    ('text_encoder/config.json', 855, None, 'ab4a73bce055c6e32e66133032dcb3adfb26ee8d'),
+    ('text_encoder/model-00001-of-00003.safetensors', 4935812536, 'a8e861969c7433e707cc5a74065d795d36cca07ec96eb6763eb4083df7248f58', None),
+    ('text_encoder/model-00002-of-00003.safetensors', 4983103192, 'd57d948ece4837d850b7a859a4415121d57cacf8b9ee1d4db200c67f592902d7', None),
+    ('text_encoder/model-00003-of-00003.safetensors', 1442935480, '0da9ee284e21d1406df708788db1d502d95d75f69faa25cd26151bf8829b7c5f', None),
+    ('text_encoder/model.safetensors.index.json', 22476, None, 'f3d3d4da90eb33e14c92d88ea346370fa3c0b5b2'),
+    ('tokenizer/special_tokens_map.json', 7079, None, '2ed25bf989a28d20b5d4b5822fbc24666d12a6f7'),
+    ('tokenizer/spiece.model', 4548313, 'e3909a67b780650b35cf529ac782ad2b6b26e6d1f849d3fbb6a872905f452458', None),
+    ('tokenizer/tokenizer.json', 16837459, '20a46ac256746594ed7e1e3ef733b83fbc5a6f0922aa7480eda961743de080ef', None),
+    ('tokenizer/tokenizer_config.json', 61758, None, '09d434f9457238f697f4c208aab47f58caa15bfe'),
+    ('transformer/config.json', 495, None, '8180887e8ed86e4fd842824fb15fcabf43d19512'),
+    ('transformer/diffusion_pytorch_model-00001-of-00005.safetensors', 4978254344, '511bec832a201caa410d09c5ce7dbbf8ad2708c345d82038f684fc74cce982be', None),
+    ('transformer/diffusion_pytorch_model-00002-of-00005.safetensors', 4846784976, '7c42724912b1911429125dc50c0e9a49ccbada5a601b657d4ed2e15e7597c193', None),
+    ('transformer/diffusion_pytorch_model-00003-of-00005.safetensors', 4972658392, 'e9c3d0c76de786566382f8258101fea973ae37681c6e9fe0e5fe1fb93b806424', None),
+    ('transformer/diffusion_pytorch_model-00004-of-00005.safetensors', 4846785080, 'a331121771790939678db6f585553fd5184609f7d02593c699a4d241b0d834c5', None),
+    ('transformer/diffusion_pytorch_model-00005-of-00005.safetensors', 354751840, '78b655685c47efdb2349f36826bb101264e9f212a16325d584aeb5f53c88e719', None),
+    ('transformer/diffusion_pytorch_model.safetensors.index.json', 73297, None, '4ced518ff3eb023a0477eeab55f2a4d45d6fd43a'),
+    ('vae/config.json', 1701, None, '29f65bc63e9daadb95e4c1a8344d162be4b7d533'),
+    ('vae/diffusion_pytorch_model.safetensors', 2818777808, '62cd18f19438e35b32ac63020e2852f566e9b02f46b6cdbd87972a356e3c6f4b', None),
+]
+WAN_TOTAL_BYTES = 34201418400
+
+
+def wan_meta():
+    siblings = []
+    for name, size, sha, blob in WAN_FILES:
+        row = {'rfilename': name}
+        if sha:
+            row['lfs'] = {'size': size, 'sha256': sha}
+        else:
+            row['size'] = size
+            row['blobId'] = blob
+        siblings.append(row)
+    # A decoy the pinned 'files' set must exclude.
+    siblings.append({'rfilename': 'assets/logo.png', 'size': 56322,
+                     'blobId': 'd' * 40})
+    return {'sha': 'b8fff7315c768468a5333511427288870b2e9635',
+            'siblings': siblings}
+
+
+class WanCatalogTests(unittest.TestCase):
+    def test_registry_row_normalizes_as_video_plugin(self):
+        row = registry_entry(WAN_ID)
+        self.assertEqual(row['kind'], 'video')
+        self.assertEqual(row['engine'], 'video-wan')
+        self.assertEqual(row['adapter'], 'wan-diffusers')
+        self.assertEqual(row['precision'], 'fp8-e4m3-loadtime')
+        self.assertEqual(row['vram_mib'], row['gpu_mib'])
+        self.assertEqual(row['loader']['transformer_dtype'],
+                         'fp8-e4m3')
+        self.assertTrue(row['loader']['vae_tiling'])
+        self.assertTrue(row['loader']['vae_slicing'])
+        self.assertEqual(row['loader']['text_encoders'], 'cpu')
+        self.assertFalse(CATALOG[WAN_ID].get('unsupported'))
+        # The H3 champion route is untouched and stays the default.
+        self.assertEqual(registry_entry('video-h3')['adapter'],
+                         'video')
+
+    def test_plan_pins_exactly_the_diffusers_model_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Models(Path(tmp), opener=FakeHF(wan_meta()))
+            plan = models.plan(WAN_ID)
+        self.assertEqual(plan['revision'],
+                         'b8fff7315c768468a5333511427288870b2e9635')
+        self.assertEqual({f['file'] for f in plan['files']},
+                         {name for name, *_ in WAN_FILES})
+        self.assertEqual(plan['bytes'], WAN_TOTAL_BYTES)
+        shard = next(f for f in plan['files']
+                     if f['file'].endswith(
+                         'diffusion_pytorch_model-00001-of-00005'
+                         '.safetensors'))
+        self.assertEqual(
+            shard['sha256'],
+            '511bec832a201caa410d09c5ce7dbbf8ad2708c345d82038f684fc'
+            '74cce982be')
+
+    def test_plan_missing_pinned_file_fails(self):
+        meta = wan_meta()
+        meta['siblings'] = [s for s in meta['siblings']
+                            if s['rfilename']
+                            != 'vae/diffusion_pytorch_model.safetensors']
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Models(Path(tmp), opener=FakeHF(meta))
+            with self.assertRaisesRegex(ValueError,
+                                        'Pinned files missing'):
+                models.plan(WAN_ID)
+
+
+class WanCapturePipe:
+    def __init__(self):
+        self.kwargs = None
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        return SimpleNamespace(frames=[['frame0', 'frame1']])
+
+
+class WanAdapterTests(unittest.TestCase):
+    def test_no_install_fails_clean_named(self):
+        adapter = WanAdapter()
+        with self.assertRaisesRegex(SwapError, 'not installed'):
+            adapter.load(WAN_ID, {'paths': [], 'loader': {}})
+        with self.assertRaisesRegex(SwapError, 'path is missing'):
+            adapter.load(WAN_ID,
+                         {'paths': ['/no/such/wan-folder'],
+                          'loader': {}})
+
+    def test_default_adapters_register_wan(self):
+        adapters = default_adapters()
+        self.assertIsInstance(adapters['wan-diffusers'], WanAdapter)
+        self.assertIsInstance(adapters['video'], ManagedAdapter)
+
+    def make_resident(self):
+        adapter = WanAdapter()
+        adapter.pipe = WanCapturePipe()
+        adapter.loaded = WAN_ID
+        return adapter
+
+    def test_segment_defaults_are_the_8gb_envelope(self):
+        adapter = self.make_resident()
+        frames = adapter.generate_segment('a woman dancing')
+        self.assertEqual(frames, ['frame0', 'frame1'])
+        kwargs = adapter.pipe.kwargs
+        self.assertEqual(kwargs['num_frames'], 121)  # 5s @ 24fps
+        self.assertEqual(kwargs['width'], 832)
+        self.assertEqual(kwargs['height'], 480)
+        self.assertNotIn('image', kwargs)  # text-to-video
+
+    def test_segment_image_to_video_forwards_first_frame(self):
+        adapter = self.make_resident()
+        adapter.generate_segment('continue the motion',
+                                 image='anchor.png')
+        self.assertEqual(adapter.pipe.kwargs['image'], 'anchor.png')
+
+    def test_segment_frame_rule_fails_clean(self):
+        adapter = self.make_resident()
+        with self.assertRaisesRegex(SwapError, r'4n\+1'):
+            adapter.generate_segment('x', num_frames=120)
+
+    def test_generate_without_residency_fails_clean(self):
+        with self.assertRaisesRegex(SwapError, 'no resident'):
+            WanAdapter().generate_segment('x')
+
+    def test_write_segment_exports_the_workflow_artifact(self):
+        adapter = WanAdapter()
+        seen = {}
+        def exporter(frames, target, fps):
+            seen.update(frames=frames, target=target, fps=fps)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = adapter.write_segment(['f'], tmp, exporter=exporter)
+            self.assertEqual(out, str(Path(tmp) / 'video.mp4'))
+        self.assertEqual(seen['fps'], 24)
+        self.assertEqual(seen['frames'], ['f'])
+
+    def test_residency_swaps_managed_video_for_wan(self):
+        wan = FakeAdapter()
+        managed = FakeAdapter()
+        residency = ModelResidency(
+            adapters={'wan-diffusers': wan, 'video': managed},
+            probe=lambda: 8000)
+        residency.ensure('video-h3', entry(adapter='video'))
+        report = residency.ensure(
+            WAN_ID, entry(adapter='wan-diffusers', vram=6800))
+        self.assertTrue(report['swapped'])
+        self.assertEqual(managed.unloads, ['video-h3'])
+        self.assertEqual(wan.loads, [WAN_ID])
+        self.assertEqual(residency.resident, WAN_ID)
+
+
+class WanResolvedEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_resolves_to_installed_folder(self):
+        stub_install(self.root, WAN_ID, [])
+        models = Models(self.root)
+        reg = models.resolved_wan_entry(WAN_ID)
+        self.assertEqual(reg['paths'], [str(self.root / WAN_ID)])
+        self.assertEqual(reg['adapter'], 'wan-diffusers')
+        self.assertEqual(reg['kind'], 'video')
+
+    def test_not_installed_fails_naming_the_model(self):
+        models = Models(self.root)
+        with self.assertRaisesRegex(
+                ValueError,
+                r'Wan 2.2 model not installed: video-wan22-ti2v-5b'):
+            models.resolved_wan_entry(WAN_ID)
+
+
+class QueueWanWiringTests(unittest.TestCase):
+    """The real JobQueue + a real Models registry over a temp data
+    tree, engine 'video': a Wan job reaches residency with its
+    installed folder resolved and its segment settings (including
+    continue_from chaining) untouched; not installed fails the job
+    clean, named, before the H3 route is ever dispatched."""
+
+    def setUp(self):
+        from workspace_store import WorkspaceStore
+        from studio_queue import JobQueue
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.store = WorkspaceStore(base / 'workspaces')
+        self.w = self.store.create('Wan wiring test')['id']
+        self.models_root = base / 'models'
+        self.launched = []
+        hub = SimpleNamespace(store=self.store, gate=threading.RLock(),
+                              reserved=False, instances={},
+                              busy=lambda **kw: False,
+                              models=Models(self.models_root))
+        def start(engine, value):
+            self.launched.append((engine, value))
+        st = SimpleNamespace(
+            chat=SimpleNamespace(stop=lambda: None),
+            start=lambda v: start('video', v),
+            start_image=lambda v: start('image', v),
+            voice=SimpleNamespace(start=lambda v: start('voice', v),
+                                  cancel=lambda: None),
+            cancel=lambda: None, cancel_image=lambda: None,
+            image_service=None)
+        hub.studio = lambda w: st
+        self.hub = hub
+        self.queue = JobQueue(hub)
+        self.queue.available_gpu = lambda row: True
+
+    def job(self, row):
+        return next(j for j in self.queue.doc['jobs']
+                    if j['id'] == row['id'])
+
+    def test_wan_segment_job_reaches_residency_settings_untouched(self):
+        stub_install(self.models_root, WAN_ID, [])
+        self.hub.models = Models(self.models_root)
+        seen = []
+        self.queue.residency = SimpleNamespace(
+            ensure=lambda mid, e: seen.append((mid, e)))
+        row = self.queue.enqueue(
+            self.w, 'video',
+            dict(prompt='she dances', model_id=WAN_ID,
+                 continue_from='segment-prev'))
+        self.queue.tick()
+        self.assertEqual(len(self.launched), 1)
+        engine, settings = self.launched[0]
+        self.assertEqual(engine, 'video')
+        self.assertEqual(settings['model_id'], WAN_ID)
+        self.assertEqual(settings['continue_from'], 'segment-prev')
+        mid, reg = seen[0]
+        self.assertEqual(mid, WAN_ID)
+        self.assertEqual(reg['paths'],
+                         [str(self.models_root / WAN_ID)])
+
+    def test_wan_not_installed_fails_clean_named_no_dispatch(self):
+        row = self.queue.enqueue(self.w, 'video',
+                                 dict(prompt='she dances',
+                                      model_id=WAN_ID))
+        self.queue.tick()
+        job = self.job(row)
+        self.assertEqual(job['status'], 'failed')
+        self.assertIn('Wan 2.2 model not installed', job['message'])
+        self.assertFalse(self.launched)
+
+    def test_h3_job_without_model_id_dispatches_as_before(self):
+        row = self.queue.enqueue(self.w, 'video',
+                                 dict(prompt='she dances'))
+        self.queue.tick()
+        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(self.job(row)['status'], 'running')
+
+
 if __name__ == '__main__':
     unittest.main()
