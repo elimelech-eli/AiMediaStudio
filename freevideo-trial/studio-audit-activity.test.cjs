@@ -14,8 +14,11 @@ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 // missing or unprovisionable Python is a failure, not a silent pass.
 const PILLOW='pillow==12.3.0';
 function runSuite(exe){
+ // 300s cap (raised from 180s, 2026-12-24): under the parallel
+ // node --test CI load the suite's real-HTTP tests can take far
+ // longer than their local runtime; the cap only guards true hangs.
  return spawnSync(exe,['-m','unittest','test_studio_audit_activity','-v'],
-  {cwd:__dirname,encoding:'utf8',timeout:180000,
+  {cwd:__dirname,encoding:'utf8',timeout:300000,
    env:{...process.env,PYTHONPATH:[__dirname,path.join(__dirname,'FreeVideo')].join(path.delimiter)}});
 }
 function runnable(exe){
@@ -47,8 +50,13 @@ test('python audit activity + gate origin suite passes',()=>{
   const vpy=process.platform==='win32'
    ?path.join(dir,'Scripts','python.exe')
    :path.join(dir,'bin','python');
-  const pip=spawnSync(vpy,['-m','pip','install','--quiet',PILLOW],
+  // One retry (2026-12-24): a single transient network hiccup in
+  // CI used to fail the whole suite at this provisioning step.
+  let pip=spawnSync(vpy,['-m','pip','install','--quiet',PILLOW],
    {encoding:'utf8',timeout:300000});
+  if(pip.status!==0)
+   pip=spawnSync(vpy,['-m','pip','install','--quiet',PILLOW],
+    {encoding:'utf8',timeout:300000});
   assert.equal(pip.status,0,
    'pip install '+PILLOW+' failed: '+(pip.stdout||'')+(pip.stderr||''));
   const run=runSuite(vpy);
