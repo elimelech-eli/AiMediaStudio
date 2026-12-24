@@ -945,6 +945,236 @@ class WanAdapterTests(unittest.TestCase):
         self.assertEqual(residency.resident, WAN_ID)
 
 
+# --- Wan import surface (PR #72) ---
+# The PR #59 adapter imported UMT5EncoderModel from diffusers. The
+# class is a TRANSFORMERS export; diffusers has never carried it --
+# diffusers' own Wan pipeline imports it from transformers. No test
+# had ever exercised WanAdapter.load's import block (the Wan tests
+# above stop at the not-installed guards), so the defect slept until
+# the first real Wan job (ffde508e, 2026-12-25) died at swap with
+# "cannot import name 'UMT5EncoderModel' from 'diffusers'". These
+# tests walk the adapter's ACTUAL imports (AST over the real
+# studio_model_swap.py) against the recorded pinned-API surface
+# (wan_pinned_api.json -- derived mechanically from the pinned
+# libraries' published source, see the fixture's 'derivation'), and
+# drive load() against a fake stack that mirrors that surface
+# faithfully: UMT5 lives in fake transformers ONLY, so a mis-sourced
+# import fails here exactly as it failed live.
+
+import ast as _ast
+import studio_model_swap as _swap_module
+
+WAN_PINNED_API = json.loads(
+    (Path(__file__).parent / 'wan_pinned_api.json').read_text(
+        encoding='utf-8'))
+
+
+def wan_adapter_imports():
+    """Every (module, name) the WanAdapter class imports, read from
+    the real source. name is None for a bare 'import module'."""
+    tree = _ast.parse(Path(_swap_module.__file__).read_text(
+        encoding='utf-8'))
+    pairs = set()
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.ClassDef) and node.name == 'WanAdapter':
+            for sub in _ast.walk(node):
+                if isinstance(sub, _ast.ImportFrom) and sub.module:
+                    for alias in sub.names:
+                        pairs.add((sub.module, alias.name))
+                elif isinstance(sub, _ast.Import):
+                    for alias in sub.names:
+                        pairs.add((alias.name.split('.')[0], None))
+    return pairs
+
+
+class WanImportSurfaceTests(unittest.TestCase):
+    def test_every_adapter_import_resolves_in_the_pinned_surface(self):
+        modules = WAN_PINNED_API['modules']
+        stdlib = set(WAN_PINNED_API['stdlib']['modules'])
+        absent = WAN_PINNED_API['absent']
+        pairs = wan_adapter_imports()
+        self.assertTrue(pairs)
+        for module, name in sorted(pairs):
+            if module in stdlib:
+                continue  # stdlib: recorded, not a stack surface
+            self.assertIn(
+                module, modules,
+                'WanAdapter imports from unrecorded module %r -- '
+                'verify it against the pinned source and record it '
+                'in wan_pinned_api.json before trusting it' % (module,))
+            if name is None:
+                continue  # bare module import; declared in the fixture
+            self.assertNotIn(
+                name, absent.get(module, []),
+                'WanAdapter imports %s from %s, where the pinned '
+                'surface verifiably does NOT carry it (the PR #72 '
+                'defect)' % (name, module))
+            exports = modules[module].get('exports')
+            self.assertIsNotNone(
+                exports,
+                'module %r is recorded without an export surface; '
+                'record one in wan_pinned_api.json' % (module,))
+            self.assertIn(
+                name, exports,
+                'WanAdapter imports %s from %s, which is not in the '
+                'recorded pinned surface for that module -- verify '
+                'against the pinned source and record it, or fix '
+                'the import' % (name, module))
+
+    def test_the_walk_is_not_vacuous(self):
+        # The load-bearing imports of the adapter as built; if a
+        # refactor removes or reroutes one, this test -- not a GPU
+        # job at 2 AM -- is where that surfaces.
+        pairs = wan_adapter_imports()
+        for expected in (('diffusers', 'WanPipeline'),
+                         ('diffusers', 'WanTransformer3DModel'),
+                         ('diffusers', 'AutoencoderKLWan'),
+                         ('diffusers.utils', 'export_to_video'),
+                         ('transformers', 'UMT5EncoderModel'),
+                         ('torch', None)):
+            self.assertIn(expected, pairs)
+
+    def test_umt5_never_comes_from_diffusers(self):
+        # The PR #72 defect as a named regression.
+        self.assertIn('UMT5EncoderModel',
+                      WAN_PINNED_API['absent']['diffusers'])
+        self.assertNotIn(('diffusers', 'UMT5EncoderModel'),
+                         wan_adapter_imports())
+        self.assertIn('UMT5EncoderModel',
+                      WAN_PINNED_API['modules']['transformers']
+                      ['exports'])
+
+    def test_fixture_pins_match_the_provisioning_pins(self):
+        # The fixture is only meaningful while it describes the
+        # stack the repo actually provisions (the same constraint
+        # files the studio-runtime-pins guard reads).
+        root = Path(__file__).parent / 'FreeVideo' / 'constraints'
+        unified = (root / 'unified.txt').read_text(encoding='utf-8')
+        portable = (root / 'windows-portable.txt').read_text(
+            encoding='utf-8')
+        self.assertIn('transformers==%s'
+                      % WAN_PINNED_API['pins']['transformers'],
+                      unified)
+        self.assertIn('diffusers==%s'
+                      % WAN_PINNED_API['pins']['diffusers'], portable)
+
+
+def fake_wan_stack():
+    """sys.modules stand-ins mirroring the recorded pinned surface:
+    the Wan classes + export_to_video in fake diffusers, the text
+    encoder class in fake transformers ONLY. Returns (modules,
+    sink); sink records every built component by role."""
+    sink = {}
+
+    class Component:
+        def __init__(self, label):
+            self.label = label
+            self.load_call = None
+            self.to_calls = []
+            self.tiling = False
+            self.slicing = False
+
+        def to(self, device):
+            self.to_calls.append(device)
+            return self
+
+        def enable_tiling(self):
+            self.tiling = True
+
+        def enable_slicing(self):
+            self.slicing = True
+
+    def component_class(label):
+        class C(Component):
+            @classmethod
+            def from_pretrained(cls, path, **kwargs):
+                comp = cls(label)
+                comp.load_call = (path, kwargs)
+                sink[label] = comp
+                return comp
+        return C
+
+    class FakePipe:
+        def __init__(self, path, **kwargs):
+            self.load_call = (path, kwargs)
+            self.text_encoder = kwargs['text_encoder']
+            self.transformer = kwargs['transformer']
+            self.vae = kwargs['vae']
+            self.offloaded = False
+
+        def enable_model_cpu_offload(self):
+            self.offloaded = True
+
+    class WanPipeline:
+        @classmethod
+        def from_pretrained(cls, path, **kwargs):
+            pipe = FakePipe(path, **kwargs)
+            sink['pipeline'] = pipe
+            return pipe
+
+    torch = SimpleNamespace(
+        bfloat16='bf16', float32='f32', float8_e4m3fn='fp8-e4m3',
+        Generator=object,
+        cuda=SimpleNamespace(is_available=lambda: False,
+                             empty_cache=lambda: None))
+    diffusers = SimpleNamespace(
+        AutoencoderKLWan=component_class('vae'),
+        WanTransformer3DModel=component_class('transformer'),
+        WanPipeline=WanPipeline)
+    transformers = SimpleNamespace(
+        UMT5EncoderModel=component_class('text_encoder'))
+    modules = {'torch': torch, 'diffusers': diffusers,
+               'transformers': transformers}
+    return modules, sink
+
+
+class WanLoadStackTests(unittest.TestCase):
+    def test_load_against_the_faithful_fake_stack(self):
+        import sys
+        from unittest import mock
+        modules, sink = fake_wan_stack()
+        adapter = WanAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, modules):
+                adapter.load(WAN_ID, {'paths': [tmp], 'loader': {
+                    'transformer_dtype': 'fp8-e4m3',
+                    'text_encoders': 'cpu', 'vae_tiling': True,
+                    'vae_slicing': True}})
+        self.assertTrue(adapter.ready(WAN_ID))
+        te_path, te_kwargs = sink['text_encoder'].load_call
+        self.assertEqual(te_kwargs['subfolder'], 'text_encoder')
+        self.assertEqual(te_kwargs['torch_dtype'], 'bf16')
+        tr_kwargs = sink['transformer'].load_call[1]
+        self.assertEqual(tr_kwargs['subfolder'], 'transformer')
+        self.assertEqual(tr_kwargs['torch_dtype'], 'fp8-e4m3')
+        vae_kwargs = sink['vae'].load_call[1]
+        self.assertEqual(vae_kwargs['subfolder'], 'vae')
+        self.assertEqual(vae_kwargs['torch_dtype'], 'f32')
+        pipe_kwargs = sink['pipeline'].load_call[1]
+        self.assertIs(pipe_kwargs['text_encoder'],
+                      sink['text_encoder'])
+        self.assertIs(pipe_kwargs['transformer'],
+                      sink['transformer'])
+        self.assertIs(pipe_kwargs['vae'], sink['vae'])
+        self.assertEqual(sink['text_encoder'].to_calls, ['cpu'])
+        self.assertTrue(sink['vae'].tiling)
+        self.assertTrue(sink['vae'].slicing)
+        self.assertTrue(sink['pipeline'].offloaded)
+
+    def test_absent_stack_is_the_stated_swap_error(self):
+        import sys
+        from unittest import mock
+        adapter = WanAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                    sys.modules, {'torch': None, 'diffusers': None,
+                                  'transformers': None}):
+                with self.assertRaisesRegex(SwapError,
+                                            'Wan stack unavailable'):
+                    adapter.load(WAN_ID, {'paths': [tmp],
+                                          'loader': {}})
+
+
 class WanResolvedEntryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

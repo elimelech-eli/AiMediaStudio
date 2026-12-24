@@ -1428,9 +1428,15 @@ class WanAdapter:
             raise SwapError('Wan 2.2 model path is missing: %s' % path)
         try:
             import torch
-            from diffusers import (AutoencoderKLWan,
-                                   UMT5EncoderModel, WanPipeline,
+            from diffusers import (AutoencoderKLWan, WanPipeline,
                                    WanTransformer3DModel)
+            # UMT5EncoderModel is a transformers class -- diffusers
+            # has never exported it (its own Wan pipeline imports it
+            # from transformers). PR #59 sourced it from diffusers
+            # and the first real Wan job died at swap on the import
+            # (PR #72); the pinned surface is recorded in
+            # wan_pinned_api.json and walked by the test suite.
+            from transformers import UMT5EncoderModel
         except Exception as exc:
             raise SwapError('Wan stack unavailable (torch/diffusers): '
                             '%s' % exc)
