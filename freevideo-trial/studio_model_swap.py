@@ -173,6 +173,86 @@ def auditor_venv_python(root):
     return root / 'venv' / 'bin' / 'python'
 
 
+# ------------------------------------------------------------------
+# FaceID Plus v2 projection swap (PR: plain-projection downgrade)
+#
+# diffusers 0.40 ships IPAdapterFaceIDPlusImageProjection half-wired:
+# its forward dereferences self.clip_embeds (embeddings.py in the
+# pinned wheel), an attribute initialized to None and assigned
+# NOWHERE in the wheel, so the first UNet call on the embeds path
+# dies with AttributeError. The missing half is a CLIP ViT-H/14
+# image encoder the caller is expected to supply and assign by hand
+# -- and zeros are NOT an honest substitute (a reference-independent
+# context vector is an ablation wearing Plus's clothes).
+#
+# The installed Plus v2 .bin, however, ALSO carries the plain FaceID
+# ID-path weights (norm + proj.0/proj.2 -- Plus's own ID path, the
+# same tensors the loader's plain branch consumes). The honest
+# downgrade the installed weights already support: rebuild the
+# projection as the PLAIN IPAdapterFaceIDImageProjection from those
+# weights, using the loader's own plain-branch construction
+# formulas and renames (loaders/unet.py, the "norm.weight" branch),
+# strict-loaded. What is surrendered is stated, never hidden: the
+# Plus resampler's CLIP global-appearance refinement and the v2
+# shortcut boost. True Plus is a separate, download-gated upgrade.
+
+FACEID_PROJECTION_PLAIN = (
+    'plain (plus-v2 clip half unavailable in diffusers 0.40)')
+
+_FACEID_ID_PATH_KEYS = ('proj.0.weight', 'proj.0.bias',
+                        'proj.2.weight', 'proj.2.bias',
+                        'norm.weight', 'norm.bias')
+
+
+def faceid_plain_projection_spec(image_proj_sd):
+    """Derive (constructor_kwargs, renamed_state_dict) for the plain
+    IPAdapterFaceIDImageProjection from a FaceID image_proj state
+    dict, using diffusers 0.40's own plain-branch formulas
+    (loaders/unet.py): dims read off proj.0 / proj.2 / norm shapes,
+    renames proj.0 -> ff.net.0.proj and proj.2 -> ff.net.2.
+
+    Only the ID-path keys are carried over; the perceiver_resampler
+    keys belong to the surrendered CLIP half and are excluded BY
+    DESIGN (the downgrade, logged at swap time). A dict missing any
+    ID-path key, or with shapes the formulas cannot divide, is a
+    stated SwapError -- never a partial swap. Pure shape/dict logic
+    over tensor-likes with .shape -- unit-testable with no torch.
+    """
+    missing = [k for k in _FACEID_ID_PATH_KEYS
+               if k not in image_proj_sd]
+    if missing:
+        raise SwapError(
+            'FaceID weights are missing the plain ID-path tensors '
+            '%s; refusing a partial projection swap'
+            % ', '.join(missing))
+    try:
+        in_dim = image_proj_sd['proj.0.weight'].shape[1]
+        out_dim = image_proj_sd['proj.0.weight'].shape[0]
+        cross_dim = image_proj_sd['norm.weight'].shape[0]
+        proj2_rows = image_proj_sd['proj.2.weight'].shape[0]
+    except (AttributeError, IndexError, TypeError) as exc:
+        raise SwapError(
+            'FaceID ID-path tensors have unreadable shapes: %s'
+            % exc)
+    if (not in_dim or not cross_dim or out_dim % in_dim
+            or proj2_rows % cross_dim):
+        raise SwapError(
+            'FaceID ID-path tensor shapes do not fit the plain '
+            'projection formulas (proj.0 %sx%s, norm %s, proj.2 '
+            'rows %s); refusing the swap'
+            % (out_dim, in_dim, cross_dim, proj2_rows))
+    ctor = dict(cross_attention_dim=cross_dim,
+                image_embed_dim=in_dim,
+                mult=out_dim // in_dim,
+                num_tokens=proj2_rows // cross_dim)
+    renamed = {}
+    for key in _FACEID_ID_PATH_KEYS:
+        name = (key.replace('proj.0', 'ff.net.0.proj')
+                   .replace('proj.2', 'ff.net.2'))
+        renamed[name] = image_proj_sd[key]
+    return ctor, renamed
+
+
 def faceid_embeds_entry(pos, torch, dtype=None):
     """Build ONE ip_adapter_image_embeds entry from a buffalo_l
     normed_embedding (512 floats).
@@ -253,6 +333,13 @@ class SdxlAdapter:
         self.variant_switches = []    # stated record of every switch
         self._face_app = None
         self._embedding_cache = {}
+        # FaceID projection state, readable off the adapter (the
+        # job record's window onto the swap): None until FaceID is
+        # attached, 'plain' when the loaded projection already is
+        # the plain class, FACEID_PROJECTION_PLAIN when a Plus v2
+        # projection was downgraded by _swap_plus_projection.
+        self.faceid_projection = None
+        self._faceid_sd_cache = {}
 
     def _checkpoint_path(self, entry):
         for path in entry.get('paths') or []:
@@ -349,6 +436,7 @@ class SdxlAdapter:
         pipe.enable_model_cpu_offload()
         self.controlnet_loaded = controlnet is not None
         self.ip_loaded = False
+        self.faceid_projection = None
         ip_path = ctx.get('ip_path')
         if ip_path:
             folder, weight_name, lora_name = ip_adapter_target(ip_path)
@@ -372,7 +460,108 @@ class SdxlAdapter:
                 # component itself; Plus v2 loads with it.
                 pipe.load_lora_weights(folder, weight_name=lora_name)
             self.ip_loaded = True
+            self._swap_plus_projection(pipe, ip_path)
         return pipe
+
+    def _faceid_image_proj_state_dict(self, folder, weight_name):
+        """The installed FaceID .bin's image_proj state dict,
+        cached per file identity (path + size + mtime). The .bin
+        is a torch checkpoint {'image_proj': ..., 'ip_adapter':
+        ...}; loading it whole is the only way in. Any failure is
+        a stated SwapError -- the swap never guesses at weights."""
+        path = Path(folder) / weight_name
+        try:
+            stat = path.stat()
+            key = (str(path), stat.st_size, stat.st_mtime_ns)
+        except OSError as exc:
+            raise SwapError(
+                'FaceID weights unreadable for the projection '
+                'check: %s' % exc)
+        if key in self._faceid_sd_cache:
+            return self._faceid_sd_cache[key]
+        try:
+            import torch
+            try:
+                raw = torch.load(str(path), map_location='cpu',
+                                 weights_only=True)
+            except TypeError:
+                raw = torch.load(str(path), map_location='cpu')
+        except Exception as exc:
+            raise SwapError(
+                'FaceID weights failed to load for the projection '
+                'check: %s' % exc)
+        sd = raw.get('image_proj') if isinstance(raw, dict) else None
+        if not isinstance(sd, dict):
+            raise SwapError(
+                'FaceID weights carry no image_proj state dict; '
+                'cannot verify the projection branch')
+        self._faceid_sd_cache[key] = sd
+        return sd
+
+    def _swap_plus_projection(self, pipe, ip_path):
+        """Downgrade a Plus v2 FaceID projection to the plain one,
+        in place, right after load_ip_adapter attached it.
+
+        diffusers 0.40's IPAdapterFaceIDPlusImageProjection.forward
+        dereferences a clip_embeds attribute nothing in the wheel
+        ever assigns, so a Plus layer can only crash the first UNet
+        call. The same .bin carries the plain ID-path weights; this
+        rebuilds the layer as IPAdapterFaceIDImageProjection from
+        them (the loader's own plain-branch formulas, strict load)
+        and records the downgrade on self.faceid_projection + the
+        log. The UNet IP processors and the companion LoRA are
+        untouched. Already-plain projections are a no-op. Any
+        detection/construction failure is a stated SwapError
+        BEFORE any generation -- never a partial swap."""
+        self.faceid_projection = None
+        unet = getattr(pipe, 'unet', None)
+        hid = getattr(unet, 'encoder_hid_proj', None)
+        layers = getattr(hid, 'image_projection_layers', None)
+        if layers is None:
+            return
+        plus = [i for i, layer in enumerate(layers)
+                if type(layer).__name__
+                == 'IPAdapterFaceIDPlusImageProjection']
+        if not plus:
+            if any(type(layer).__name__
+                   == 'IPAdapterFaceIDImageProjection'
+                   for layer in layers):
+                self.faceid_projection = 'plain'
+            return
+        folder, weight_name, _lora = ip_adapter_target(ip_path)
+        sd = self._faceid_image_proj_state_dict(folder, weight_name)
+        ctor, renamed = faceid_plain_projection_spec(sd)
+        try:
+            from diffusers.models.embeddings import (
+                IPAdapterFaceIDImageProjection)
+        except Exception as exc:
+            raise SwapError(
+                'plain FaceID projection class unavailable in the '
+                'installed diffusers: %s' % exc)
+        for i in plus:
+            old = layers[i]
+            plain = IPAdapterFaceIDImageProjection(**ctor)
+            try:
+                plain.load_state_dict(renamed, strict=True)
+            except Exception as exc:
+                raise SwapError(
+                    'FaceID plain-projection swap refused: the '
+                    'installed ID-path weights do not strict-load '
+                    'into the plain projection (%s)' % exc)
+            try:
+                param = next(old.parameters())
+                plain.to(device=param.device, dtype=param.dtype)
+            except Exception:
+                pass
+            layers[i] = plain
+        self.faceid_projection = FACEID_PROJECTION_PLAIN
+        LOG.warning(
+            'SDXL FaceID projection downgraded: %s -- the Plus v2 '
+            'CLIP resampler half cannot run in diffusers 0.40 '
+            '(its forward dereferences a clip_embeds attribute '
+            'nothing assigns); the ArcFace ID path and the '
+            'companion LoRA are fully in force',
+            FACEID_PROJECTION_PLAIN)
 
     def _ensure_variant(self, needed):
         """Make the resident pipe the variant this job's shape
@@ -555,6 +744,7 @@ class SdxlAdapter:
         self._controlnet_installed = False
         self._face_app = None
         self.ip_loaded = False
+        self.faceid_projection = None
         self.controlnet_loaded = False
         self.prompt_defaults = {}
         self.clip_skip = None

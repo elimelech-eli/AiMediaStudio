@@ -14,10 +14,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from studio_models import CATALOG, Models, registry, registry_entry
-from studio_model_swap import (FACEID_LORA, FACEID_WEIGHT,
-                               ManagedAdapter, ModelResidency,
-                               SdxlAdapter, SwapError, build_prompt,
-                               faceid_embeds_entry, ip_adapter_target)
+from studio_model_swap import (FACEID_LORA, FACEID_PROJECTION_PLAIN,
+                               FACEID_WEIGHT, ManagedAdapter,
+                               ModelResidency, SdxlAdapter, SwapError,
+                               build_prompt, faceid_embeds_entry,
+                               faceid_plain_projection_spec,
+                               ip_adapter_target)
 
 
 class FakeAdapter:
@@ -1433,6 +1435,244 @@ class SdxlVariantSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(SwapError,
                                     'OpenPose ControlNet'):
             self.generate(adapter, pose_image='pose.png')
+
+
+class ShapeTensor:
+    """Tensor stand-in carrying only a shape: the projection spec
+    reads shapes, and values are irrelevant at this boundary."""
+
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+
+
+def plus_shaped_image_proj_sd(**overrides):
+    """A Plus v2 image_proj state dict at tiny dims: the plain
+    ID-path tensors (proj.0 (16,8) -> mult 2, norm (4,) -> cross 4,
+    proj.2 rows 12 -> 3 tokens) PLUS the perceiver_resampler keys
+    of the CLIP half the downgrade surrenders by design."""
+    sd = {
+        'proj.0.weight': ShapeTensor((16, 8)),
+        'proj.0.bias': ShapeTensor((16,)),
+        'proj.2.weight': ShapeTensor((12, 16)),
+        'proj.2.bias': ShapeTensor((12,)),
+        'norm.weight': ShapeTensor((4,)),
+        'norm.bias': ShapeTensor((4,)),
+        'perceiver_resampler.proj_in.weight': ShapeTensor((6, 99)),
+        'perceiver_resampler.proj_out.weight': ShapeTensor((4, 6)),
+        'perceiver_resampler.layers.0.0.to_q.weight':
+            ShapeTensor((64, 6)),
+    }
+    sd.update(overrides)
+    return sd
+
+
+class IPAdapterFaceIDImageProjection:
+    """Stand-in for the diffusers PLAIN FaceID projection:
+    strict-loads a state dict by key + shape (the real load's
+    contract) and its forward passes embeds through WITHOUT any
+    clip_embeds -- the behavior the swap is buying."""
+
+    def __init__(self, cross_attention_dim=None, image_embed_dim=None,
+                 mult=None, num_tokens=None):
+        self.ctor = dict(cross_attention_dim=cross_attention_dim,
+                         image_embed_dim=image_embed_dim, mult=mult,
+                         num_tokens=num_tokens)
+        self.loaded_sd = None
+
+    def _expected(self):
+        inner = self.ctor['image_embed_dim'] * self.ctor['mult']
+        out = (self.ctor['cross_attention_dim']
+               * self.ctor['num_tokens'])
+        return {'ff.net.0.proj.weight':
+                    (inner, self.ctor['image_embed_dim']),
+                'ff.net.0.proj.bias': (inner,),
+                'ff.net.2.weight': (out, inner),
+                'ff.net.2.bias': (out,),
+                'norm.weight': (self.ctor['cross_attention_dim'],),
+                'norm.bias': (self.ctor['cross_attention_dim'],)}
+
+    def load_state_dict(self, sd, strict=True):
+        expected = self._expected()
+        if strict:
+            missing = [k for k in expected if k not in sd]
+            unexpected = [k for k in sd if k not in expected]
+            bad = [k for k in expected
+                   if k in sd and tuple(sd[k].shape) != expected[k]]
+            if missing or unexpected or bad:
+                raise RuntimeError(
+                    'strict load failed: missing=%s unexpected=%s '
+                    'shape=%s' % (missing, unexpected, bad))
+        self.loaded_sd = dict(sd)
+
+    def forward(self, image_embeds):
+        return ('plain-projected', image_embeds)
+
+    __call__ = forward
+
+
+class IPAdapterFaceIDPlusImageProjection:
+    """Stand-in faithful to diffusers 0.40's Plus projection in
+    the one way that matters: its forward dereferences
+    clip_embeds, which is None and assigned nowhere."""
+
+    def __init__(self):
+        self.clip_embeds = None
+
+    def forward(self, image_embeds):
+        return self.clip_embeds.dtype  # AttributeError, as in 0.40
+
+    __call__ = forward
+
+
+class MultiIPAdapterImageProjection:
+    """Stand-in for the UNet's encoder_hid_proj wrapper: forwards
+    each embeds entry through its own projection layer."""
+
+    def __init__(self, layers):
+        self.image_projection_layers = list(layers)
+
+    def forward(self, image_embeds):
+        return [layer(entry) for layer, entry
+                in zip(self.image_projection_layers, image_embeds)]
+
+    __call__ = forward
+
+
+class FaceIdPlainProjectionSwapTests(unittest.TestCase):
+    """The Plus->plain projection swap: the installed Plus v2
+    weights load as a projection whose forward can only crash in
+    diffusers 0.40 (clip_embeds is never assigned); the adapter
+    rebuilds the layer as the plain projection from the SAME
+    file's ID-path weights, strict-loaded, and records the
+    downgrade. Stand-ins sit only at the weight/library boundary;
+    the spec formulas and the swap logic are production code."""
+
+    def setUp(self):
+        import sys
+        from unittest import mock
+        self.mock = mock
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        folder = Path(self.temp.name) / 'faceid'
+        folder.mkdir()
+        (folder / FACEID_WEIGHT).write_bytes(b'x')
+        (folder / FACEID_LORA).write_bytes(b'x')
+        self.ip_path = str(folder / FACEID_WEIGHT)
+        embeddings = SimpleNamespace(
+            IPAdapterFaceIDImageProjection=
+            IPAdapterFaceIDImageProjection)
+        self.modules = {
+            'diffusers': SimpleNamespace(),
+            'diffusers.models': SimpleNamespace(),
+            'diffusers.models.embeddings': embeddings}
+
+    def make_pipe(self, layers):
+        multi = MultiIPAdapterImageProjection(layers)
+        return SimpleNamespace(
+            unet=SimpleNamespace(encoder_hid_proj=multi)), multi
+
+    def make_adapter(self, sd):
+        adapter = SdxlAdapter()
+        adapter._faceid_image_proj_state_dict = (
+            lambda folder, weight_name: sd)
+        return adapter
+
+    def swap(self, adapter, pipe):
+        import sys
+        with self.mock.patch.dict(sys.modules, self.modules):
+            adapter._swap_plus_projection(pipe, self.ip_path)
+
+    def test_spec_formulas_and_renames(self):
+        ctor, renamed = faceid_plain_projection_spec(
+            plus_shaped_image_proj_sd())
+        self.assertEqual(ctor, dict(cross_attention_dim=4,
+                                    image_embed_dim=8, mult=2,
+                                    num_tokens=3))
+        self.assertEqual(
+            set(renamed),
+            {'ff.net.0.proj.weight', 'ff.net.0.proj.bias',
+             'ff.net.2.weight', 'ff.net.2.bias',
+             'norm.weight', 'norm.bias'})
+        # The surrendered CLIP half is excluded by design.
+        self.assertFalse(any('perceiver' in k for k in renamed))
+
+    def test_swap_replaces_plus_and_embeds_flow(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        entry = faceid_embeds_entry([0.01] * 512, FakeTorch)
+        # Pre-swap, the Plus layer is the live third wall.
+        with self.assertRaises(AttributeError):
+            multi([entry])
+        adapter = self.make_adapter(plus_shaped_image_proj_sd())
+        with self.assertLogs('studio_model_swap', level='WARNING'):
+            self.swap(adapter, pipe)
+        layer = multi.image_projection_layers[0]
+        self.assertIsInstance(layer, IPAdapterFaceIDImageProjection)
+        self.assertEqual(layer.ctor, dict(cross_attention_dim=4,
+                                          image_embed_dim=8, mult=2,
+                                          num_tokens=3))
+        self.assertEqual(set(layer.loaded_sd),
+                         {'ff.net.0.proj.weight',
+                          'ff.net.0.proj.bias', 'ff.net.2.weight',
+                          'ff.net.2.bias', 'norm.weight',
+                          'norm.bias'})
+        # Post-swap the PR #66 embeds entry flows through the
+        # Multi wrapper with no clip_embeds dereference.
+        self.assertEqual(multi([entry]),
+                         [('plain-projected', entry)])
+        # The downgrade is recorded on the adapter state.
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_PLAIN)
+        self.assertIn('plus-v2 clip half unavailable',
+                      adapter.faceid_projection)
+
+    def test_no_plus_is_a_noop(self):
+        plain = IPAdapterFaceIDImageProjection(
+            cross_attention_dim=4, image_embed_dim=8, mult=2,
+            num_tokens=3)
+        pipe, multi = self.make_pipe([plain])
+        adapter = self.make_adapter(plus_shaped_image_proj_sd())
+        self.swap(adapter, pipe)
+        self.assertIs(multi.image_projection_layers[0], plain)
+        self.assertEqual(adapter.faceid_projection, 'plain')
+        # A pipe with no projection surface at all: also a no-op.
+        bare = SimpleNamespace()
+        adapter._swap_plus_projection(bare, self.ip_path)
+        self.assertIsNone(adapter.faceid_projection)
+
+    def test_missing_id_path_tensor_refuses_and_keeps_plus(self):
+        sd = plus_shaped_image_proj_sd()
+        del sd['proj.2.weight']
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter(sd)
+        with self.assertRaisesRegex(SwapError, 'proj.2.weight'):
+            self.swap(adapter, pipe)
+        self.assertIs(multi.image_projection_layers[0], plus)
+        self.assertIsNone(adapter.faceid_projection)
+
+    def test_indivisible_shapes_refuse_and_keep_plus(self):
+        sd = plus_shaped_image_proj_sd(
+            **{'proj.2.weight': ShapeTensor((13, 16))})
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter(sd)
+        with self.assertRaisesRegex(SwapError, 'do not fit'):
+            self.swap(adapter, pipe)
+        self.assertIs(multi.image_projection_layers[0], plus)
+
+    def test_strict_load_failure_refuses_and_keeps_plus(self):
+        # proj.0.bias at a shape the spec never reads: the renamed
+        # dict reaches load_state_dict, which refuses it strict.
+        sd = plus_shaped_image_proj_sd(
+            **{'proj.0.bias': ShapeTensor((99,))})
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter(sd)
+        with self.assertRaisesRegex(SwapError, 'strict-load'):
+            self.swap(adapter, pipe)
+        self.assertIs(multi.image_projection_layers[0], plus)
+        self.assertIsNone(adapter.faceid_projection)
 
 
 class SdxlLastHopTests(unittest.TestCase):
