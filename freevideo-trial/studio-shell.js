@@ -12,8 +12,8 @@ const SHELL_SCREENS=[
  {id:'models',label:'Models',icon:'◆'},
  {id:'settings',label:'Settings',icon:'⚙'},
 ];
-const SHELL_ENGINE_TITLES={video:'Video generation',image:'Image generation','voice-design':'Voice design','voice-read':'Speech / narration','sound-effects':'Action sounds & backgrounds',writing:'Conversation model',vision:'Image / video understanding'};
-const SHELL_ENGINE_CATEGORY={video:'video',image:'image','voice-design':'audio','voice-read':'audio','sound-effects':'audio',writing:'chat',vision:'chat'};
+const SHELL_ENGINE_TITLES={video:'Video generation',image:'Image generation','image-sdxl':'Image generation · SDXL','voice-design':'Voice design','voice-read':'Speech / narration','sound-effects':'Action sounds & backgrounds',writing:'Conversation model',vision:'Image / video understanding'};
+const SHELL_ENGINE_CATEGORY={video:'video',image:'image','image-sdxl':'image','voice-design':'audio','voice-read':'audio','sound-effects':'audio',writing:'chat',vision:'chat'};
 
 /* Shape one project's character definitions into Characters-screen rows.
    Pure: takes the project-tree data shape, returns plain rows. */
