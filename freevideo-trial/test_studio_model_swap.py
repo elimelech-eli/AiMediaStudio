@@ -543,6 +543,91 @@ class IpAdapterTargetTests(unittest.TestCase):
                              (str(Path(tmp)), FACEID_WEIGHT, None))
 
 
+class RecordingLoadPipe:
+    """Stand-in at the weight boundary for SdxlAdapter.load():
+    records the exact load_ip_adapter / load_lora_weights calls the
+    adapter makes, so the suite can assert them against the pinned
+    diffusers 0.40 API (whose source demands image_encoder_folder=
+    None for FaceID -- the default 'image_encoder' makes
+    load_ip_adapter seek a CLIP model.safetensors inside the FaceID
+    component folder and die)."""
+
+    def __init__(self):
+        self.ip_calls = []
+        self.lora_calls = []
+        self.text_encoder = SimpleNamespace(to=lambda *a, **k: None)
+        self.text_encoder_2 = SimpleNamespace(to=lambda *a, **k: None)
+
+    def enable_model_cpu_offload(self):
+        pass
+
+    def load_ip_adapter(self, *args, **kwargs):
+        self.ip_calls.append((args, kwargs))
+
+    def load_lora_weights(self, *args, **kwargs):
+        self.lora_calls.append((args, kwargs))
+
+
+class SdxlFaceIdLoadCallTests(unittest.TestCase):
+    """SdxlAdapter.load() driven for real, with fake torch/diffusers
+    modules at the import boundary and a RecordingLoadPipe as the
+    constructed pipeline. Both ip_adapter_target shapes (component
+    record = the .bin file, and = the install folder) must produce
+    the diffusers-0.40-correct calls."""
+
+    def run_load(self, component_path, tmp):
+        pipe = RecordingLoadPipe()
+        pipe_cls = type('FakeSDXLPipeline', (), {
+            'from_single_file': classmethod(lambda cls, p, **k: pipe),
+            'from_pretrained': classmethod(lambda cls, p, **k: pipe)})
+        fake_torch = SimpleNamespace(float16='fp16')
+        fake_diffusers = SimpleNamespace(
+            StableDiffusionXLPipeline=pipe_cls,
+            StableDiffusionXLControlNetPipeline=pipe_cls,
+            ControlNetModel=type('FakeControlNet', (), {}))
+        import sys
+        from unittest import mock
+        checkpoint = Path(tmp) / 'ckpt.safetensors'
+        checkpoint.write_bytes(b'x')
+        entry = {'paths': [str(checkpoint)], 'loader': {},
+                 'components': {'ip-adapter-faceid': str(component_path)}}
+        adapter = SdxlAdapter()
+        with mock.patch.dict(sys.modules, {'torch': fake_torch,
+                                           'diffusers': fake_diffusers}):
+            adapter.load('image-sdxl-realvis', entry)
+        self.assertTrue(adapter.ip_loaded)
+        return pipe
+
+    def assert_faceid_calls(self, pipe, folder):
+        self.assertEqual(len(pipe.ip_calls), 1)
+        args, kwargs = pipe.ip_calls[0]
+        self.assertEqual(args, (str(folder),))
+        # The 0.40 FaceID exemption: without image_encoder_folder=None
+        # the call dies inside load_ip_adapter seeking a CLIP
+        # model.safetensors in the component folder.
+        self.assertEqual(kwargs, {'subfolder': '',
+                                  'weight_name': FACEID_WEIGHT,
+                                  'image_encoder_folder': None})
+        self.assertEqual(pipe.lora_calls,
+                         [((str(folder),), {'weight_name': FACEID_LORA})])
+
+    def test_file_path_component(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / FACEID_WEIGHT).write_bytes(b'x')
+            (folder / FACEID_LORA).write_bytes(b'x')
+            pipe = self.run_load(folder / FACEID_WEIGHT, tmp)
+            self.assert_faceid_calls(pipe, folder)
+
+    def test_folder_path_component(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / FACEID_WEIGHT).write_bytes(b'x')
+            (folder / FACEID_LORA).write_bytes(b'x')
+            pipe = self.run_load(folder, tmp)
+            self.assert_faceid_calls(pipe, folder)
+
+
 class CapturePipe:
     def __init__(self):
         self.kwargs = None
