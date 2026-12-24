@@ -121,7 +121,7 @@ class AuditorWiringTests(unittest.TestCase):
         seen = {}
 
         def fake_folder(folder, character, out, root, threshold,
-                        detectors=None, progress=None):
+                        detectors=None, progress=None, semantic=True):
             progress('auditing', 1, 2)
             rows = activity.active_audits(root)
             seen['rows'] = rows
@@ -165,7 +165,7 @@ class AuditorWiringTests(unittest.TestCase):
 
     def test_no_activity_flag_skips_registration(self):
         def fake_folder(folder, character, out, root, threshold,
-                        detectors=None, progress=None):
+                        detectors=None, progress=None, semantic=True):
             return {'summary': {'total': 0, 'PASS': 0, 'FLAG': 0,
                                 'FAIL': 0}}
 
@@ -184,7 +184,8 @@ class AuditorWiringTests(unittest.TestCase):
     def test_audit_folder_reports_progress_and_writes_ledger(self):
         calls = []
 
-        def fake_image(path, character, refs, detectors, threshold):
+        def fake_image(path, character, refs, detectors, threshold,
+                       semantic_stage=None):
             return {'file': path.name, 'face_count': 1,
                     'identity_score': 0.9, 'person_count': 1,
                     'limbs': {'arms': 2, 'legs': 2},
