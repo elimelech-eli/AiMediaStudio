@@ -14,10 +14,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from studio_models import CATALOG, Models, registry, registry_entry
-from studio_model_swap import (FACEID_LORA, FACEID_PROJECTION_PLAIN,
-                               FACEID_WEIGHT, ManagedAdapter,
-                               ModelResidency, SdxlAdapter, SwapError,
-                               build_prompt, faceid_embeds_entry,
+from studio_model_swap import (FACEID_CLIP_COMPONENT,
+                               FACEID_LORA, FACEID_PROJECTION_PLAIN,
+                               FACEID_PROJECTION_PLUS, FACEID_WEIGHT,
+                               ManagedAdapter, ModelResidency,
+                               SdxlAdapter, SwapError, build_prompt,
+                               clip_encoder_folder, faceid_clip_embeds,
+                               faceid_embeds_entry,
                                faceid_plain_projection_spec,
                                ip_adapter_target)
 
@@ -450,7 +453,9 @@ def stub_install(root, mid, filenames):
     files = []
     for name in filenames:
         payload = b'stub:' + name.encode()
-        (folder / name).write_bytes(payload)
+        target = folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
         files.append({'file': name, 'bytes': len(payload),
                       'sha256': None})
     atomic(folder / 'verified-model.json',
@@ -1884,6 +1889,395 @@ class SdxlQueueHopTests(unittest.TestCase):
         job = next(j for j in self.queue.doc['jobs']
                    if j['id'] == row['id'])
         self.assertEqual(job['status'], 'completed')
+
+
+VITH_META = {'sha': '018e402774aeeddd60609b4ecdb7e298259dc729',
+             'siblings': [
+                 {'rfilename': 'models/image_encoder/config.json',
+                  'size': 560, 'blobId': 'd' * 40},
+                 {'rfilename': 'models/image_encoder/model.safetensors',
+                  'lfs': {'size': 2528373448,
+                          'sha256': '6ca9667da1ca9e0b0f75e46bb030f7e01'
+                                    '1f44f86cbfb8d5a36590fcd7507b030'}},
+                 {'rfilename': 'models/image_encoder/pytorch_model.bin',
+                  'lfs': {'size': 2528481905,
+                          'sha256': '3d3ec1e66737f77a4f3bc2df3c52eacefc'
+                                    '69ce7825e2784183b1d4e9877d9193'}},
+                 {'rfilename': 'sdxl_models/image_encoder/model.safetensors',
+                  'lfs': {'size': 3689912664,
+                          'sha256': '657723e09f46a7c3957df651601029f66'
+                                    'b1748afb12b419816330f16ed45d64d'}}]}
+
+
+class DeluxeFaceIdCatalogTests(unittest.TestCase):
+    """The deluxe FaceID CLIP encoder catalog row: pinned to the
+    verified ViT-H/14 source (h94/IP-Adapter models/image_encoder,
+    hidden 1280), optional in resolution, exact in plan()."""
+
+    def test_row_declares_the_verified_vith_config(self):
+        row = CATALOG['image-sdxl-faceid-clip-vith']
+        self.assertEqual(row['repo'], 'h94/IP-Adapter')
+        self.assertEqual(row['revision'],
+                         '018e402774aeeddd60609b4ecdb7e298259dc729')
+        self.assertEqual(row['component'], FACEID_CLIP_COMPONENT)
+        self.assertTrue(row['optional'])
+        self.assertEqual(row['gpu_mib'], 0)
+        # The pinned config values the row declares -- the Plus
+        # proj_in is (2048, 1280); only the hidden-1280 encoder
+        # can feed it. The sdxl_models sibling (hidden 1664) is
+        # NOT the pinned source.
+        self.assertEqual(row['clip_config'],
+                         {'hidden_size': 1280, 'image_size': 224,
+                          'patch_size': 14, 'num_hidden_layers': 32,
+                          'projection_dim': 1024})
+        self.assertEqual(row['file'],
+                         'models/image_encoder/model.safetensors')
+        reg = registry_entry('image-sdxl-realvis')
+        self.assertEqual(reg['components'][FACEID_CLIP_COMPONENT],
+                         'image-sdxl-faceid-clip-vith')
+
+    def test_plan_pins_exactly_the_encoder_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Models(Path(tmp), opener=FakeHF(VITH_META))
+            plan = models.plan('image-sdxl-faceid-clip-vith')
+        self.assertEqual(plan['revision'],
+                         '018e402774aeeddd60609b4ecdb7e298259dc729')
+        self.assertEqual({f['file'] for f in plan['files']},
+                         {'models/image_encoder/config.json',
+                          'models/image_encoder/model.safetensors'})
+        # The primary weights file sorts first; the pytorch bin
+        # and the rejected bigG sibling tree are NOT in the plan.
+        self.assertEqual(plan['files'][0]['file'],
+                         'models/image_encoder/model.safetensors')
+        self.assertEqual(
+            plan['files'][0]['sha256'],
+            '6ca9667da1ca9e0b0f75e46bb030f7e011f44f86cbfb8d5a36590'
+            'fcd7507b030')
+        self.assertEqual(plan['bytes'], 560 + 2528373448)
+
+    def test_resolved_entry_omits_encoder_until_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mid, names in PACK_STUBS.items():
+                stub_install(root, mid, names)
+            reg = Models(root).resolved_entry('image-sdxl-realvis')
+            self.assertNotIn(FACEID_CLIP_COMPONENT, reg['components'])
+            self.assertIn('ip-adapter-faceid', reg['components'])
+            stub_install(root, 'image-sdxl-faceid-clip-vith',
+                         ['models/image_encoder/config.json',
+                          'models/image_encoder/model.safetensors'])
+            reg = Models(root).resolved_entry('image-sdxl-realvis')
+            self.assertEqual(
+                reg['components'][FACEID_CLIP_COMPONENT],
+                str(root / 'image-sdxl-faceid-clip-vith'
+                    / 'models' / 'image_encoder'
+                    / 'model.safetensors'))
+
+
+class DeluxeTokens:
+    """Stand-in for one reference's penultimate CLIP hidden
+    states, (1, seq, hidden) over nested lists: just the
+    dim/shape/unsqueeze/to surface faceid_clip_embeds uses."""
+
+    def __init__(self, data, dtype=None):
+        self.data = data
+        self.dtype = dtype
+
+    @property
+    def shape(self):
+        dims = []
+        node = self.data
+        while isinstance(node, list):
+            dims.append(len(node))
+            node = node[0] if node else None
+        return tuple(dims)
+
+    def dim(self):
+        return len(self.shape)
+
+    def unsqueeze(self, dim):
+        if dim == 0:
+            return DeluxeTokens([self.data], self.dtype)
+        if dim == 1 and self.shape[0] == 1:
+            return DeluxeTokens([[self.data[0]]], self.dtype)
+        raise AssertionError('stand-in unsqueeze(%d)' % dim)
+
+    def to(self, dtype=None, device=None):
+        return DeluxeTokens(
+            self.data, dtype if dtype is not None else self.dtype)
+
+
+def deluxe_tokens(seq=5, hidden=16, value=0.5):
+    return DeluxeTokens([[[value] * hidden for _ in range(seq)]])
+
+
+class FaceIdClipEmbedsTests(unittest.TestCase):
+    def test_row_rule_zeros_negative_real_positive(self):
+        tokens = deluxe_tokens()
+        clip = faceid_clip_embeds(tokens, FakeTorch)
+        self.assertEqual(clip.shape, (2, 1, 5, 16))
+        self.assertEqual(clip.data[0],
+                         _zeros_like_data(tokens.data))
+        self.assertEqual(clip.data[1], tokens.data)
+
+    def test_bad_token_shape_is_a_stated_failure(self):
+        with self.assertRaisesRegex(SwapError, 'hidden states'):
+            faceid_clip_embeds(DeluxeTokens([0.1] * 16), FakeTorch)
+
+
+class _RecordingGeneratePipe:
+    """Pipe stand-in for the deluxe generate() drives: records
+    calls, carries a Multi stand-in as its encoder_hid_proj."""
+
+    def __init__(self, layers):
+        self.unet = SimpleNamespace(
+            encoder_hid_proj=MultiIPAdapterImageProjection(layers))
+        self.calls = []
+        self.dtype = None
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(images=['img'])
+
+    def set_ip_adapter_scale(self, scale):
+        self.scale = scale
+
+
+class FaceIdDeluxeWiringTests(unittest.TestCase):
+    """The deluxe wiring at the adapter boundary: encoder
+    installed -> the Plus projection is KEPT and wired per
+    reference job (clip_embeds by the row rule, shortcut on, the
+    path named on the adapter); encoder absent -> the PR #67
+    plain swap, exactly as before; deluxe failure -> a stated
+    SwapError and the pipe is never called."""
+
+    def setUp(self):
+        import sys
+        from unittest import mock
+        self.mock = mock
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        folder = Path(self.temp.name) / 'faceid'
+        folder.mkdir()
+        (folder / FACEID_WEIGHT).write_bytes(b'x')
+        (folder / FACEID_LORA).write_bytes(b'x')
+        self.ip_path = str(folder / FACEID_WEIGHT)
+        embeddings = SimpleNamespace(
+            IPAdapterFaceIDImageProjection=
+            IPAdapterFaceIDImageProjection)
+        self.modules = {
+            'diffusers': SimpleNamespace(),
+            'diffusers.models': SimpleNamespace(),
+            'diffusers.models.embeddings': embeddings}
+
+    def make_pipe(self, layers):
+        multi = MultiIPAdapterImageProjection(layers)
+        return SimpleNamespace(
+            unet=SimpleNamespace(encoder_hid_proj=multi)), multi
+
+    def make_adapter(self, clip_path=None, tokens=None):
+        adapter = SdxlAdapter()
+        adapter._load_ctx = {'checkpoint': 'ckpt', 'loader': {},
+                             'controlnet_path': None,
+                             'ip_path': self.ip_path,
+                             'clip_path': clip_path}
+        if tokens is not None:
+            adapter._clip_tokens = lambda ref: tokens
+        return adapter
+
+    def test_clip_encoder_folder_resolution(self):
+        root = Path(self.temp.name) / 'enc'
+        folder = root / 'models' / 'image_encoder'
+        folder.mkdir(parents=True)
+        (folder / 'config.json').write_bytes(b'{}')
+        weight = folder / 'model.safetensors'
+        weight.write_bytes(b'x')
+        self.assertEqual(clip_encoder_folder(weight), folder)
+        self.assertEqual(clip_encoder_folder(folder), folder)
+        self.assertEqual(clip_encoder_folder(root), folder)
+        self.assertIsNone(
+            clip_encoder_folder(Path(self.temp.name) / 'nope'))
+
+    def test_deluxe_present_keeps_plus_and_wires(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        tokens = deluxe_tokens()
+        adapter = self.make_adapter(clip_path='enc', tokens=tokens)
+        adapter._apply_faceid_projection(pipe, self.ip_path)
+        # Kept, not swapped: the same Plus layer, deluxe armed,
+        # nothing recorded yet (the record is per reference job).
+        self.assertIs(multi.image_projection_layers[0], plus)
+        self.assertTrue(adapter._deluxe_available)
+        self.assertIsNone(adapter.faceid_projection)
+        import sys
+        with self.mock.patch.dict(sys.modules,
+                                  {'torch': FakeTorch}):
+            adapter._wire_deluxe_projection(pipe, 'ref.png')
+        clip = plus.clip_embeds
+        self.assertEqual(clip.shape, (2, 1, 5, 16))
+        self.assertEqual(clip.data[0], _zeros_like_data(tokens.data))
+        self.assertEqual(clip.data[1], tokens.data)
+        self.assertTrue(plus.shortcut)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_PLUS)
+        self.assertIn('deluxe clip wired', adapter.faceid_projection)
+
+    def test_deluxe_absent_plain_swap_exactly_as_before(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter(clip_path=None)
+        adapter._faceid_image_proj_state_dict = (
+            lambda folder, weight_name:
+            plus_shaped_image_proj_sd())
+        import sys
+        with self.mock.patch.dict(sys.modules, self.modules):
+            with self.assertLogs('studio_model_swap',
+                                 level='WARNING'):
+                adapter._apply_faceid_projection(pipe, self.ip_path)
+        self.assertIsInstance(multi.image_projection_layers[0],
+                              IPAdapterFaceIDImageProjection)
+        self.assertFalse(adapter._deluxe_available)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_PLAIN)
+
+    def test_deluxe_shape_mismatch_is_a_stated_failure(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        plus.proj_in = SimpleNamespace(in_features=99)
+        plus.parameters = lambda: iter(
+            [SimpleNamespace(dtype='fp16', device='cpu')])
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter(clip_path='enc',
+                                    tokens=deluxe_tokens(hidden=16))
+        import sys
+        with self.mock.patch.dict(sys.modules,
+                                  {'torch': FakeTorch}):
+            with self.assertRaisesRegex(SwapError, 'expects 99'):
+                adapter._wire_deluxe_projection(pipe, 'ref.png')
+        self.assertIsNone(plus.clip_embeds)
+        self.assertFalse(getattr(plus, 'shortcut', False))
+        self.assertIsNone(adapter.faceid_projection)
+
+    def make_generate_adapter(self, pipe, tokens=None,
+                              tokens_error=None):
+        adapter = SdxlAdapter()
+        adapter.pipe = pipe
+        adapter.loaded = 'image-sdxl-realvis'
+        adapter.pipe_variant = 'plain'
+        adapter.ip_loaded = True
+        adapter._deluxe_available = True
+        adapter._load_ctx = {'checkpoint': 'ckpt', 'loader': {},
+                             'controlnet_path': None,
+                             'ip_path': self.ip_path,
+                             'clip_path': 'enc'}
+        adapter._face_embedding = lambda ref: [0.02] * 512
+        if tokens_error is not None:
+            def boom(ref):
+                raise SwapError(tokens_error)
+            adapter._clip_tokens = boom
+        elif tokens is not None:
+            adapter._clip_tokens = lambda ref: tokens
+        return adapter
+
+    def test_deluxe_generate_wires_and_names_the_path(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe = _RecordingGeneratePipe([plus])
+        adapter = self.make_generate_adapter(
+            pipe, tokens=deluxe_tokens())
+        import sys
+        with self.mock.patch.dict(sys.modules,
+                                  {'torch': FakeTorch}):
+            image = adapter.generate('a portrait',
+                                     reference_image='ref.png')
+        self.assertEqual(image, 'img')
+        self.assertEqual(len(pipe.calls), 1)
+        self.assertIn('ip_adapter_image_embeds', pipe.calls[0])
+        self.assertEqual(plus.clip_embeds.shape, (2, 1, 5, 16))
+        self.assertTrue(plus.shortcut)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_PLUS)
+
+    def test_deluxe_failure_in_generate_never_reaches_the_pipe(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe = _RecordingGeneratePipe([plus])
+        adapter = self.make_generate_adapter(
+            pipe, tokens_error='deluxe FaceID CLIP encode failed: '
+                               'boom')
+        import sys
+        with self.mock.patch.dict(sys.modules,
+                                  {'torch': FakeTorch}):
+            with self.assertRaisesRegex(SwapError, 'CLIP encode '
+                                                 'failed'):
+                adapter.generate('a portrait',
+                                 reference_image='ref.png')
+        self.assertEqual(pipe.calls, [])
+        self.assertIsNone(plus.clip_embeds)
+        self.assertIsNone(adapter.faceid_projection)
+
+
+class FaceIdDeluxeRealStackTests(unittest.TestCase):
+    """REAL-API integration at the adapter<->diffusers boundary
+    (house law for stage boundaries): the REAL diffusers 0.40
+    Plus projection + Multi wrapper + the pipeline's real
+    prepare_ip_adapter_image_embeds, driven by the production
+    _wire_deluxe_projection -- no stand-ins for the library under
+    test. CPU-only, tiny dims, no weights. Skips cleanly when the
+    heavy stack is absent (CI provisions only Pillow)."""
+
+    def setUp(self):
+        try:
+            import torch
+            from diffusers.models.embeddings import (
+                IPAdapterFaceIDPlusImageProjection,
+                MultiIPAdapterImageProjection)
+            from diffusers.pipelines.stable_diffusion_xl import (
+                pipeline_stable_diffusion_xl as sdxl_pipeline)
+        except Exception as exc:
+            raise unittest.SkipTest(
+                'heavy stack (torch/diffusers) absent: %s' % exc)
+        self.torch = torch
+        self.plus_cls = IPAdapterFaceIDPlusImageProjection
+        self.multi_cls = MultiIPAdapterImageProjection
+        self.pipeline_cls = sdxl_pipeline.StableDiffusionXLPipeline
+
+    def make_plus(self):
+        return self.plus_cls(
+            embed_dims=32, output_dims=32, hidden_dims=16,
+            id_embeddings_dim=512, depth=1, dim_head=16, heads=2,
+            num_tokens=4, ffproj_ratio=2)
+
+    def prepared(self):
+        entry = faceid_embeds_entry([0.01] * 512, self.torch)
+        return self.pipeline_cls.prepare_ip_adapter_image_embeds(
+            object(), None, [entry], self.torch.device('cpu'), 1,
+            True)
+
+    def test_assignment_path_with_real_classes(self):
+        torch = self.torch
+        plus = self.make_plus()
+        multi = self.multi_cls([plus])
+        pipe = SimpleNamespace(
+            unet=SimpleNamespace(encoder_hid_proj=multi))
+        adapter = SdxlAdapter()
+        adapter._load_ctx = {'clip_path': 'unused'}
+        adapter._clip_tokens = lambda ref: torch.randn(1, 5, 16)
+        adapter._wire_deluxe_projection(pipe, 'ref')
+        self.assertEqual(tuple(plus.clip_embeds.shape),
+                         (2, 1, 5, 16))
+        self.assertEqual(int(torch.count_nonzero(
+            plus.clip_embeds[0])), 0)
+        self.assertTrue(plus.shortcut)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_PLUS)
+        out = multi(self.prepared())
+        self.assertEqual(tuple(out[0].shape), (2, 1, 4, 32))
+
+    def test_negative_control_without_assignment(self):
+        plus = self.make_plus()
+        multi = self.multi_cls([plus])
+        with self.assertRaisesRegex(
+                AttributeError,
+                "'NoneType' object has no attribute 'dtype'"):
+            multi(self.prepared())
 
 
 if __name__ == '__main__':
