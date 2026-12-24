@@ -11,6 +11,16 @@
 # qwen-tts 0.1.1 IS the Qwen3-TTS SDK (it loads the Qwen3-TTS-12Hz
 # models the studio_models catalog provisions) and is the latest
 # release on PyPI (re-verified 2026-12-22): no newer pin exists.
+# CUDA: the torch/torchaudio versions below are the version source of
+# truth, but the BUILD matters as much as the version -- a plain PyPI
+# resolve can land the CPU-only wheel, which imports fine and then
+# dies inside the first voice job with "Torch not compiled with CUDA
+# enabled" (verified live 2026-12-24). Install-Studio.ps1 therefore
+# re-pins this exact stack from the PyTorch CUDA index
+# (https://download.pytorch.org/whl/cu126) AFTER installing this
+# file, mirroring studio_training.py's TORCH_STACK/TORCH_INDEX step
+# (INSTALL_FIXLIST #14), and verifies torch.cuda.is_available() on
+# GPU machines before calling the voice runtime ready.
 qwen-tts==0.1.1
 torch==2.9.1
 torchaudio==2.9.1

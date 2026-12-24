@@ -86,6 +86,26 @@ try {
         }
         Assert-Equal $pins['torch'] $pins['torchaudio'] 'torchaudio pin matches torch pin'
 
+        # --- CUDA torch stack (Voice Fix PR) --------------------------
+        # The stack must be the training runtime's mechanism:
+        # studio_training.py's TORCH_INDEX + the same 2.9.1 pins.
+        $stack = Get-VoiceTorchStackArgs
+        Assert-True ($stack -contains '--index-url') 'voice torch stack installs from an explicit index'
+        Assert-True ($stack -contains 'https://download.pytorch.org/whl/cu126') 'voice torch stack uses the PyTorch CUDA index (cu126, as studio_training.py)'
+        Assert-True ($stack -contains 'torch==2.9.1') 'voice torch stack pins torch 2.9.1'
+        Assert-True ($stack -contains 'torchaudio==2.9.1') 'voice torch stack pins torchaudio 2.9.1'
+        Assert-Equal $pins['torch'] '2.9.1' 'requirements torch pin matches the CUDA stack pin'
+        
+        # CUDA probe: pass / fail / missing interpreter, never throws.
+        Assert-True (Test-VoiceTorchCuda $okPython) 'CUDA probe passes when the venv python exits 0'
+        Assert-False (Test-VoiceTorchCuda $failPython) 'CUDA probe fails when torch reports no CUDA'
+        Assert-False (Test-VoiceTorchCuda $expected) 'CUDA probe fails (no throw) when the venv python is missing'
+        
+        # --- Catalog verification wiring (Voice Fix PR) ----------------
+        Assert-True ($text -match 'verify-install') 'installer runs the studio_models.py verify-install catalog check'
+        Assert-True ($text -match "Add-Degraded 'Model catalog verification'") 'catalog check failure degrades loudly by name'
+        Assert-True ($text -match 'pip install voice CUDA torch stack') 'installer installs the voice CUDA torch stack as its own step'
+        
         Write-Host "PASS: $script:Passed assertions"
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue

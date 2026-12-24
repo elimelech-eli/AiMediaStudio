@@ -163,12 +163,20 @@ class Models:
     self.state['installed'][id]=record
   self.recover_removal()
   for id,entry in CATALOG.items():
-   folder=self.root/id;manifest=folder/'verified-model.json'
-   if id not in self.state['installed'] and manifest.is_file():
-    plan=json.loads(manifest.read_text(encoding='utf-8'))
-    if plan.get('id')!=id:continue
-    model_path=folder/entry['file'] if entry.get('file') else folder
-    self.state['installed'][id]=dict(path=str(model_path),verified=False,revision=plan.get('revision'),adapter=entry['engine'],bytes=plan['files'][0]['bytes'] if entry.get('file') else plan['bytes'],sha256=plan['files'][0].get('sha256') if entry.get('file') else None,origin='Recovered publication; verification required before activation')
+   record=self.state['installed'].get(id)
+   if record is not None and Path(record.get('path') or '').exists():continue
+   # Voice Fix PR: a record whose path no longer exists must not stay
+   # authoritative. On 2026-12-24 the live registry marked
+   # voice-base-06 installed at a folder on the wrong root while the
+   # verified publication sat under this root; selected() handed the
+   # dead path to the voice job, which died on it. The verified
+   # publication under THIS root is the verifiable truth (the same
+   # source the recovery scan always used): re-resolve from it, and
+   # if there is none, drop the record -- the row is not installed,
+   # and claiming otherwise is how the defect stayed invisible.
+   recovered=self._recovered_record(id,entry)
+   if recovered is not None:self.state['installed'][id]=recovered
+   elif record is not None:del self.state['installed'][id]
   if 'vision-qwen25-3b' in self.state['installed']:self.state['selected'].setdefault('vision','vision-qwen25-3b')
   if 'sfx-audioldm2' in self.state['installed']:self.state['selected'].setdefault('sound-effects','sfx-audioldm2')
   atomic(self.path,self.state)
@@ -220,7 +228,12 @@ class Models:
   self._sync_downloads()
   return dict(image_optional=self.image_optional(),image_te=self.image_te(),image_dit=self.image_dit(),catalog=[dict(id=id,**{**{k:v for k,v in registry_entry(id,entry).items() if k!='id'},**entry},installed=id in self.state['installed'],available=(id in self.state['installed'] and self.state['installed'][id].get('verified',False) and Path(self.state['installed'][id]['path']).exists() and (not entry.get('projector') or (Path(self.state['installed'][id]['path']).parent/entry['projector']).is_file())),selected=self.state['selected'].get(entry['engine'])==id) for id,entry in CATALOG.items()],selected=self.state['selected'],download=dict(self.download) if self.download else None,verification=self.verification,free_disk_bytes=shutil.disk_usage(self.root).free,storage=str(self.root))
  def selected(self,engine):
-  id=self.state['selected'][engine];record=self.state['installed'][id]
+  id=self.state['selected'][engine];record=self.state['installed'].get(id)
+  # Fail clean, here, with the model and the path named -- never hand
+  # a job a path that does not exist and let it die deep inside a
+  # worker (the 2026-12-24 voice-base-06 failure mode).
+  if record is None:raise ValueError('Selected model %s is not installed; install it in Settings → Models first' % id)
+  if not Path(record['path']).exists():raise ValueError('Selected model %s resolves to %s, which does not exist; reinstall it in Settings → Models or re-run Install-Studio.ps1' % (id,record['path']))
   reg=registry_entry(id);return dict(projector=str(Path(record['path']).parent/CATALOG[id]['projector']) if CATALOG[id].get('projector') else None,id=id,path=record['path'],verified=record.get('verified',False),bytes=record.get('bytes'),sha256=record.get('sha256'),revision=record.get('revision'),gpu_mib=CATALOG[id].get('gpu_mib'),vram_mib=reg['vram_mib'],kind=reg['kind'],adapter=reg['adapter'],precision=reg['precision'],loader=reg['loader'],name=CATALOG[id]['name'],chat_template=CATALOG[id].get('chat_template','chatml'))
  def resolved_entry(self,id):
   """Generation-time wiring (content-pack step): the registry entry
@@ -388,6 +401,44 @@ class Models:
   folder=contained(self.root,self.root/id)
   if folder.exists():shutil.rmtree(folder)
   self.state['installed'].pop(id,None);atomic(self.path,self.state);removal['state']='complete';atomic(marker,removal)
+ def _recovered_record(self,id,entry):
+  """The install record implied by the verified publication under
+  this root (<root>/<id>/verified-model.json), or None when there is
+  no usable publication. The record starts unverified: select()
+  checksum-verifies it via verify_recovered before activation."""
+  folder=self.root/id;manifest=folder/'verified-model.json'
+  if not manifest.is_file():return None
+  plan=json.loads(manifest.read_text(encoding='utf-8'))
+  if plan.get('id')!=id:return None
+  model_path=folder/entry['file'] if entry.get('file') else folder
+  return dict(path=str(model_path),verified=False,revision=plan.get('revision'),adapter=entry['engine'],bytes=plan['files'][0]['bytes'] if entry.get('file') else plan['bytes'],sha256=plan['files'][0].get('sha256') if entry.get('file') else None,origin='Recovered publication; verification required before activation')
+ def verify_installation(self):
+  """Install-time catalog self-check (Voice Fix PR), run by
+  Install-Studio.ps1 via the CLI below: every catalog row this root
+  marks installed must have its declared files present, at the
+  declared sizes, at the resolved path. Returns named problems;
+  empty means clean. Presence + size only -- the checksum proof
+  stays with verify_recovered at select() time, so this check is
+  cheap enough to run on every install. This is the check that
+  would have caught the 2026-12-24 voice-base-06 defect (marked
+  installed at a nonexistent folder on another root) at install
+  time instead of inside a voice job."""
+  problems=[]
+  for id,record in sorted(self.state['installed'].items()):
+   path=Path(record.get('path') or '')
+   if not path.exists():
+    problems.append('%s: installed path does not exist: %s' % (id,path))
+    continue
+   if id not in CATALOG:continue
+   folder=self.root/id;manifest=folder/'verified-model.json'
+   if not manifest.is_file():continue
+   plan=json.loads(manifest.read_text(encoding='utf-8'))
+   if plan.get('id')!=id:continue
+   for row in plan.get('files') or []:
+    file=folder/row['file']
+    if not file.is_file():problems.append('%s: declared file missing: %s' % (id,file))
+    elif file.stat().st_size!=row['bytes']:problems.append('%s: declared file is %d bytes, expected %d: %s' % (id,file.stat().st_size,row['bytes'],file))
+  return problems
  def verify_recovered(self,id):
   self.verification=id
   try:
@@ -492,3 +543,21 @@ class Models:
   except InterruptedError:self.download['state']='cancelled'
   except Exception as exc:self.download.update(state='failed',error=str(exc))
   finally:atomic(self.root/'download-state.json',self.download)
+
+
+if __name__=='__main__':
+ # Installer self-check entry (Voice Fix PR), mirroring the
+ # studio_auditor.py install --root hook: Install-Studio.ps1 runs
+ # `studio_models.py verify-install --root <models root>` with the
+ # unified Python and treats a non-zero exit as a loud, named
+ # degraded component. Constructing Models first applies the
+ # stale-record re-resolution, so the check verifies the same state
+ # the backend will see.
+ import sys
+ if sys.argv[1:2]==['verify-install'] and '--root' in sys.argv:
+  problems=Models(Path(sys.argv[sys.argv.index('--root')+1])).verify_installation()
+  for problem in problems:print('MODEL CATALOG CHECK FAILED: '+problem)
+  if problems:sys.exit(1)
+  print('Model catalog check passed: every installed model has its declared files at the resolved path.')
+ else:
+  print('usage: studio_models.py verify-install --root <models root>');sys.exit(2)

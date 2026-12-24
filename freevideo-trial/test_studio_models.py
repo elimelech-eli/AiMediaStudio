@@ -1,8 +1,8 @@
-import hashlib,io,json,tempfile,time,unittest,urllib.request
+import hashlib,io,json,shutil,tempfile,time,unittest,urllib.request
 from pathlib import Path
 from unittest import mock
 import studio_downloads
-from studio_models import Models,SafeRedirect
+from studio_models import DEFAULTS,Models,SafeRedirect
 class ModelTests(unittest.TestCase):
  def setUp(self):
   # Downloads PR: install() enqueues for the detached worker. Tests
@@ -72,3 +72,67 @@ class RedirectTests(unittest.TestCase):
   with self.assertRaises(ValueError):self.redirect('https://www.modelscope.cn/models/x/resolve/master/f','https://cdn.example.net/f')
   with self.assertRaises(ValueError):self.redirect('https://huggingface.co/x','http://huggingface.co/x')
   with self.assertRaises(ValueError):self.redirect('https://huggingface.co/x','https://fakehuggingface.co/x')
+class CatalogResolutionTests(unittest.TestCase):
+ # Voice Fix PR (2026-12-24 live defect): the registry marked
+ # voice-base-06 installed at a folder on the wrong root that did not
+ # exist, while the verified publication sat under the models root;
+ # selected() handed the dead path to the voice job. These tests pin
+ # the repair: stale records re-resolve from the verified publication
+ # under the root, dead records with no publication are dropped, and
+ # selected()/verify_installation() fail clean with names.
+ def setUp(self):
+  (Path(__file__).parent/'tmp').mkdir(parents=True,exist_ok=True)
+ def publish(self,root,id='voice-base-06'):
+  from workspace_store import atomic
+  folder=Path(root)/id;folder.mkdir(parents=True)
+  payloads={'config.json':b'{"model_type":"qwen3_tts"}','model.safetensors':b'voice weights fixture','tokenizer.json':b'{"tokenizer":"fixture"}'}
+  rows=[];total=0
+  for name,payload in payloads.items():
+   (folder/name).write_bytes(payload);rows.append(dict(file=name,bytes=len(payload),sha256=hashlib.sha256(payload).hexdigest()));total+=len(payload)
+  atomic(folder/'verified-model.json',dict(id=id,revision='b'*40,bytes=total,files=rows))
+  return folder
+ def registry(self,root,installed):
+  (Path(root)/'registry.json').write_text(json.dumps(dict(selected=dict(DEFAULTS),installed=installed)),encoding='utf-8')
+ def test_stale_record_reresolves_to_publication_under_root(self):
+  with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
+   folder=self.publish(tmp)
+   dead=str(Path(tmp)/'elsewhere'/'voice-base-06')
+   self.registry(tmp,{'voice-base-06':dict(path=dead,verified=True,adapter='voice-read')})
+   m=Models(Path(tmp));record=m.state['installed']['voice-base-06']
+   self.assertEqual(record['path'],str(folder))
+   self.assertFalse(record['verified'])  # recovered records re-verify before activation
+   m.select('voice-base-06')
+   self.assertEqual(m.selected('voice-read')['path'],str(folder))
+ def test_dead_record_without_publication_is_dropped_and_fails_clean(self):
+  with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
+   dead=str(Path(tmp)/'elsewhere'/'voice-base-06')
+   self.registry(tmp,{'voice-base-06':dict(path=dead,verified=True,adapter='voice-read')})
+   m=Models(Path(tmp));self.assertNotIn('voice-base-06',m.state['installed'])
+   with self.assertRaises(ValueError) as caught:m.selected('voice-read')
+   self.assertIn('voice-base-06',str(caught.exception))
+ def test_selected_fails_clean_when_installed_path_vanishes(self):
+  with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
+   folder=self.publish(tmp)
+   m=Models(Path(tmp));m.select('voice-base-06')
+   shutil.rmtree(folder)
+   with self.assertRaises(ValueError) as caught:m.selected('voice-read')
+   self.assertIn(str(folder),str(caught.exception))
+ def test_verify_installation_reports_missing_and_wrong_sized_files(self):
+  with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
+   folder=self.publish(tmp)
+   self.assertEqual(Models(Path(tmp)).verify_installation(),[])
+   (folder/'tokenizer.json').unlink()
+   problems=Models(Path(tmp)).verify_installation()
+   self.assertEqual(len(problems),1);self.assertIn('voice-base-06',problems[0]);self.assertIn('tokenizer.json',problems[0])
+   (folder/'model.safetensors').write_bytes(b'x')
+   problems=Models(Path(tmp)).verify_installation()
+   self.assertTrue(any('model.safetensors' in p for p in problems))
+ def test_verify_install_cli_exit_codes(self):
+  import os,subprocess,sys
+  with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
+   folder=self.publish(tmp)
+   env=dict(os.environ);env['PYTHONPATH']=str(Path(__file__).parent)+os.pathsep+env.get('PYTHONPATH','')
+   def run():return subprocess.run([sys.executable,'studio_models.py','verify-install','--root',tmp],cwd=Path(__file__).parent,env=env,capture_output=True,text=True,timeout=120)
+   ok=run();self.assertEqual(ok.returncode,0,ok.stdout+ok.stderr);self.assertIn('passed',ok.stdout)
+   (folder/'config.json').unlink()
+   bad=run();self.assertEqual(bad.returncode,1,bad.stdout+bad.stderr);self.assertIn('MODEL CATALOG CHECK FAILED',bad.stdout);self.assertIn('voice-base-06',bad.stdout)
