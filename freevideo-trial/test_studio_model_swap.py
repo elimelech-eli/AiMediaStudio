@@ -18,7 +18,8 @@ from studio_model_swap import (FACEID_CLIP_COMPONENT,
                                FACEID_LORA, FACEID_PROJECTION_PLAIN,
                                FACEID_PROJECTION_PLUS, FACEID_WEIGHT,
                                ManagedAdapter, ModelResidency,
-                               SdxlAdapter, SwapError, build_prompt,
+                               SdxlAdapter, SwapError,
+                               _align_clip_embeds_hook, build_prompt,
                                clip_encoder_folder, faceid_clip_embeds,
                                faceid_embeds_entry,
                                faceid_plain_projection_spec,
@@ -1102,12 +1103,16 @@ def sdxl_residency(adapter):
 
 class FakeTensor:
     """Minimal nested-list tensor stand-in for the embeds-entry
-    construction: carries data + dtype, supports .to() and the
-    shape readout the assertions need."""
+    construction: carries data + dtype + a device tag, supports
+    .to() and the shape readout the assertions need. The device
+    tag is what the PR #69 placement tests move around: a tag
+    flip on the incoming tensor models the pipeline placing its
+    tensors on the execution device."""
 
-    def __init__(self, data, dtype=None):
+    def __init__(self, data, dtype=None, device='cpu'):
         self.data = data
         self.dtype = dtype
+        self.device = device
 
     @property
     def shape(self):
@@ -1118,8 +1123,11 @@ class FakeTensor:
             node = node[0] if node else None
         return tuple(dims)
 
-    def to(self, dtype):
-        return FakeTensor(self.data, dtype)
+    def to(self, dtype=None, device=None):
+        return FakeTensor(
+            self.data,
+            self.dtype if dtype is None else dtype,
+            self.device if device is None else device)
 
 
 def _zeros_like_data(data):
@@ -1142,7 +1150,9 @@ class FakeTorch:
 
     @staticmethod
     def zeros_like(tensor):
-        return FakeTensor(_zeros_like_data(tensor.data), tensor.dtype)
+        return FakeTensor(_zeros_like_data(tensor.data),
+                          tensor.dtype,
+                          getattr(tensor, 'device', 'cpu'))
 
     @staticmethod
     def cat(tensors, dim=0):
@@ -1150,7 +1160,8 @@ class FakeTorch:
         data = []
         for tensor in tensors:
             data.extend(tensor.data)
-        return FakeTensor(data, tensors[0].dtype)
+        return FakeTensor(data, tensors[0].dtype,
+                          getattr(tensors[0], 'device', 'cpu'))
 
     class Generator:
         def __init__(self, device=None):
@@ -1517,16 +1528,61 @@ class IPAdapterFaceIDImageProjection:
 
 class IPAdapterFaceIDPlusImageProjection:
     """Stand-in faithful to diffusers 0.40's Plus projection in
-    the one way that matters: its forward dereferences
-    clip_embeds, which is None and assigned nowhere."""
+    the ways that matter: its forward dereferences clip_embeds,
+    which is None and assigned nowhere; and -- the real class
+    being an nn.Module -- it carries torch's forward-pre-hook
+    surface (register_forward_pre_hook returning a removable
+    handle, hooks firing in registration order inside __call__
+    before forward) plus a weight device/dtype tag the PR #69
+    tests flip between wiring and call to model CPU offload
+    moving the module's parameters to the execution device.
+    The forward enforces the device contract the live job
+    died on: clip_embeds on a different device tag than the
+    incoming ID embeds is the addmm mismatch, verbatim."""
 
     def __init__(self):
         self.clip_embeds = None
+        self.shortcut = False
+        self.weight_dtype = 'float32'
+        self.weight_device = 'cpu'
+        self._forward_pre_hooks = []
+
+    def parameters(self):
+        return iter([SimpleNamespace(dtype=self.weight_dtype,
+                                     device=self.weight_device)])
+
+    def register_forward_pre_hook(self, hook):
+        self._forward_pre_hooks.append(hook)
+        registry = self._forward_pre_hooks
+
+        class _Handle:
+            def remove(self):
+                if hook in registry:
+                    registry.remove(hook)
+
+        return _Handle()
 
     def forward(self, image_embeds):
-        return self.clip_embeds.dtype  # AttributeError, as in 0.40
+        if self.clip_embeds is None:
+            return self.clip_embeds.dtype  # AttributeError, 0.40
+        clip_device = getattr(self.clip_embeds, 'device', None)
+        if clip_device is not None \
+                and clip_device != image_embeds.device:
+            raise RuntimeError(
+                'Expected all tensors to be on the same device, '
+                'but got mat1 is on %s, different from other '
+                'tensors on %s (when checking argument in method '
+                'wrapper_CUDA_addmm)'
+                % (clip_device, image_embeds.device))
+        return ('plus-projected', self.clip_embeds)
 
-    __call__ = forward
+    def __call__(self, image_embeds):
+        args = (image_embeds,)
+        for hook in list(self._forward_pre_hooks):
+            outcome = hook(self, args)
+            if outcome is not None:
+                args = outcome
+        return self.forward(*args)
 
 
 class MultiIPAdapterImageProjection:
@@ -1979,9 +2035,10 @@ class DeluxeTokens:
     states, (1, seq, hidden) over nested lists: just the
     dim/shape/unsqueeze/to surface faceid_clip_embeds uses."""
 
-    def __init__(self, data, dtype=None):
+    def __init__(self, data, dtype=None, device='cpu'):
         self.data = data
         self.dtype = dtype
+        self.device = device
 
     @property
     def shape(self):
@@ -1997,14 +2054,18 @@ class DeluxeTokens:
 
     def unsqueeze(self, dim):
         if dim == 0:
-            return DeluxeTokens([self.data], self.dtype)
+            return DeluxeTokens([self.data], self.dtype,
+                                self.device)
         if dim == 1 and self.shape[0] == 1:
-            return DeluxeTokens([[self.data[0]]], self.dtype)
+            return DeluxeTokens([[self.data[0]]], self.dtype,
+                                self.device)
         raise AssertionError('stand-in unsqueeze(%d)' % dim)
 
     def to(self, dtype=None, device=None):
         return DeluxeTokens(
-            self.data, dtype if dtype is not None else self.dtype)
+            self.data,
+            self.dtype if dtype is None else dtype,
+            self.device if device is None else device)
 
 
 def deluxe_tokens(seq=5, hidden=16, value=0.5):
@@ -2214,6 +2275,150 @@ class FaceIdDeluxeWiringTests(unittest.TestCase):
         self.assertIsNone(adapter.faceid_projection)
 
 
+class FaceIdDeluxeDevicePlacementTests(unittest.TestCase):
+    """PR #69: clip_embeds must travel at CALL time. The pipe
+    runs under model CPU offload -- the layer's parameters move
+    to the execution device as the module runs, but a plain
+    attribute never rides along, so the wiring-time cast left
+    clip_embeds on CPU and proj_in's addmm died on the device
+    mismatch (live job ea7a04dc). The stand-in Plus layer
+    models exactly that choreography: its weight tag sits on
+    'cpu' at wiring, the incoming ID entry arrives tagged
+    'cuda:0', and the forward enforces the device contract
+    verbatim. The adapter's alignment pre-hook is the only
+    thing that can close the gap, and its lifecycle (re-wire /
+    plain swap / unload) must never stack or leak hooks."""
+
+    def setUp(self):
+        import sys
+        from unittest import mock
+        self.mock = mock
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        folder = Path(self.temp.name) / 'faceid'
+        folder.mkdir()
+        (folder / FACEID_WEIGHT).write_bytes(b'x')
+        (folder / FACEID_LORA).write_bytes(b'x')
+        self.ip_path = str(folder / FACEID_WEIGHT)
+
+    def make_pipe(self, layers):
+        multi = MultiIPAdapterImageProjection(layers)
+        return SimpleNamespace(
+            unet=SimpleNamespace(encoder_hid_proj=multi)), multi
+
+    def make_adapter(self, clip_path='enc'):
+        adapter = SdxlAdapter()
+        adapter._load_ctx = {'checkpoint': 'ckpt', 'loader': {},
+                             'controlnet_path': None,
+                             'ip_path': self.ip_path,
+                             'clip_path': clip_path}
+        adapter._clip_tokens = lambda ref: deluxe_tokens()
+        return adapter
+
+    def wire(self, adapter, pipe):
+        import sys
+        with self.mock.patch.dict(sys.modules,
+                                  {'torch': FakeTorch}):
+            adapter._wire_deluxe_projection(pipe, 'ref.png')
+
+    def cuda_entry(self):
+        import sys
+        with self.mock.patch.dict(sys.modules,
+                                  {'torch': FakeTorch}):
+            entry = faceid_embeds_entry([0.01] * 512, FakeTorch)
+        # The pipeline places its tensors on the execution
+        # device/dtype before the UNet call: the entry arrives
+        # on cuda:0 fp16 even though it was built on CPU.
+        return entry.to(dtype='float16', device='cuda:0')
+
+    def test_call_aligns_clip_embeds_after_the_offload_flip(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter()
+        adapter._apply_faceid_projection(pipe, self.ip_path)
+        self.assertTrue(adapter._deluxe_available)
+        self.wire(adapter, pipe)
+        # One hook, on the layer and on the adapter's books.
+        self.assertEqual(len(plus._forward_pre_hooks), 1)
+        self.assertEqual(len(adapter._deluxe_hooks), 1)
+        # Wiring-time placement: the layer legitimately sits on
+        # CPU under offload, so the cast lands there -- this is
+        # the exact state the live job died in.
+        self.assertEqual(plus.clip_embeds.device, 'cpu')
+        # The call: forward is reached with clip_embeds aligned
+        # to the incoming entry's device AND dtype.
+        result = multi([self.cuda_entry()])
+        self.assertEqual(result[0][0], 'plus-projected')
+        self.assertIs(result[0][1], plus.clip_embeds)
+        self.assertEqual(plus.clip_embeds.device, 'cuda:0')
+        self.assertEqual(plus.clip_embeds.dtype, 'float16')
+
+    def test_without_the_hook_the_flip_is_the_live_error(self):
+        # Negative control at the stand-in boundary: assign the
+        # way PR #68 did (no hook) and the flipped call dies
+        # with the live job's error, verbatim.
+        plus = IPAdapterFaceIDPlusImageProjection()
+        import sys
+        with self.mock.patch.dict(sys.modules,
+                                  {'torch': FakeTorch}):
+            plus.clip_embeds = faceid_clip_embeds(
+                deluxe_tokens(), FakeTorch)
+        plus.shortcut = True
+        self.assertEqual(plus.clip_embeds.device, 'cpu')
+        with self.assertRaisesRegex(RuntimeError,
+                                    'same device.*mat1 is on '
+                                    'cpu.*cuda:0'):
+            plus(self.cuda_entry())
+
+    def test_rewire_replaces_hooks_instead_of_stacking(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter()
+        self.wire(adapter, pipe)
+        self.wire(adapter, pipe)
+        self.assertEqual(len(plus._forward_pre_hooks), 1)
+        self.assertEqual(len(adapter._deluxe_hooks), 1)
+
+    def test_unload_removes_every_hook(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter()
+        adapter.loaded = 'image-sdxl-realvis'
+        self.wire(adapter, pipe)
+        self.assertEqual(len(plus._forward_pre_hooks), 1)
+        adapter.unload('image-sdxl-realvis')
+        self.assertEqual(plus._forward_pre_hooks, [])
+        self.assertEqual(adapter._deluxe_hooks, [])
+
+    def test_plain_swap_registers_no_hooks(self):
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe, multi = self.make_pipe([plus])
+        adapter = self.make_adapter(clip_path=None)
+        adapter._faceid_image_proj_state_dict = (
+            lambda folder, weight_name:
+            plus_shaped_image_proj_sd())
+        embeddings = SimpleNamespace(
+            IPAdapterFaceIDImageProjection=
+            IPAdapterFaceIDImageProjection)
+        modules = {'diffusers': SimpleNamespace(),
+                   'diffusers.models': SimpleNamespace(),
+                   'diffusers.models.embeddings': embeddings}
+        import sys
+        with self.mock.patch.dict(sys.modules, modules):
+            with self.assertLogs('studio_model_swap',
+                                 level='WARNING'):
+                adapter._apply_faceid_projection(pipe,
+                                                 self.ip_path)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_PLAIN)
+        self.assertEqual(adapter._deluxe_hooks, [])
+        plain = multi.image_projection_layers[0]
+        self.assertIsInstance(plain,
+                              IPAdapterFaceIDImageProjection)
+        self.assertEqual(
+            getattr(plain, '_forward_pre_hooks', []), [])
+
+
 class FaceIdDeluxeRealStackTests(unittest.TestCase):
     """REAL-API integration at the adapter<->diffusers boundary
     (house law for stage boundaries): the REAL diffusers 0.40
@@ -2270,6 +2475,39 @@ class FaceIdDeluxeRealStackTests(unittest.TestCase):
                          FACEID_PROJECTION_PLUS)
         out = multi(self.prepared())
         self.assertEqual(tuple(out[0].shape), (2, 1, 4, 32))
+
+    def test_call_time_alignment_hook_with_real_classes(self):
+        # PR #69: the wiring also registers the call-time
+        # alignment pre-hook on the real nn.Module. Invoked
+        # directly with a meta-device argument, the hook moves
+        # clip_embeds to the argument's device/dtype (the
+        # travel a plain attribute never gets from accelerate's
+        # offload hooks); invoked by torch's own __call__ path
+        # on the prepared CPU entry, it aligns back and the
+        # Plus forward completes through the real Multi.
+        torch = self.torch
+        plus = self.make_plus()
+        multi = self.multi_cls([plus])
+        pipe = SimpleNamespace(
+            unet=SimpleNamespace(encoder_hid_proj=multi))
+        adapter = SdxlAdapter()
+        adapter._load_ctx = {'clip_path': 'unused'}
+        adapter._clip_tokens = lambda ref: torch.randn(1, 5, 16)
+        adapter._wire_deluxe_projection(pipe, 'ref')
+        self.assertEqual(len(adapter._deluxe_hooks), 1)
+        self.assertEqual(plus.clip_embeds.device.type, 'cpu')
+        self.assertEqual(plus.clip_embeds.dtype, torch.float32)
+        meta_arg = torch.empty((2, 512), device='meta',
+                               dtype=torch.float16)
+        _align_clip_embeds_hook(plus, (meta_arg,))
+        self.assertEqual(plus.clip_embeds.device.type, 'meta')
+        self.assertEqual(plus.clip_embeds.dtype, torch.float16)
+        out = multi(self.prepared())
+        self.assertEqual(tuple(out[0].shape), (2, 1, 4, 32))
+        self.assertEqual(plus.clip_embeds.device.type, 'cpu')
+        self.assertEqual(plus.clip_embeds.dtype, torch.float32)
+        adapter.unload('image-sdxl-realvis')
+        self.assertEqual(adapter._deluxe_hooks, [])
 
     def test_negative_control_without_assignment(self):
         plus = self.make_plus()
