@@ -15,7 +15,8 @@ from types import SimpleNamespace
 
 from studio_models import CATALOG, Models, registry, registry_entry
 from studio_model_swap import (FACEID_CLIP_COMPONENT,
-                               FACEID_LORA, FACEID_PROJECTION_PLAIN,
+                               FACEID_LORA, FACEID_PROJECTION_NONE,
+                               FACEID_PROJECTION_PLAIN,
                                FACEID_PROJECTION_PLUS, FACEID_WEIGHT,
                                ManagedAdapter, ModelResidency,
                                SdxlAdapter, SwapError,
@@ -1424,7 +1425,9 @@ class SdxlVariantSelectionTests(unittest.TestCase):
         self.generate(adapter, reference_image='ref.png')
         self.assertIsInstance(adapter.pipe, _PlainPipe)
         self.assertEqual(adapter.pipe_variant, 'plain')
-        self.assertEqual(adapter.variant_switches, ['plain'])
+        # Switch records name the whole build key (PR #70):
+        # class + FaceID attach dimension.
+        self.assertEqual(adapter.variant_switches, ['plain+faceid'])
         kwargs = adapter.pipe.kwargs
         self.assertNotIn('image', kwargs)
         self.assertNotIn('ip_adapter_image', kwargs)
@@ -1443,7 +1446,10 @@ class SdxlVariantSelectionTests(unittest.TestCase):
         self.assertEqual(adapter.pipe_variant, 'controlnet')
         self.assertEqual(adapter.pipe.kwargs['image'], 'pose.png')
         self.assertEqual(adapter.variant_switches,
-                         ['plain', 'controlnet'])
+                         ['plain+faceid', 'controlnet'])
+        # The pose-only job carries no reference, so its build
+        # never attached FaceID (PR #70).
+        self.assertEqual(adapter.pipe.ip_calls, [])
 
     def test_pose_without_controlnet_installed_fails_clean(self):
         adapter = self.load_adapter(with_controlnet=False)
@@ -1451,6 +1457,202 @@ class SdxlVariantSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(SwapError,
                                     'OpenPose ControlNet'):
             self.generate(adapter, pose_image='pose.png')
+
+
+class SdxlNoRefFaceIdBuildTests(unittest.TestCase):
+    """PR #70: FaceID attachment is part of the per-job build
+    key -- (pipeline class, faceid). Attaching FaceID flips the
+    UNet to encoder_hid_dim_type='ip_image_proj', which requires
+    image_embeds on EVERY call; a reference-less job has no
+    embeds and died on the requirement (live job fea7a91d: an
+    empty dive-bar scene). Reference-less builds therefore never
+    call load_ip_adapter at all. All four (pose x reference)
+    combinations resolve to their own build, one resident at a
+    time, and the build's FaceID state is named on the adapter.
+    Same boundary discipline as SdxlVariantSelectionTests: real
+    load()/generate(), recording pipes at the weight boundary."""
+
+    def setUp(self):
+        import sys
+        from unittest import mock
+        self.mock = mock
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        tmp = Path(self.temp.name)
+        self.checkpoint = tmp / 'ckpt.safetensors'
+        self.checkpoint.write_bytes(b'x')
+        faceid = tmp / 'faceid'
+        faceid.mkdir()
+        (faceid / FACEID_WEIGHT).write_bytes(b'x')
+        (faceid / FACEID_LORA).write_bytes(b'x')
+        self.faceid = faceid
+        self.cn_dir = tmp / 'controlnet'
+        self.cn_dir.mkdir()
+        fake_diffusers = SimpleNamespace(
+            StableDiffusionXLPipeline=_PlainPipe,
+            StableDiffusionXLControlNetPipeline=_ControlNetPipe,
+            ControlNetModel=type(
+                'FakeControlNet', (),
+                {'from_pretrained': classmethod(
+                    lambda cls, p, **k: SimpleNamespace())}))
+        self.modules = {'torch': FakeTorch,
+                        'diffusers': fake_diffusers}
+
+    def load_adapter(self, with_faceid=True):
+        components = {'controlnet-openpose': str(self.cn_dir)}
+        if with_faceid:
+            components['ip-adapter-faceid'] = \
+                str(self.faceid / FACEID_WEIGHT)
+        entry = {'paths': [str(self.checkpoint)], 'loader': {},
+                 'components': components}
+        adapter = SdxlAdapter()
+        adapter._face_embedding = lambda ref: [0.02] * 512
+        import sys
+        with self.mock.patch.dict(sys.modules, self.modules):
+            adapter.load('image-sdxl-realvis', entry)
+        return adapter
+
+    def generate(self, adapter, prompt='a scene', **kwargs):
+        import sys
+        with self.mock.patch.dict(sys.modules, self.modules):
+            return adapter.generate(prompt, **kwargs)
+
+    def test_all_four_pose_reference_combinations(self):
+        adapter = self.load_adapter()
+        # Historical initial build: controlnet + faceid.
+        self.assertIsInstance(adapter.pipe, _ControlNetPipe)
+        self.assertEqual(len(adapter.pipe.ip_calls), 1)
+        self.assertTrue(adapter._build_faceid)
+
+        # (no pose, no reference) -> plain build, NO FaceID:
+        # load_ip_adapter is never called on the generating
+        # pipe, so its UNet never flips to ip_image_proj.
+        self.generate(adapter, prompt='an empty dive bar')
+        self.assertIsInstance(adapter.pipe, _PlainPipe)
+        self.assertEqual(adapter.pipe.ip_calls, [])
+        self.assertNotIn('image', adapter.pipe.kwargs)
+        self.assertNotIn('ip_adapter_image_embeds',
+                         adapter.pipe.kwargs)
+        self.assertFalse(adapter.ip_loaded)
+        self.assertFalse(adapter._build_faceid)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_NONE)
+
+        # (no pose, reference) -> plain + faceid: attached,
+        # embeds ride, no conditioning image.
+        self.generate(adapter, reference_image='ref.png')
+        self.assertIsInstance(adapter.pipe, _PlainPipe)
+        self.assertEqual(len(adapter.pipe.ip_calls), 1)
+        self.assertIn('ip_adapter_image_embeds',
+                      adapter.pipe.kwargs)
+        self.assertNotIn('image', adapter.pipe.kwargs)
+        self.assertTrue(adapter.ip_loaded)
+        self.assertTrue(adapter._build_faceid)
+
+        # (pose, reference) -> controlnet + faceid.
+        self.generate(adapter, reference_image='ref.png',
+                      pose_image='pose.png')
+        self.assertIsInstance(adapter.pipe, _ControlNetPipe)
+        self.assertEqual(len(adapter.pipe.ip_calls), 1)
+        self.assertEqual(adapter.pipe.kwargs['image'], 'pose.png')
+        self.assertIn('ip_adapter_image_embeds',
+                      adapter.pipe.kwargs)
+        self.assertTrue(adapter._build_faceid)
+
+        # (pose, no reference) -> controlnet only.
+        self.generate(adapter, pose_image='pose.png')
+        self.assertIsInstance(adapter.pipe, _ControlNetPipe)
+        self.assertEqual(adapter.pipe.ip_calls, [])
+        self.assertEqual(adapter.pipe.kwargs['image'], 'pose.png')
+        self.assertNotIn('ip_adapter_image_embeds',
+                         adapter.pipe.kwargs)
+        self.assertFalse(adapter._build_faceid)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_NONE)
+
+        # Every switch named the whole build key, in order.
+        self.assertEqual(adapter.variant_switches,
+                         ['plain', 'plain+faceid',
+                          'controlnet+faceid', 'controlnet'])
+
+    def test_regression_fea7a91d_referenceless_first_job(self):
+        # The live defect's exact shape: the FIRST job after load
+        # is a reference-less scene (images: []) on a pack whose
+        # load() build carries FaceID. It must complete on a
+        # build that never attached FaceID -- no image_embeds
+        # requirement is ever created for it to die on.
+        adapter = self.load_adapter()
+        image = self.generate(
+            adapter,
+            prompt='wide interior of an empty neon-lit dive bar, '
+                   'no people')
+        self.assertEqual(image, 'img')
+        self.assertEqual(adapter.pipe.ip_calls, [])
+        self.assertNotIn('ip_adapter_image_embeds',
+                         adapter.pipe.kwargs)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_NONE)
+
+    def test_no_faceid_component_referenceless_unchanged(self):
+        # Component absent: reference-less jobs already worked
+        # and keep the same build path (no attach exists to
+        # omit, no NONE stamp -- the record stays as it was),
+        # and a reference job keeps its stated failure.
+        adapter = self.load_adapter(with_faceid=False)
+        image = self.generate(adapter,
+                              prompt='an empty dive bar')
+        self.assertEqual(image, 'img')
+        self.assertEqual(adapter.pipe.ip_calls, [])
+        self.assertIsNone(adapter.faceid_projection)
+        with self.assertRaisesRegex(SwapError,
+                                    'IP-Adapter FaceID weights '
+                                    'are not installed'):
+            self.generate(adapter, reference_image='ref.png')
+
+    def test_deluxe_hooks_do_not_leak_into_no_faceid_build(self):
+        # A deluxe-wired reference job (PR #69 hooks armed on
+        # the Plus layer), then a reference-less job: the build
+        # switch must retire every hook with the old pipe, and
+        # the no-faceid build must carry none. A following
+        # reference job rebuilds the faceid build cleanly.
+        plus = IPAdapterFaceIDPlusImageProjection()
+        pipe = _RecordingGeneratePipe([plus])
+        adapter = SdxlAdapter()
+        adapter.pipe = pipe
+        adapter.loaded = 'image-sdxl-realvis'
+        adapter.pipe_variant = 'plain'
+        adapter.ip_loaded = True
+        adapter._build_faceid = True
+        adapter._deluxe_available = True
+        adapter._load_ctx = {
+            'checkpoint': str(self.checkpoint), 'loader': {},
+            'controlnet_path': str(self.cn_dir),
+            'ip_path': str(self.faceid / FACEID_WEIGHT),
+            'clip_path': 'enc'}
+        adapter._face_embedding = lambda ref: [0.02] * 512
+        adapter._clip_tokens = lambda ref: deluxe_tokens()
+        self.generate(adapter, reference_image='ref.png')
+        self.assertEqual(len(plus._forward_pre_hooks), 1)
+        self.assertEqual(len(adapter._deluxe_hooks), 1)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_PLUS)
+
+        self.generate(adapter, prompt='an empty dive bar')
+        self.assertEqual(plus._forward_pre_hooks, [])
+        self.assertEqual(adapter._deluxe_hooks, [])
+        self.assertIsInstance(adapter.pipe, _PlainPipe)
+        self.assertEqual(adapter.pipe.ip_calls, [])
+        self.assertNotIn('ip_adapter_image_embeds',
+                         adapter.pipe.kwargs)
+        self.assertEqual(adapter.faceid_projection,
+                         FACEID_PROJECTION_NONE)
+
+        self.generate(adapter, reference_image='ref.png')
+        self.assertIsInstance(adapter.pipe, _PlainPipe)
+        self.assertEqual(len(adapter.pipe.ip_calls), 1)
+        self.assertIn('ip_adapter_image_embeds',
+                      adapter.pipe.kwargs)
+        self.assertEqual(adapter._deluxe_hooks, [])
 
 
 class ShapeTensor:
@@ -2225,6 +2427,10 @@ class FaceIdDeluxeWiringTests(unittest.TestCase):
         adapter.loaded = 'image-sdxl-realvis'
         adapter.pipe_variant = 'plain'
         adapter.ip_loaded = True
+        # The resident build this helper models IS a faceid
+        # build (PR #70's build key): say so in the state field,
+        # or generate() would re-key it and rebuild.
+        adapter._build_faceid = True
         adapter._deluxe_available = True
         adapter._load_ctx = {'checkpoint': 'ckpt', 'loader': {},
                              'controlnet_path': None,

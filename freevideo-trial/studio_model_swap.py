@@ -225,6 +225,37 @@ FACEID_PROJECTION_PLAIN = (
 # generation, never a quiet mid-job fall back to plain.
 
 FACEID_PROJECTION_PLUS = 'plus (deluxe clip wired)'
+
+# ------------------------------------------------------------------
+# Reference-less builds carry NO FaceID (PR #70)
+#
+# Attaching FaceID at build time (load_ip_adapter) flips the
+# UNet's config to encoder_hid_dim_type='ip_image_proj', which
+# makes EVERY subsequent call require image_embeds in
+# added_cond_kwargs -- including jobs that bring no reference and
+# have no embeds to pass (live defect, job fea7a91d: an empty
+# dive-bar scene on RealVis died on exactly that requirement).
+# Under the ratified split, SDXL's job is scenes/environments:
+# reference-less generation is its home turf, so FaceID
+# attachment is part of the per-job build decision, exactly like
+# the pipeline class (PR #66). A build is keyed (variant,
+# faceid): reference jobs get a faceid build (the historical
+# behavior, PR #67/#68/#69 paths included); reference-less jobs
+# get a build on which load_ip_adapter was never called, so the
+# UNet never flips and no embeds kwarg exists to require.
+#
+# The tempting shortcut -- passing an all-zeros embeds entry on
+# reference-less jobs -- is REJECTED by design: the projection's
+# FeedForward carries biases and a norm, so zeros in does not
+# mean nothing out; every scene would be conditioned on a
+# constant phantom face. The honest fix is the absent attach.
+#
+# The build names its FaceID state on the adapter (and thereby
+# the job record): FACEID_PROJECTION_NONE for a reference-less
+# build when the component IS installed (FaceID exists, this job
+# does not use it), vs the PLAIN/PLUS values on faceid builds.
+
+FACEID_PROJECTION_NONE = 'none (no reference)'
 FACEID_CLIP_COMPONENT = 'faceid-clip-encoder'
 # The Plus resampler's expected CLIP token width: proj_in of the
 # installed Plus v2 checkpoint is (2048, 1280) -- the ViT-H/14
@@ -484,16 +515,24 @@ class SdxlAdapter:
         # everything a rebuild needs in _load_ctx; generate() builds
         # the variant the job's shape demands, on demand.
         self.pipe_variant = None      # 'plain' | 'controlnet' | None
+        # The build key's second dimension (PR #70): whether the
+        # resident build has FaceID attached. A build is
+        # (pipe_variant, _build_faceid); generate() re-keys both
+        # dimensions per job shape.
+        self._build_faceid = False
         self._load_ctx = None
         self._controlnet_installed = False
         self.variant_switches = []    # stated record of every switch
         self._face_app = None
         self._embedding_cache = {}
         # FaceID projection state, readable off the adapter (the
-        # job record's window onto the swap): None until FaceID is
-        # attached, 'plain' when the loaded projection already is
-        # the plain class, FACEID_PROJECTION_PLAIN when a Plus v2
-        # projection was downgraded by _swap_plus_projection,
+        # job record's window onto the swap): None until a build
+        # decides, FACEID_PROJECTION_NONE on a reference-less
+        # build when the component is installed (PR #70: FaceID
+        # exists, this job does not use it), 'plain' when the
+        # loaded projection already is the plain class,
+        # FACEID_PROJECTION_PLAIN when a Plus v2 projection was
+        # downgraded by _swap_plus_projection,
         # FACEID_PROJECTION_PLUS when the deluxe wiring ran for a
         # reference job (stamped by _wire_deluxe_projection).
         self.faceid_projection = None
@@ -549,12 +588,13 @@ class SdxlAdapter:
                           'ip_path': ip_path,
                           'clip_path': clip_path}
         self._controlnet_installed = cn_path is not None
-        # Initial variant preserves the pre-fix load behavior (the
-        # ControlNet variant when the component is installed);
-        # generate() switches per job shape from here.
+        # Initial build preserves the historical load behavior
+        # (the ControlNet variant when the component is installed,
+        # FaceID attached when installed); generate() re-keys the
+        # build per job shape from here.
         initial = 'controlnet' if cn_path else 'plain'
         try:
-            self.pipe = self._build_pipe(initial)
+            self.pipe = self._build_pipe(initial, faceid=True)
         except SwapError:
             self.pipe = None
             self._load_ctx = None
@@ -568,12 +608,16 @@ class SdxlAdapter:
         self.clip_skip = (entry.get('loader') or {}).get('clip_skip')
         self.loaded = model_id
 
-    def _build_pipe(self, variant):
-        """Construct ONE pipeline variant ('plain' or 'controlnet')
-        from the stored load context, with the FaceID weights (and
-        companion LoRA) attached -- the attach sequence is per-build,
-        so a variant switch re-attaches to the new pipe. Sets
-        ip_loaded / controlnet_loaded for the pipe actually built."""
+    def _build_pipe(self, variant, faceid=True):
+        """Construct ONE pipeline build -- (variant, faceid) --
+        from the stored load context. The FaceID weights (and
+        companion LoRA) attach only on a faceid build: the attach
+        sequence is per-build, so a build switch re-attaches to
+        the new pipe, and a reference-less build never calls
+        load_ip_adapter at all (its UNet config never flips to
+        ip_image_proj, so no call on it can require image_embeds
+        -- PR #70). Sets ip_loaded / controlnet_loaded /
+        _build_faceid for the pipe actually built."""
         # A (re)build discards the previous pipe's layers, so
         # the previous wiring's alignment hooks (PR #69) die
         # with it -- cleared here, at the one funnel every
@@ -618,8 +662,20 @@ class SdxlAdapter:
         self.controlnet_loaded = controlnet is not None
         self.ip_loaded = False
         self.faceid_projection = None
+        self._deluxe_available = False
         ip_path = ctx.get('ip_path')
-        if ip_path:
+        self._build_faceid = bool(faceid and ip_path)
+        if ip_path and not faceid:
+            # The component is installed but THIS build omits it
+            # (a reference-less job): name that on the record --
+            # FaceID exists, this job does not use it.
+            self.faceid_projection = FACEID_PROJECTION_NONE
+            LOG.info(
+                'SDXL FaceID not attached for this build: the '
+                'job supplies no reference image, so the UNet '
+                'keeps its plain text-to-image config '
+                '(faceid_projection=%s)', FACEID_PROJECTION_NONE)
+        if self._build_faceid:
             folder, weight_name, lora_name = ip_adapter_target(ip_path)
             # FaceID consumes InsightFace embeddings, NOT a CLIP
             # image encoder -- and diffusers 0.40's
@@ -980,32 +1036,61 @@ class SdxlAdapter:
             'on, on %d Plus layer(s)',
             FACEID_PROJECTION_PLUS, tuple(tokens.shape), len(plus))
 
-    def _ensure_variant(self, needed):
-        """Make the resident pipe the variant this job's shape
-        demands. A pipeline class's conditioning contract is per
-        job: StableDiffusionXLControlNetPipeline REQUIRES an
-        `image` on every call, so reference-only jobs must run the
-        plain class and pose jobs the ControlNet class. One pipe
-        resident at a time: the other variant is dropped (GC +
-        CUDA cache release) as the new one is built. A switch is a
-        stated, logged event -- never a silent reload. Pipes not
-        built by load() (no load context -- direct injection in
-        tests) are left exactly as they are."""
+    @staticmethod
+    def _build_name(variant, faceid):
+        """The stated name of one build key: the pipeline class
+        plus '+faceid' when the build carries the FaceID attach.
+        variant_switches and the switch log line speak in these
+        names, so a switch on EITHER dimension reads honestly."""
+        return variant + ('+faceid' if faceid else '')
+
+    def _faceid_installed(self):
+        """Whether the FaceID component is installed for the
+        resident checkpoint (its resolved path is in the load
+        context). Direct-injected pipes (no load context) answer
+        from the attach state they were handed."""
+        if self._load_ctx is not None:
+            return bool(self._load_ctx.get('ip_path'))
+        return self.ip_loaded
+
+    def _ensure_variant(self, needed, faceid=None):
+        """Make the resident pipe the BUILD this job's shape
+        demands: (pipeline class, FaceID attach). Both dimensions
+        are per job. A pipeline class's conditioning contract is
+        per job: StableDiffusionXLControlNetPipeline REQUIRES an
+        `image` on every call, so reference-only jobs must run
+        the plain class and pose jobs the ControlNet class. The
+        FaceID attach is likewise per job (PR #70): attaching it
+        flips the UNet to requiring image_embeds on every call,
+        so only reference jobs may pay for a faceid build. One
+        pipe resident at a time: the other build is dropped (GC
+        + CUDA cache release) as the new one is built. A switch
+        is a stated, logged event -- never a silent reload. Pipes
+        not built by load() (no load context -- direct injection
+        in tests) are left exactly as they are. faceid=None keeps
+        the resident build's attach dimension (class-only
+        switches by legacy callers)."""
         if self._load_ctx is None or self.pipe is None:
             return
-        if self.pipe_variant == needed:
+        if faceid is None:
+            faceid = self._build_faceid
+        faceid = bool(faceid)
+        if self.pipe_variant == needed \
+                and self._build_faceid == faceid:
             return
-        LOG.info('SDXL pipeline variant switch: %s -> %s',
-                 self.pipe_variant, needed)
-        self.variant_switches.append(needed)
+        old = self._build_name(self.pipe_variant,
+                               self._build_faceid)
+        new = self._build_name(needed, faceid)
+        LOG.info('SDXL pipeline build switch: %s -> %s', old, new)
+        self.variant_switches.append(new)
         try:
-            new_pipe = self._build_pipe(needed)
+            new_pipe = self._build_pipe(needed, faceid=faceid)
         except SwapError:
             raise
         except Exception as exc:
             raise SwapError(
-                'SDXL pipeline variant switch to %s failed: %s'
-                % (needed, exc))
+                'SDXL pipeline build switch to %s failed: %s'
+                % (new, exc))
         self.pipe = new_pipe
         self.pipe_variant = needed
         try:
@@ -1158,6 +1243,7 @@ class SdxlAdapter:
         self._clear_deluxe_hooks()
         self.pipe = None
         self.pipe_variant = None
+        self._build_faceid = False
         self._load_ctx = None
         self._controlnet_installed = False
         self._face_app = None
@@ -1210,19 +1296,29 @@ class SdxlAdapter:
         if not self.ready(self.loaded):
             raise SwapError('SDXL generate called with no resident '
                             'pipeline')
-        # Pipeline variant is a per-job contract: the ControlNet
-        # pipeline class REQUIRES a conditioning `image` on every
-        # call (check_inputs in the pinned diffusers), so a
-        # reference-only job on that class dies before IP-Adapter
-        # ever runs. Pose jobs build the ControlNet variant,
-        # everything else the plain one.
+        # The build is a per-job contract, on both dimensions.
+        # Pipeline class: the ControlNet class REQUIRES a
+        # conditioning `image` on every call (check_inputs in
+        # the pinned diffusers), so a reference-only job on that
+        # class dies before IP-Adapter ever runs -- pose jobs
+        # build the ControlNet variant, everything else the
+        # plain one. FaceID attach: load_ip_adapter flips the
+        # UNet to encoder_hid_dim_type='ip_image_proj', which
+        # requires image_embeds on EVERY call -- a reference-less
+        # job has no embeds to pass and dies on the requirement
+        # (live defect fea7a91d, PR #70), so only a job carrying
+        # a reference (with the component installed) builds with
+        # FaceID attached. A reference with NO component keeps
+        # the stated failure below, exactly as before.
         if pose_image is not None and not self._controlnet_installed \
                 and self._load_ctx is not None:
             raise SwapError('pose image supplied but the OpenPose '
                             'ControlNet is not installed for this '
                             'checkpoint')
         self._ensure_variant(
-            'controlnet' if pose_image is not None else 'plain')
+            'controlnet' if pose_image is not None else 'plain',
+            faceid=reference_image is not None
+            and self._faceid_installed())
         prefix = None
         if style is None:
             style = self.prompt_defaults.get('style') or 'natural'
