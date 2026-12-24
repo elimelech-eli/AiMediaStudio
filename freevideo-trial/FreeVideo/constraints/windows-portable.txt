@@ -31,7 +31,7 @@ comfyui-workflow-templates-media-image==0.3.160
 comfyui-workflow-templates-media-other==0.3.229
 comfyui-workflow-templates-media-video==0.3.101
 cryptography==50.0.1
-diffusers==0.40.0.dev0
+diffusers==0.40.0
 einops==0.8.2
 filelock==3.32.3
 frozenlist==1.8.0
@@ -88,14 +88,14 @@ socksio==1.0.0
 spandrel==0.4.2
 sqlalchemy==2.0.52
 sympy==1.14.0
-tokenizers==0.23.0rc0
+tokenizers==0.23.2
 torch==2.13.0+cu130
 torchaudio==2.11.0+cu130
 torchsde==0.2.6
 torchvision==0.28.0+cu130
 tqdm==4.70.0
 trampoline==0.1.2
-transformers==5.15.0
+transformers==5.16.1
 triton-windows==3.7.1.post27
 typer==0.27.2
 typing-extensions==4.16.0
