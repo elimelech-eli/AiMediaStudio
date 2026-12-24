@@ -1,7 +1,22 @@
 /* Studio Library panel: the SQLite index, rendered (PR #23).
    Reads GET /api/library; every action goes through the PR #22 index
-   endpoints. Degrades to a disabled notice when STUDIO_LIBRARY=off. */
-window.addEventListener('DOMContentLoaded',()=>{
+   endpoints. Degrades to a disabled notice when STUDIO_LIBRARY=off.
+   Character / Media / Audit filters are multiselect droplists (shell
+   reskin): a single picked value rides the existing server query param,
+   several picked values filter the returned page client-side by union —
+   the same pattern the keeper filter already used. No API change. */
+function multiLabel(values,allLabel){
+ if(!values.length)return allLabel;
+ if(values.length<=2)return values.join(', ');
+ return values.slice(0,2).join(', ')+' +'+(values.length-2);}
+function applyMulti(assets,selected,getValue){
+ if(!selected||selected.length<=1)return assets;
+ return assets.filter(a=>selected.includes(getValue(a)));}
+function auditFilter(assets,selected,flagsOf){
+ if(!selected||selected.length!==1)return assets;
+ return selected[0]==='flagged'?assets.filter(a=>flagsOf(a).length):assets.filter(a=>!flagsOf(a).length);}
+if(typeof module!=='undefined')module.exports={multiLabel,applyMulti,auditFilter};
+if(typeof window!=='undefined')window.addEventListener('DOMContentLoaded',()=>{
  const panel=document.createElement('section');panel.id='libraryStudio';panel.hidden=true;
  panel.innerHTML=`<div class="queue-header"><h1>Library</h1><button id="libraryBack" type="button">Back to work</button></div>
  <p class="queue-note">Every indexed asset in the Studio Library — the gallery is the index, rendered. Edits, curation and deletes go through the index; purge is the only permanent step and always asks first.</p>
@@ -9,13 +24,13 @@ window.addEventListener('DOMContentLoaded',()=>{
  <div class="panel" style="margin-bottom:16px">
   <div class="row">
    <div><label for="librarySearch">Search prompts & captions</label><input id="librarySearch" type="search" placeholder="Full-text search"></div>
-   <div><label for="libraryCharacter">Character</label><select id="libraryCharacter"><option value="">All characters</option></select></div>
-   <div><label for="libraryKind">Kind</label><select id="libraryKind"><option value="">All kinds</option><option>image</option><option>video</option><option>audio</option><option>other</option></select></div>
+   <div><label>Character</label><div class="lib-multi" id="libraryCharacter"></div></div>
+   <div><label>Media</label><div class="lib-multi" id="libraryKind"></div></div>
   </div>
   <div class="row">
    <div><label for="libraryKeeper">Keeper status</label><select id="libraryKeeper"><option value="">Any</option><option value="keeper">Keeper</option><option value="reject">Reject</option><option value="__unset">Unset</option></select></div>
    <div><label for="libraryDataset">Dataset</label><select id="libraryDataset"><option value="">Any dataset</option></select></div>
-   <div><label for="libraryAudit">Audit flags</label><select id="libraryAudit"><option value="">Any</option><option value="flagged">Flagged</option><option value="clean">Clean</option></select></div>
+   <div><label>Audit</label><div class="lib-multi" id="libraryAudit"></div></div>
    <div><label for="libraryState">State</label><select id="libraryState"><option value="active">Active</option><option value="trashed">Trashed</option><option value="">Any state</option></select></div>
   </div>
   <div class="actions"><button id="libraryApply" class="primary" type="button">Search the index</button>
@@ -61,8 +76,9 @@ window.addEventListener('DOMContentLoaded',()=>{
  async function load(){
   const q=new URLSearchParams({limit:PAGE,offset});
   const search=$('librarySearch').value.trim();if(search)q.set('q',search);
-  const character=$('libraryCharacter').value;if(character)q.set('character',character);
-  const kind=$('libraryKind').value;if(kind)q.set('kind',kind);
+  const characters=multiValues('libraryCharacter'),kinds=multiValues('libraryKind'),audits=multiValues('libraryAudit');
+  if(characters.length===1)q.set('character',characters[0]);
+  if(kinds.length===1)q.set('kind',kinds[0]);
   const dataset=$('libraryDataset').value;if(dataset)q.set('dataset',dataset);
   const state=$('libraryState').value;if(state)q.set('state',state);
   const data=await call('/api/library?'+q);
@@ -71,16 +87,16 @@ window.addEventListener('DOMContentLoaded',()=>{
    setDisabled(true);$('libraryGrid').replaceChildren();$('libraryCount').textContent='';return;}
   setDisabled(false);
   let assets=data.assets||[];total=data.total||0;
+  assets=applyMulti(assets,characters,a=>a.character);
+  assets=applyMulti(assets,kinds,a=>a.kind);
   const keeper=$('libraryKeeper').value;
   if(keeper==='__unset')assets=assets.filter(a=>!a.keeper_status);
   else if(keeper)assets=assets.filter(a=>a.keeper_status===keeper);
-  const audit=$('libraryAudit').value;
-  if(audit==='flagged')assets=assets.filter(a=>flagsOf(a).length);
-  if(audit==='clean')assets=assets.filter(a=>!flagsOf(a).length);
+  assets=auditFilter(assets,audits,flagsOf);
   if(!facetsDone){facetsDone=true;
    try{const st=await (typeof workspaceFetch!=='undefined'?workspaceFetch('/api/state'):fetch('/api/state')).then(r=>r.json());
     const lib=st.library||{};
-    for(const name of lib.characters||[]){const o=document.createElement('option');o.value=name;o.textContent=name;$('libraryCharacter').append(o);}
+    if($('libraryCharacter')._multiSetOptions)$('libraryCharacter')._multiSetOptions(lib.characters||[]);
     for(const name of lib.datasets||[]){const o=document.createElement('option');o.value=name;o.textContent=name;$('libraryDataset').append(o);}
    }catch(e){/* facets are a nicety; filters still work without them */}}
   $('libraryCount').textContent=total+' indexed asset'+(total===1?'':'s')+(assets.length!==total||offset?' · showing '+(offset+1)+'–'+(offset+assets.length):'');
@@ -168,5 +184,39 @@ window.addEventListener('DOMContentLoaded',()=>{
   }catch(e){$('libraryStatus').textContent=e.message;}};
  nav.onclick=()=>{panel.hidden=false;document.body.classList.add('queue-mode');load().catch(e=>{$('libraryStatus').textContent=e.message;});};
  $('libraryBack').onclick=()=>{panel.hidden=true;document.body.classList.remove('queue-mode');};
+ /* Multiselect droplists for Character / Media / Audit. */
+ function closeMultis(except){
+  panel.querySelectorAll('.lib-multi-panel').forEach(p=>{if(!except||!except.contains(p))p.hidden=true;});}
+ function buildMulti(id,options,allLabel){
+  const root=$(id);if(!root)return;
+  const btn=document.createElement('button');btn.type='button';btn.className='lib-multi-btn';btn.setAttribute('aria-haspopup','listbox');
+  const box=document.createElement('div');box.className='lib-multi-panel';box.hidden=true;box.setAttribute('role','listbox');
+  root.append(btn,box);
+  const state={options:[...options]};
+  const values=()=>[...box.querySelectorAll('input[type=checkbox]:checked')].map(c=>c.value);
+  const paintLabel=()=>{btn.textContent=multiLabel(values(),allLabel);};
+  function paintPanel(){
+   const keep=values();box.replaceChildren();
+   const tools=document.createElement('div');tools.className='lib-multi-tools';
+   const all=document.createElement('button');all.type='button';all.textContent='Select all';
+   all.onclick=()=>{box.querySelectorAll('input[type=checkbox]').forEach(c=>{c.checked=true;});paintLabel();};
+   const clear=document.createElement('button');clear.type='button';clear.textContent='Clear';
+   clear.onclick=()=>{box.querySelectorAll('input[type=checkbox]').forEach(c=>{c.checked=false;});paintLabel();};
+   tools.append(all,clear);box.append(tools);
+   for(const value of state.options){
+    const label=document.createElement('label');label.className='lib-multi-option';
+    const check=document.createElement('input');check.type='checkbox';check.value=value;check.checked=keep.includes(value);
+    check.onchange=paintLabel;
+    label.append(check,document.createTextNode(value));box.append(label);}}
+  btn.onclick=e=>{e.stopPropagation();const opening=box.hidden;closeMultis(root);box.hidden=!opening;};
+  box.onclick=e=>e.stopPropagation();
+  root._multiValues=values;
+  root._multiSetOptions=names=>{state.options=[...names];paintPanel();paintLabel();};
+  paintPanel();paintLabel();}
+ function multiValues(id){const root=$(id);return root&&root._multiValues?root._multiValues():[];}
+ buildMulti('libraryCharacter',[],'All characters');
+ buildMulti('libraryKind',['image','video','audio','other'],'All media');
+ buildMulti('libraryAudit',['flagged','clean'],'Any audit');
+ document.addEventListener('click',()=>closeMultis());
+ document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMultis();});
 });
-if(typeof module!=='undefined')module.exports={};

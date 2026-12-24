@@ -197,18 +197,29 @@ class TrainingTests(unittest.TestCase):
             return subprocess.Popen([sys.executable, '-c', script], **kw)
         return tr.TrainingService(self.root, thermal=FakeThermal(temp), popen=popen, psutil_module=None)
 
-    def wait_status(self, job_file, want, timeout=20):
+    def wait_status(self, job_file, want, timeout=120):
+        # Condition-based wait with a generous deadline (hardened
+        # 2026-12-24): the old 20s cap flaked on CI, where the full
+        # node --test suite runs in parallel and process spawn plus
+        # watcher-thread scheduling can stall for many seconds on a
+        # loaded windows-latest runner. The condition, not the clock,
+        # decides success.
         deadline = time.time() + timeout
+        row = None
         while time.time() < deadline:
-            row = json.loads(Path(job_file).read_text(encoding='utf-8'))
-            if row['status'] in want: return row
+            try: row = json.loads(Path(job_file).read_text(encoding='utf-8'))
+            except (OSError, ValueError): row = None
+            if row and row['status'] in want: return row
             time.sleep(0.1)
         raise AssertionError(f'job never reached {want}: {row}')
 
-    def wait_drained(self, service, timeout=10):
+    def wait_drained(self, service, timeout=60):
         # _finish pops the job only after its final write; waiting for the
         # pop keeps TemporaryDirectory cleanup from racing the watcher /
         # reader threads on Windows, where open files cannot be deleted.
+        # Generous deadline (hardened 2026-12-24): the old 10s cap could
+        # expire silently under CI load, handing cleanup a still-busy
+        # tree and failing the test in TemporaryDirectory.cleanup.
         deadline = time.time() + timeout
         while service.jobs and time.time() < deadline: time.sleep(0.05)
 
@@ -324,7 +335,11 @@ class TrainingTests(unittest.TestCase):
         folder = self.root.parent / 'ws' / 'job4'; folder.mkdir(parents=True)
         job_file = folder / 'job.json'
         service.start(dict(id='d' * 32), dict(dataset='nyxie'), job_file)
-        time.sleep(0.5); service.cancel('d' * 32)
+        # Condition wait, not a fixed sleep (hardened 2026-12-24): the
+        # old time.sleep(0.5) assumed the subprocess was up within half
+        # a second, which a loaded CI runner does not guarantee.
+        self.wait_status(job_file, {'running'})
+        service.cancel('d' * 32)
         self.assertEqual(self.wait_status(job_file, {'cancelled'})['status'], 'cancelled')
         self.wait_drained(service)
 

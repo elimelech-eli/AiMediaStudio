@@ -311,7 +311,12 @@ class GuardHttpTests(unittest.TestCase):
             headers['X-Studio-Token'] = studio.TOKEN
         if origin is not None:
             headers['Origin'] = origin
-        conn = http.client.HTTPConnection('127.0.0.1', self.port)
+        # Bounded timeout (hardened 2026-12-24): with no timeout a
+        # stalled accept/read under parallel CI load hung until the
+        # Node shim's own kill, failing the whole suite opaquely; a
+        # 30s bound surfaces the stall as a diagnosable error instead.
+        conn = http.client.HTTPConnection('127.0.0.1', self.port,
+                                          timeout=30)
         conn.request('POST', '/api/upload', body=b'local-image',
                      headers=headers)
         response = conn.getresponse()

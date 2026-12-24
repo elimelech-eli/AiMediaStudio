@@ -1,0 +1,80 @@
+/* AiStudio shell look (Vixen frontend reskin): the approved mockup's visual
+   language — deep charcoal, pink-to-violet accent, soft radii, one clear
+   navigation rail — layered over the existing Studio panels. Loaded last in
+   studio.html; layout mechanics of the underlying panels are untouched. */
+:root{
+ --shell-bg:#0e0d13;--shell-panel:#17141f;--shell-panel-2:#1e1a29;--shell-line:#2e2838;
+ --shell-text:#f4eff8;--shell-muted:#a99fb8;--shell-accent:#ff5da2;--shell-accent-2:#8b5cf6;
+ --shell-grad:linear-gradient(135deg,var(--shell-accent),var(--shell-accent-2));
+}
+body{background:var(--shell-bg);color:var(--shell-text)}
+main{padding:28px 32px}
+h1{letter-spacing:-.01em}
+h2{letter-spacing:.01em}
+
+/* Panels and controls: rounder, softer, one accent. */
+.panel{background:var(--shell-panel);border:1px solid var(--shell-line);border-radius:16px;padding:22px}
+textarea,input,select{background:#100e16;border:1px solid #3a3348;border-radius:10px}
+textarea:focus,input:focus,select:focus{outline:2px solid var(--shell-accent);outline-offset:1px}
+button{border:1px solid #453a55;border-radius:10px;background:#241e30;color:var(--shell-text);transition:background .15s ease,transform .1s ease}
+button:hover{background:#322747}
+button:active{transform:translateY(1px)}
+.primary{background:var(--shell-grad);color:#fff;border:0;font-weight:700}
+.primary:hover{background:var(--shell-grad);filter:brightness(1.12)}
+video,.asset-card img{border-radius:12px}
+.empty{border-color:#3a3348;background:#12101a;border-radius:14px}
+.history-item{background:var(--shell-panel-2);border:1px solid var(--shell-line);border-radius:10px}
+.selected{color:#ffb9d6}
+progress{accent-color:var(--shell-accent)}
+dialog{border-radius:16px}
+
+/* Project sidebar: same rail, mockup finish. */
+body #projectSidebar{background:#131019;border-right:1px solid var(--shell-line)}
+body #projectSidebar h2{font-size:18px;background:var(--shell-grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+#projectSidebar button:hover{background:#2a2138}
+#projectTree .work-active{box-shadow:inset 3px 0 var(--shell-accent);background:#261a2e}
+#projectTree .tree-selected{background:#38264a}
+
+/* The seven-screen rail. */
+#shellNav{display:flex;flex-direction:column;gap:4px;margin:4px 0 14px}
+.shell-nav-btn{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:9px 10px!important;border:1px solid transparent!important;border-radius:10px!important;background:transparent;font-size:14px!important;color:var(--shell-muted)}
+.shell-nav-btn:hover{background:#241b31!important;color:var(--shell-text)}
+.shell-nav-btn.shell-active{background:linear-gradient(135deg,rgba(255,93,162,.18),rgba(139,92,246,.18));border-color:#4a3560!important;color:#fff}
+.shell-nav-icon{width:20px;text-align:center;font-size:14px;color:var(--shell-accent)}
+.shell-badge{margin-left:auto;background:var(--shell-grad);color:#fff;border-radius:999px;font-size:11px;font-weight:700;padding:1px 7px}
+
+/* Engine tabs become the Studio composer's mode switch. */
+#engineTabs{display:inline-flex;gap:4px;background:var(--shell-panel);border:1px solid var(--shell-line);border-radius:999px;padding:4px}
+#engineTabs button{border:0;border-radius:999px;background:transparent;padding:8px 16px}
+#engineTabs button.primary{background:var(--shell-grad);color:#fff}
+#engineTabs button:hover{background:#322747}
+#engineTabs button.primary:hover{background:var(--shell-grad);filter:brightness(1.12)}
+
+/* Shell panels (Characters / Models) share the queue-mode show pattern. */
+body.shell-mode main>*:not(#shellCharacters):not(#shellModels){display:none}
+body.queue-mode main>#shellCharacters,body.queue-mode main>#shellModels{display:none!important}
+#shellCharacters,#shellModels{max-width:1200px;margin:0 auto}
+.shell-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+.shell-panel-head h2{margin:0}
+.shell-card{background:var(--shell-panel);border:1px solid var(--shell-line);border-radius:16px;padding:18px;margin:0 0 14px}
+.shell-card h3{margin:0 0 8px;font-size:16px}
+.shell-model-row{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--shell-line)}
+.shell-model-row:last-of-type{border-bottom:0}
+.shell-model-name{flex:1;min-width:0;overflow-wrap:anywhere}
+
+/* Library multiselect droplists (Character / Media / Audit). */
+.lib-multi{position:relative}
+.lib-multi-btn{width:100%;text-align:left;display:flex;justify-content:space-between;gap:8px}
+.lib-multi-btn::after{content:'▾';color:var(--shell-muted)}
+.lib-multi-panel{position:absolute;z-index:40;top:calc(100% + 6px);left:0;right:0;max-height:260px;overflow:auto;background:var(--shell-panel-2);border:1px solid #453a55;border-radius:12px;padding:8px;box-shadow:0 14px 34px rgba(0,0,0,.5)}
+.lib-multi-tools{display:flex;gap:6px;margin-bottom:6px}
+.lib-multi-tools button{flex:1;font-size:12px;padding:6px 8px}
+.lib-multi-option{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;font-weight:400;cursor:pointer}
+.lib-multi-option:hover{background:#322747}
+.lib-multi-option input{width:auto;margin:0;accent-color:var(--shell-accent)}
+
+@media(max-width:760px){
+ #shellNav{flex-direction:row;flex-wrap:wrap}
+ .shell-nav-btn{width:auto}
+ main{padding:18px 14px}
+}

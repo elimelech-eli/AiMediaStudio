@@ -9,8 +9,11 @@ test('python studio training suite passes',()=>{
   const probe=spawnSync(exe,['--version'],{encoding:'utf8'});
   if(probe.error)continue;
   const path=require('node:path');
+  // Suite timeout raised 180s -> 300s (2026-12-24): the suite spawns
+  // real subprocesses and watcher threads, and under the parallel
+  // node --test CI load its wall time can far exceed local runs.
   const run=spawnSync(exe,['-m','unittest','test_studio_training.TrainingTests','-v'],
-   {cwd:__dirname,encoding:'utf8',timeout:180000,
+   {cwd:__dirname,encoding:'utf8',timeout:300000,
     env:{...process.env,PYTHONPATH:[__dirname,path.join(__dirname,'FreeVideo')].join(path.delimiter)}});
   assert.equal(run.status,0,(run.stdout||'')+(run.stderr||''));
   return;
