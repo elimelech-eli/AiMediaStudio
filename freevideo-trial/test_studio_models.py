@@ -1,36 +1,46 @@
 import hashlib,io,json,tempfile,time,unittest,urllib.request
 from pathlib import Path
+from unittest import mock
+import studio_downloads
 from studio_models import Models,SafeRedirect
 class ModelTests(unittest.TestCase):
- def wait(self,m):
-  for _ in range(200):
-   if m.download['state']!='downloading':
-    if m.worker:m.worker.join(timeout=2)
-    return
-   time.sleep(.01)
-  self.fail('Download worker did not finish')
+ def setUp(self):
+  # Downloads PR: install() enqueues for the detached worker. Tests
+  # patch the spawner out (no real subprocess, no real network) and
+  # then drive the real worker synchronously against fixture openers.
+  patcher=mock.patch.object(studio_downloads,'ensure_worker',lambda root:True)
+  patcher.start();self.addCleanup(patcher.stop)
+ def run_worker(self,root,opener):
+  studio_downloads.Worker(Path(root),opener=opener,cap_bps=0).run()
+  status=studio_downloads.read_status(Path(root))
+  return status['downloads'][-1]
  def test_verified_download_and_selection_without_network(self):
   with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
    payload=b'GGUF verified fixture';sha=hashlib.sha256(payload).hexdigest();name='Hermes-3-Llama-3.1-8B.Q5_K_M.gguf'
    class Opener:
-    def open(self,url,timeout=30):return io.BytesIO(json.dumps({'sha':'a'*40,'siblings':[{'rfilename':name,'lfs':{'size':len(payload),'sha256':sha}}]}).encode() if '/api/' in url else payload)
-   m=Models(Path(tmp),opener=Opener());plan=m.plan('hermes-q5');self.assertEqual(plan['bytes'],len(payload));m.install(plan);self.wait(m);self.assertEqual(m.download['state'],'complete');m.select('hermes-q5');self.assertEqual(m.selected('writing')['sha256'],sha)
+    def open(self,url,timeout=30):
+     url=getattr(url,'full_url',url)  # the worker passes Request objects
+     return io.BytesIO(json.dumps({'sha':'a'*40,'siblings':[{'rfilename':name,'lfs':{'size':len(payload),'sha256':sha}}]}).encode() if '/api/' in url else payload)
+   m=Models(Path(tmp),opener=Opener());plan=m.plan('hermes-q5');self.assertEqual(plan['bytes'],len(payload))
+   row=m.install(plan);self.assertEqual(row['state'],'queued')  # backend only enqueues now
+   done=self.run_worker(tmp,Opener());self.assertEqual(done['state'],'complete')
+   m=Models(Path(tmp));m.select('hermes-q5');self.assertEqual(m.selected('writing')['sha256'],sha)
    with self.assertRaises(ValueError):m.plan('untrusted-repo')
  def test_corrupt_download_is_never_registered_and_busy_switch_rejected(self):
   with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
    m=Models(Path(tmp));plan=dict(id='hermes-q5',revision='a'*40,bytes=4,files=[dict(file='Hermes-3-Llama-3.1-8B.Q5_K_M.gguf',bytes=4,sha256='0'*64,url='https://huggingface.co/fixture')])
    class Opener:
     def open(self,url,timeout=30):return io.BytesIO(b'GGUF')
-   m.opener=Opener();m.install(plan);self.wait(m);self.assertEqual(m.download['state'],'failed');self.assertNotIn('hermes-q5',m.state['installed']);m.busy=lambda:True
+   m.install(plan);done=self.run_worker(tmp,Opener());self.assertEqual(done['state'],'failed')
+   m=Models(Path(tmp));self.assertNotIn('hermes-q5',m.state['installed']);m.busy=lambda:True
    with self.assertRaises(ValueError):m.select('hermes-q4')
  def test_model_download_cancel_keeps_existing_selection(self):
   with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
    m=Models(Path(tmp));plan=dict(id='hermes-q5',revision='a'*40,bytes=4,files=[dict(file='Hermes-3-Llama-3.1-8B.Q5_K_M.gguf',bytes=4,sha256=hashlib.sha256(b'GGUF').hexdigest(),url='https://huggingface.co/fixture')])
-   class Incoming(io.BytesIO):
-    def read(self,n=-1):m.cancel.set();return super().read(n)
    class Opener:
-    def open(self,url,timeout=30):return Incoming(b'GGUF')
-   m.opener=Opener();m.install(plan);self.wait(m);self.assertEqual(m.download['state'],'cancelled');self.assertEqual(m.state['selected']['writing'],'hermes-q4')
+    def open(self,url,timeout=30):return io.BytesIO(b'GGUF')
+   m.install(plan);m.cancel_download()
+   done=self.run_worker(tmp,Opener());self.assertEqual(done['state'],'cancelled');self.assertEqual(m.state['selected']['writing'],'hermes-q4')
  def test_unsupported_catalog_entry_refuses_plan_and_install(self):
   with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
    m=Models(Path(tmp))
