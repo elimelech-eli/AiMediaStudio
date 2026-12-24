@@ -26,17 +26,48 @@ CATALOG={
  # refuse it with the reason in 'unsupported'; gpu_mib is the Q4_K_M
  # file size in MiB, not a measured runtime footprint.
  'video-h3-flash-gguf':dict(engine='video',name='HyperFlow H3 Flash · 14B · Q4_K_M GGUF (EXPERIMENTAL — unsupported)',repo='VideoRebirthAI/hyperflow-h3-flash',revision='6834923e1a9ca4d15a2349a622b6677bea1404cb',file='fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q4_K_M.gguf',license='MiniMax H3 Community License',gpu_mib=8634,unsupported='HyperFlow H3 Flash is a GGUF build for ComfyUI-style loaders; the Studio video engine runs the VDN AdaLN FP8-slim format and has no GGUF loader, so this model cannot be downloaded or run here yet. Vendor offload testing also used ~69 GB of system RAM (this machine has 32 GB), so runtime viability is unverified. Catalogued for tracking only.'),
- # --- SDXL plugin (Pluggable Models PR 1, 2026-12-24) ---
- # The engine (studio_model_swap.SdxlAdapter) and the swap protocol
- # land here; the checkpoint itself is chosen at the program's
- # approval point (photoreal finetune vs Pony/Illustrious class --
- # Nyxie/Eli pick), so every SDXL row carries 'unsupported' until
- # then: plan()/install() refuse with the stated reason and NOTHING
- # downloads early. gpu_mib is the fp16 runtime footprint under the
- # adapter's CPU-offload loader options, not the file size.
- 'image-sdxl-checkpoint':dict(engine='image-sdxl',name='SDXL · checkpoint (selection pending)',license='Pending checkpoint selection',gpu_mib=6500,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='checkpoint',prompt_styles=['natural','tags'],unsupported='SDXL checkpoint not selected yet: PR 1 lands the engine, registry and swap layer only. The checkpoint is picked at the program approval point (photoreal adult finetune vs Pony/Illustrious adherence class) before any download.'),
- 'image-sdxl-ipadapter-faceid':dict(engine='image-sdxl',name='SDXL · IP-Adapter FaceID Plus v2 (identity)',repo='h94/IP-Adapter',file='sdxl_models/ip-adapter-faceid-plusv2_sdxl.bin',license='Apache 2.0 (adapter code); checkpoint terms per model card',gpu_mib=1200,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='ip-adapter-faceid',unsupported='Part of the PR 1 SDXL content pack: downloads only at the checkpoint approval point, together with the selected checkpoint.'),
- 'image-sdxl-controlnet-openpose':dict(engine='image-sdxl',name='SDXL · ControlNet OpenPose (pose)',repo='thibaud/controlnet-openpose-sdxl-1.0',license='OpenRAIL++',gpu_mib=1400,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='controlnet-openpose',unsupported='Part of the PR 1 SDXL content pack: downloads only at the checkpoint approval point, together with the selected checkpoint.'),
+ # --- SDXL content pack (Pluggable Models PR 1 + content-pack step) ---
+ # PR 1 landed the engine (studio_model_swap.SdxlAdapter), registry
+ # and swap protocol with every SDXL row 'unsupported'. Eli's
+ # decision at the checkpoint approval point (2026-12-24): TEST
+ # BOTH checkpoints. Both are first-class rows below, selectable
+ # per job via settings.model_id ('image-sdxl-realvis' /
+ # 'image-sdxl-pony'), sharing the sdxl-diffusers adapter; each
+ # carries its own loader options and prompt defaults. Every pin
+ # (repo, revision, file, size, SHA256 via plan()) was verified
+ # against the repo's own HF API listing on 2026-12-24. Downloads
+ # happen ONLY through plan()/install() into the Studio data tree
+ # at install time -- never at import, never in CI/tests.
+ # gpu_mib is the fp16 runtime footprint under the adapter's
+ # CPU-offload loader options, not the file size.
+ # PONY SOURCE NOTE: the repo name circulated during PR 1 research,
+ # 'AstraliteHeart/PonyDiffusionV6XL', does NOT resolve on HF (the
+ # API answers its not-found error). The author's own repo is
+ # 'AstraliteHeart/pony-diffusion-v6', pinned below; it ships
+ # exactly one checkpoint file, v6.safetensors (6,938,041,050
+ # bytes, SHA256 67ab2fd8ec439a89b3fedb15cc65f54336af163c7eb5e4f2
+ # acc98f090a29b0b3). Pony's tag grammar is a declared per-entry
+ # prompt-style option (prompt_defaults): style 'tags' with the
+ # score prefix applied by the adapter when the entry's defaults
+ # are in force -- explicit in this catalog, surfaced via
+ # registry/info(), never silently hard-coded into user prompts.
+ # The rating tag stays the job's own choice, not a default.
+ 'image-sdxl-realvis':dict(engine='image-sdxl',name='SDXL · RealVisXL V5.0 (photoreal)',repo='SG161222/RealVisXL_V5.0',revision='ac93e0dda1f6d448cae19bbfab8c5e720a5e48bc',file='RealVisXL_V5.0_fp16.safetensors',license='CreativeML OpenRAIL++ (see upstream model card)',gpu_mib=6500,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='checkpoint',prompt_styles=['natural','tags'],prompt_defaults={'style':'natural'}),
+ 'image-sdxl-pony':dict(engine='image-sdxl',name='SDXL · Pony Diffusion V6 XL (adherence)',repo='AstraliteHeart/pony-diffusion-v6',revision='5ec9c05863255568f1b59753e3838107befaa712',file='v6.safetensors',license='Fair AI Public License 1.0-SD (modified; see upstream model card — monetized inference prohibited without author permission)',gpu_mib=6500,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu','clip_skip':2},component='checkpoint',prompt_styles=['tags','natural'],prompt_defaults={'style':'tags','prefix':'score_9, score_8_up, score_7_up, score_6_up, score_5_up, score_4_up'}),
+ # FaceID weights no longer live in h94/IP-Adapter (verified
+ # 2026-12-24: that repo's sdxl_models tree lists no FaceID file);
+ # they are published from h94/IP-Adapter-FaceID, pinned below.
+ # The Plus v2 component is TWO files: the adapter bin plus its
+ # companion LoRA, which is part of the FaceID component itself
+ # (diffusers loads Plus v2 with it) -- not a character LoRA; the
+ # program's no-SDXL-LoRA scope is about identity/training LoRAs.
+ # 'file' names the primary weights file (the installed record
+ # path); 'files' pins the exact download set for plan().
+ 'image-sdxl-ipadapter-faceid':dict(engine='image-sdxl',name='SDXL · IP-Adapter FaceID Plus v2 (identity)',repo='h94/IP-Adapter-FaceID',revision='43907e6f44d079bf1a9102d9a6e56aef7a219bae',file='ip-adapter-faceid-plusv2_sdxl.bin',files=['ip-adapter-faceid-plusv2_sdxl.bin','ip-adapter-faceid-plusv2_sdxl_lora.safetensors'],license='Apache 2.0 (adapter code); checkpoint terms per model card',gpu_mib=1200,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='ip-adapter-faceid'),
+ # A diffusers folder model: 'files' pins exactly the pair
+ # ControlNetModel.from_pretrained consumes (config.json + the
+ # weights bin) out of the repo's several weight files.
+ 'image-sdxl-controlnet-openpose':dict(engine='image-sdxl',name='SDXL · ControlNet OpenPose (pose)',repo='thibaud/controlnet-openpose-sdxl-1.0',revision='1db673ed3dad75181fcf2e24f827597fe34e97b7',files=['diffusion_pytorch_model.bin','config.json'],license='OpenRAIL++',gpu_mib=1400,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='controlnet-openpose'),
 }
 # --- Pluggable-model registry (PR 1) ---
 # Every catalog entry normalizes to one registry shape: id, kind,
@@ -64,7 +95,7 @@ def registry_entry(id,entry=None):
  for cid,centry in CATALOG.items():
   if centry.get('engine')==entry.get('engine') and centry.get('component') and centry.get('component')!='checkpoint':
    components[centry['component']]=cid
- return dict(id=id,kind=entry.get('kind') or ENGINE_KIND.get(entry['engine'],'writing'),engine=entry['engine'],adapter=entry.get('adapter') or entry['engine'],paths=paths,components=components,vram_mib=entry.get('vram_mib',entry.get('gpu_mib')),gpu_mib=entry.get('gpu_mib'),precision=_precision(entry),loader=entry.get('loader') or {'offload':'managed' if entry.get('managed') else 'none'},prompt_styles=entry.get('prompt_styles') or ['natural'],unsupported=entry.get('unsupported'))
+ return dict(id=id,kind=entry.get('kind') or ENGINE_KIND.get(entry['engine'],'writing'),engine=entry['engine'],adapter=entry.get('adapter') or entry['engine'],paths=paths,components=components,vram_mib=entry.get('vram_mib',entry.get('gpu_mib')),gpu_mib=entry.get('gpu_mib'),precision=_precision(entry),loader=entry.get('loader') or {'offload':'managed' if entry.get('managed') else 'none'},prompt_styles=entry.get('prompt_styles') or ['natural'],prompt_defaults=entry.get('prompt_defaults'),unsupported=entry.get('unsupported'))
 def registry():
  return [registry_entry(id) for id in CATALOG]
 DEFAULTS={'writing':'hermes-q4','voice-read':'voice-base-06','voice-design':'voice-design-17','image':'image-qwen','video':'video-h3'}
@@ -114,6 +145,30 @@ class Models:
  def selected(self,engine):
   id=self.state['selected'][engine];record=self.state['installed'][id]
   reg=registry_entry(id);return dict(projector=str(Path(record['path']).parent/CATALOG[id]['projector']) if CATALOG[id].get('projector') else None,id=id,path=record['path'],verified=record.get('verified',False),bytes=record.get('bytes'),sha256=record.get('sha256'),revision=record.get('revision'),gpu_mib=CATALOG[id].get('gpu_mib'),vram_mib=reg['vram_mib'],kind=reg['kind'],adapter=reg['adapter'],precision=reg['precision'],loader=reg['loader'],name=CATALOG[id]['name'],chat_template=CATALOG[id].get('chat_template','chatml'))
+ def resolved_entry(self,id):
+  """Generation-time wiring (content-pack step): the registry entry
+  for an SDXL checkpoint with every catalog id replaced by the
+  installed file path from this root's install records (the Studio
+  data tree). paths becomes the checkpoint's own installed path;
+  each declared component (IP-Adapter FaceID, OpenPose ControlNet)
+  resolves to its component row's installed path. Strict: a
+  component that is not installed, or whose installed file is gone,
+  raises ValueError naming the component and its catalog id, so the
+  caller fails the job clean before any load -- nothing ever falls
+  back to a catalog id or a guessed path. Non-SDXL entries (and
+  non-checkpoint SDXL rows) return the plain registry entry; their
+  adapters manage their own packs exactly as before."""
+  reg=registry_entry(id)
+  if reg.get('adapter')!='sdxl-diffusers' or CATALOG[id].get('component')!='checkpoint':return reg
+  def installed_path(cid,component):
+   record=self.state['installed'].get(cid)
+   if not record:raise ValueError('SDXL component not installed: %s (%s) — install it in Settings → Models' % (component,cid))
+   path=Path(record['path'])
+   if not path.exists():raise ValueError('SDXL component file missing: %s (%s) at %s' % (component,cid,path))
+   return str(path)
+  reg=dict(reg);reg['paths']=[installed_path(id,'checkpoint')]
+  reg['components']={name:installed_path(cid,name) for name,cid in reg['components'].items()}
+  return reg
  def select(self,id):
   with self.lock:
    if self.busy() or (self.worker and self.worker.is_alive()) or self.download and self.download['state']=='downloading':raise ValueError('Wait for active jobs/downloads before switching models')
@@ -133,14 +188,19 @@ class Models:
   if entry.get('managed'):raise ValueError('This engine uses its installed managed pack; a different architecture needs an adapter')
   api='https://huggingface.co/api/models/'+entry['repo'];revision=entry.get('revision')
   meta=self.fetch_json(api+('/revision/'+revision if revision else '')+'?blobs=true');revision=meta['sha'];rows=[]
+  wanted=entry.get('files')
   for file in meta['siblings']:
    name=file['rfilename']
-   if entry.get('file') and name not in (entry['file'],entry.get('projector')):continue
-   if not entry.get('file') and Path(name).suffix.lower() not in ('.safetensors','.json','.txt','.md','.model'):continue
+   if wanted is not None and name not in wanted:continue
+   if wanted is None and entry.get('file') and name not in (entry['file'],entry.get('projector')):continue
+   if wanted is None and not entry.get('file') and Path(name).suffix.lower() not in ('.safetensors','.json','.txt','.md','.model'):continue
    if name.startswith('/') or '\\' in name or '..' in Path(name).parts or ':' in name:raise ValueError('Unsafe remote model filename')
    lfs=file.get('lfs') or {};size=lfs.get('size',file.get('size'));sha=lfs.get('sha256') or lfs.get('oid');blob=file.get('blobId')
    if not isinstance(size,int) or size<0 or not (sha or blob):raise ValueError('Repository did not supply a verifiable file manifest')
    rows.append(dict(file=name,bytes=size,sha256=sha,blob=blob,url='https://huggingface.co/'+entry['repo']+'/resolve/'+revision+'/'+urllib.parse.quote(name,safe='/')))
+  if wanted is not None:
+   missing=[name for name in wanted if name not in {row['file'] for row in rows}]
+   if missing:raise ValueError('Pinned files missing from the repository: '+', '.join(missing))
   if not rows:raise ValueError('No compatible model files found')
   rows.sort(key=lambda row:row['file']!=entry.get('file'))
   if entry.get('projector') and not any(row['file']==entry['projector'] for row in rows):raise ValueError('Vision projector is missing from the repository')

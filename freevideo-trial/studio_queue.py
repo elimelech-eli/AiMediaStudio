@@ -124,7 +124,16 @@ class JobQueue:
   entry=CATALOG.get(model_id)
   if entry is None:return 'Model swap failed: unknown model_id %r' % (model_id,)
   if self.residency is None:self.residency=ModelResidency()
-  try:self.residency.ensure(model_id,registry_entry(model_id,entry))
+  resolved=registry_entry(model_id,entry)
+  models=getattr(self.hub,'models',None)
+  if models is not None and entry.get('adapter')=='sdxl-diffusers':
+   # Generation-time wiring: SDXL entries reach the adapter with
+   # catalog component ids resolved to installed paths from the
+   # data tree. A missing component fails the job clean here, with
+   # the component named, before any load is attempted.
+   try:resolved=models.resolved_entry(model_id)
+   except ValueError as exc:return 'Model swap failed: %s' % exc
+  try:self.residency.ensure(model_id,resolved)
   except SwapError as exc:return 'Model swap failed: %s' % exc
   return None
  def available_gpu(self,row):

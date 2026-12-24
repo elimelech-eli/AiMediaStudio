@@ -9,13 +9,15 @@ checkpoint approval point, and GPU testing is banned by house law);
 the state machine, VRAM gating, readiness and fail-clean paths under
 test are the production code paths, not mocks of them.
 """
-import tempfile, threading, unittest
+import io, json, tempfile, threading, unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 from studio_models import CATALOG, Models, registry, registry_entry
-from studio_model_swap import (ManagedAdapter, ModelResidency,
-                               SdxlAdapter, SwapError, build_prompt)
+from studio_model_swap import (FACEID_LORA, FACEID_WEIGHT,
+                               ManagedAdapter, ModelResidency,
+                               SdxlAdapter, SwapError, build_prompt,
+                               ip_adapter_target)
 
 
 class FakeAdapter:
@@ -68,23 +70,42 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(qwen['kind'], 'image')
         self.assertEqual(qwen['adapter'], 'image')
 
-    def test_sdxl_plugin_entries_catalogued_not_downloadable(self):
-        ckpt = registry_entry('image-sdxl-checkpoint')
-        self.assertEqual(ckpt['kind'], 'image')
-        self.assertEqual(ckpt['adapter'], 'sdxl-diffusers')
-        self.assertEqual(ckpt['precision'], 'fp16')
-        self.assertEqual(ckpt['loader']['text_encoders'], 'cpu')
-        self.assertIn('tags', ckpt['prompt_styles'])
-        self.assertIn('ip-adapter-faceid', ckpt['components'])
-        self.assertIn('controlnet-openpose', ckpt['components'])
-        for mid in ('image-sdxl-checkpoint',
-                    'image-sdxl-ipadapter-faceid',
+    def test_sdxl_content_pack_entries_pinned_and_installable(self):
+        # Eli's approval-point decision (2026-12-24): TEST BOTH
+        # checkpoints. Both rows are pinned and plan()/install()
+        # accept them; the 'unsupported' refusal is lifted for the
+        # SDXL content pack only -- every other unsupported row
+        # stays refused (asserted at the end, and by
+        # test_studio_models for install()).
+        for mid in ('image-sdxl-realvis', 'image-sdxl-pony'):
+            row = registry_entry(mid)
+            self.assertEqual(row['kind'], 'image', mid)
+            self.assertEqual(row['adapter'], 'sdxl-diffusers', mid)
+            self.assertEqual(row['precision'], 'fp16', mid)
+            self.assertEqual(row['loader']['text_encoders'], 'cpu', mid)
+            self.assertIn('tags', row['prompt_styles'], mid)
+            self.assertIn('ip-adapter-faceid', row['components'], mid)
+            self.assertIn('controlnet-openpose', row['components'],
+                          mid)
+            self.assertFalse(CATALOG[mid].get('unsupported'), mid)
+            self.assertTrue(CATALOG[mid].get('revision'), mid)
+            self.assertTrue(CATALOG[mid].get('file'), mid)
+        pony = registry_entry('image-sdxl-pony')
+        self.assertEqual(pony['loader'].get('clip_skip'), 2)
+        self.assertEqual(pony['prompt_defaults']['style'], 'tags')
+        self.assertIn('score_9', pony['prompt_defaults']['prefix'])
+        realvis = registry_entry('image-sdxl-realvis')
+        self.assertEqual(realvis['prompt_defaults']['style'],
+                         'natural')
+        self.assertNotIn('clip_skip', realvis['loader'])
+        for mid in ('image-sdxl-ipadapter-faceid',
                     'image-sdxl-controlnet-openpose'):
-            self.assertTrue(CATALOG[mid].get('unsupported'), mid)
+            self.assertFalse(CATALOG[mid].get('unsupported'), mid)
+            self.assertTrue(CATALOG[mid].get('revision'), mid)
         with tempfile.TemporaryDirectory() as tmp:
             models = Models(Path(tmp))
-            with self.assertRaisesRegex(ValueError, 'not selected'):
-                models.plan('image-sdxl-checkpoint')
+            with self.assertRaisesRegex(ValueError, 'GGUF'):
+                models.plan('video-h3-flash-gguf')
 
     def test_info_rows_are_additive(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -97,7 +118,7 @@ class RegistryTests(unittest.TestCase):
             for key in ('kind', 'adapter', 'vram_mib', 'precision',
                         'loader', 'paths'):
                 self.assertIn(key, legacy)
-            self.assertEqual(rows['image-sdxl-checkpoint']['engine'],
+            self.assertEqual(rows['image-sdxl-realvis']['engine'],
                              'image-sdxl')
 
 
@@ -173,13 +194,30 @@ class PromptStyleTests(unittest.TestCase):
         with self.assertRaisesRegex(SwapError, 'unknown prompt style'):
             build_prompt('x', 'haiku')
 
+    def test_declared_prefix_prepended_in_tags_mode(self):
+        prefix = 'score_9, score_8_up, score_7_up'
+        self.assertEqual(
+            build_prompt('red hair, abs', 'tags', prefix=prefix),
+            'score_9, score_8_up, score_7_up, red hair, abs')
+        # Already present (or partly): never duplicated.
+        self.assertEqual(
+            build_prompt('score_9, red hair', 'tags', prefix=prefix),
+            'score_9, score_8_up, score_7_up, red hair')
+        # The prefix is a tags-mode option only; natural is untouched.
+        self.assertEqual(
+            build_prompt('a woman smiling', 'natural', prefix=prefix),
+            'a woman smiling')
+
 
 class SdxlAdapterTests(unittest.TestCase):
     def test_no_checkpoint_installed_fails_clean(self):
         adapter = SdxlAdapter()
         with self.assertRaisesRegex(SwapError, 'not installed'):
-            adapter.load('image-sdxl-checkpoint',
-                         registry_entry('image-sdxl-checkpoint'))
+            adapter.load('image-sdxl-realvis',
+                         {'paths': [], 'loader': {}, 'components': {}})
+        with self.assertRaisesRegex(SwapError, 'path is missing'):
+            adapter.load('image-sdxl-realvis',
+                         registry_entry('image-sdxl-realvis'))
 
     def test_missing_checkpoint_path_fails_clean(self):
         adapter = SdxlAdapter()
@@ -271,6 +309,364 @@ class QueueSwapWiringTests(unittest.TestCase):
         self.queue.tick()
         self.assertEqual(seen, ['image-qwen'])
         self.assertEqual(len(self.launched), 1)
+
+
+# --- Content pack (2026-12-24): pinned plans, generation-time
+# resolution, adapter prompt defaults. All offline: plan() runs
+# against canned HF manifests carrying the values verified from the
+# real repos on 2026-12-24; installs are stub files in a temp data
+# tree (right names, content irrelevant); no downloads, no GPU.
+
+REALVIS_META = {'sha': 'ac93e0dda1f6d448cae19bbfab8c5e720a5e48bc',
+                'siblings': [
+                    {'rfilename': 'RealVisXL_V5.0_fp16.safetensors',
+                     'lfs': {'size': 6938065488,
+                             'sha256': '6a35a7855770ae9820a3c931d4964c3817b6d9e3c6f9c4dabb5b3a94e5643b80'}},
+                    {'rfilename': 'RealVisXL_V5.0_fp32.safetensors',
+                     'lfs': {'size': 13875783240,
+                             'sha256': '49527024b637885df831335102f0b167f40ebb0c6b7599fab585c7fdc98a007b'}},
+                    {'rfilename': 'model_index.json', 'size': 708,
+                     'blobId': 'a' * 40}]}
+PONY_META = {'sha': '5ec9c05863255568f1b59753e3838107befaa712',
+             'siblings': [
+                 {'rfilename': 'v6.safetensors',
+                  'lfs': {'size': 6938041050,
+                          'sha256': '67ab2fd8ec439a89b3fedb15cc65f54336af163c7eb5e4f2acc98f090a29b0b3'}},
+                 {'rfilename': 'README.md', 'size': 39,
+                  'blobId': 'b' * 40}]}
+FACEID_META = {'sha': '43907e6f44d079bf1a9102d9a6e56aef7a219bae',
+               'siblings': [
+                   {'rfilename': 'ip-adapter-faceid-plusv2_sdxl.bin',
+                    'lfs': {'size': 1487555181,
+                            'sha256': 'c6945d82b543700cc3ccbb98d363b837e9c596281607857c74b713a876daf5fb'}},
+                   {'rfilename': 'ip-adapter-faceid-plusv2_sdxl_lora.safetensors',
+                    'lfs': {'size': 371842896,
+                            'sha256': 'f24b4bb2dad6638a09c00f151cde84991baf374409385bcbab53c1871a30cb7b'}},
+                   {'rfilename': 'ip-adapter-faceid_sdxl.bin',
+                    'lfs': {'size': 1071149741,
+                            'sha256': 'f455fed24e207c878ec1e0466b34a969d37bab857c5faa4e8d259a0b4ff63d7e'}},
+                   {'rfilename': 'ip-adapter-faceid-plus_sd15.bin',
+                    'lfs': {'size': 156558503,
+                            'sha256': '252fb53e0d018489d9e7f9b9e2001a52ff700e491894011ada7cfb471e0fadf2'}}]}
+CONTROLNET_META = {'sha': '1db673ed3dad75181fcf2e24f827597fe34e97b7',
+                   'siblings': [
+                       {'rfilename': 'diffusion_pytorch_model.bin',
+                        'lfs': {'size': 5004438321,
+                                'sha256': '7bbc89bdf2c4176ec58c65b0dbd9106976eb6d784ea65c3c1fb9a3f3fb62f922'}},
+                       {'rfilename': 'config.json', 'size': 1235,
+                        'blobId': 'c' * 40},
+                       {'rfilename': 'OpenPoseXL2.safetensors',
+                        'lfs': {'size': 5004167829,
+                                'sha256': '5a4b928cb1e93748217900cb66d4135bf70d932d2924232f925910fad9e43a92'}},
+                       {'rfilename': 'control-lora-openposeXL2-rank256.safetensors',
+                        'lfs': {'size': 774423024,
+                                'sha256': '8afa079285bf9384eaf8f6322884cb4f24bbe405da490f91f5540d3bff585e75'}}]}
+
+
+class FakeHF:
+    """Canned HF API opener: plan()'s fetch_json reads the manifest
+    exactly as it would from huggingface.co; no network, no bytes
+    of model data ever move."""
+
+    def __init__(self, meta):
+        self.meta = meta
+
+    def open(self, url, timeout=30):
+        return io.BytesIO(json.dumps(self.meta).encode())
+
+
+class ContentPackPlanTests(unittest.TestCase):
+    def plan(self, mid, meta):
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Models(Path(tmp), opener=FakeHF(meta))
+            return models.plan(mid)
+
+    def test_realvis_plan_is_the_pinned_fp16_file_only(self):
+        plan = self.plan('image-sdxl-realvis', REALVIS_META)
+        self.assertEqual(plan['revision'],
+                         'ac93e0dda1f6d448cae19bbfab8c5e720a5e48bc')
+        self.assertEqual([f['file'] for f in plan['files']],
+                         ['RealVisXL_V5.0_fp16.safetensors'])
+        self.assertEqual(plan['bytes'], 6938065488)
+        self.assertEqual(
+            plan['files'][0]['sha256'],
+            '6a35a7855770ae9820a3c931d4964c3817b6d9e3c6f9c4dabb5b3a94e'
+            '5643b80')
+
+    def test_pony_plan_is_the_pinned_author_repo_file(self):
+        plan = self.plan('image-sdxl-pony', PONY_META)
+        self.assertEqual(plan['revision'],
+                         '5ec9c05863255568f1b59753e3838107befaa712')
+        self.assertEqual([f['file'] for f in plan['files']],
+                         ['v6.safetensors'])
+        self.assertEqual(plan['bytes'], 6938041050)
+
+    def test_faceid_plan_is_exactly_the_two_component_files(self):
+        plan = self.plan('image-sdxl-ipadapter-faceid', FACEID_META)
+        self.assertEqual({f['file'] for f in plan['files']},
+                         {'ip-adapter-faceid-plusv2_sdxl.bin',
+                          'ip-adapter-faceid-plusv2_sdxl_lora.safetensors'})
+        self.assertEqual(plan['bytes'], 1487555181 + 371842896)
+
+    def test_controlnet_plan_is_exactly_config_plus_weights(self):
+        plan = self.plan('image-sdxl-controlnet-openpose',
+                         CONTROLNET_META)
+        self.assertEqual({f['file'] for f in plan['files']},
+                         {'diffusion_pytorch_model.bin', 'config.json'})
+        self.assertEqual(plan['bytes'], 5004438321 + 1235)
+
+    def test_missing_pinned_file_fails_the_plan(self):
+        meta = {'sha': CONTROLNET_META['sha'],
+                'siblings': [s for s in CONTROLNET_META['siblings']
+                             if s['rfilename'] != 'config.json']}
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Models(Path(tmp), opener=FakeHF(meta))
+            with self.assertRaisesRegex(ValueError,
+                                        'Pinned files missing'):
+                models.plan('image-sdxl-controlnet-openpose')
+
+    def test_whole_pack_download_size_is_known(self):
+        # The number Eli sees before deploy: sum of the four pinned
+        # plans (both checkpoints + FaceID + ControlNet).
+        total = 0
+        for mid, meta in (('image-sdxl-realvis', REALVIS_META),
+                          ('image-sdxl-pony', PONY_META),
+                          ('image-sdxl-ipadapter-faceid', FACEID_META),
+                          ('image-sdxl-controlnet-openpose',
+                           CONTROLNET_META)):
+            total += self.plan(mid, meta)['bytes']
+        self.assertEqual(total, 20739944171)
+
+
+def stub_install(root, mid, filenames):
+    """Register a stub install the way a recovered publication does:
+    files + verified-model.json under the data root, then the real
+    Models recovery path picks the record up."""
+    from workspace_store import atomic
+    folder = Path(root) / mid
+    folder.mkdir(parents=True, exist_ok=True)
+    files = []
+    for name in filenames:
+        payload = b'stub:' + name.encode()
+        (folder / name).write_bytes(payload)
+        files.append({'file': name, 'bytes': len(payload),
+                      'sha256': None})
+    atomic(folder / 'verified-model.json',
+           {'id': mid, 'revision': CATALOG[mid]['revision'],
+            'bytes': sum(f['bytes'] for f in files), 'files': files})
+
+
+PACK_STUBS = {
+    'image-sdxl-realvis': ['RealVisXL_V5.0_fp16.safetensors'],
+    'image-sdxl-pony': ['v6.safetensors'],
+    'image-sdxl-ipadapter-faceid': [
+        'ip-adapter-faceid-plusv2_sdxl.bin',
+        'ip-adapter-faceid-plusv2_sdxl_lora.safetensors'],
+    'image-sdxl-controlnet-openpose': ['diffusion_pytorch_model.bin',
+                                       'config.json'],
+}
+
+
+class ResolvedEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def models_with(self, *mids):
+        for mid in mids:
+            stub_install(self.root, mid, PACK_STUBS[mid])
+        return Models(self.root)
+
+    def test_realvis_resolves_checkpoint_and_components(self):
+        models = self.models_with(*PACK_STUBS)
+        reg = models.resolved_entry('image-sdxl-realvis')
+        self.assertEqual(
+            reg['paths'],
+            [str(self.root / 'image-sdxl-realvis'
+                 / 'RealVisXL_V5.0_fp16.safetensors')])
+        self.assertEqual(
+            reg['components']['ip-adapter-faceid'],
+            str(self.root / 'image-sdxl-ipadapter-faceid'
+                / 'ip-adapter-faceid-plusv2_sdxl.bin'))
+        self.assertEqual(
+            reg['components']['controlnet-openpose'],
+            str(self.root / 'image-sdxl-controlnet-openpose'))
+        self.assertEqual(reg['prompt_defaults']['style'], 'natural')
+
+    def test_pony_resolves_with_its_own_loader_and_defaults(self):
+        models = self.models_with(*PACK_STUBS)
+        reg = models.resolved_entry('image-sdxl-pony')
+        self.assertEqual(reg['paths'],
+                         [str(self.root / 'image-sdxl-pony'
+                              / 'v6.safetensors')])
+        self.assertEqual(reg['loader']['clip_skip'], 2)
+        self.assertEqual(reg['prompt_defaults']['style'], 'tags')
+        self.assertIn('score_9', reg['prompt_defaults']['prefix'])
+
+    def test_missing_component_fails_naming_it(self):
+        models = self.models_with('image-sdxl-realvis',
+                                  'image-sdxl-controlnet-openpose')
+        with self.assertRaisesRegex(
+                ValueError,
+                r'ip-adapter-faceid \(image-sdxl-ipadapter-faceid\)'):
+            models.resolved_entry('image-sdxl-realvis')
+
+    def test_missing_checkpoint_fails_naming_it(self):
+        models = Models(self.root)
+        with self.assertRaisesRegex(
+                ValueError, r'checkpoint \(image-sdxl-pony\)'):
+            models.resolved_entry('image-sdxl-pony')
+
+    def test_non_sdxl_entries_pass_through(self):
+        models = Models(self.root)
+        self.assertEqual(models.resolved_entry('hermes-q4'),
+                         registry_entry('hermes-q4'))
+
+
+class IpAdapterTargetTests(unittest.TestCase):
+    def test_folder_and_file_shapes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / FACEID_WEIGHT).write_bytes(b'x')
+            (folder / FACEID_LORA).write_bytes(b'x')
+            self.assertEqual(ip_adapter_target(folder),
+                             (str(folder), FACEID_WEIGHT, FACEID_LORA))
+            self.assertEqual(ip_adapter_target(folder / FACEID_WEIGHT),
+                             (str(folder), FACEID_WEIGHT, FACEID_LORA))
+
+    def test_missing_companion_lora_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            weight = Path(tmp) / FACEID_WEIGHT
+            weight.write_bytes(b'x')
+            self.assertEqual(ip_adapter_target(weight),
+                             (str(Path(tmp)), FACEID_WEIGHT, None))
+
+
+class CapturePipe:
+    def __init__(self):
+        self.kwargs = None
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        return SimpleNamespace(images=['img'])
+
+
+class SdxlGenerateDefaultsTests(unittest.TestCase):
+    def make(self, defaults, clip_skip=None):
+        adapter = SdxlAdapter()
+        adapter.pipe = CapturePipe()
+        adapter.loaded = 'm'
+        adapter.prompt_defaults = defaults
+        adapter.clip_skip = clip_skip
+        return adapter
+
+    def test_pony_defaults_apply_prefix_and_clip_skip(self):
+        adapter = self.make(
+            {'style': 'tags',
+             'prefix': 'score_9, score_8_up, score_7_up'}, clip_skip=2)
+        adapter.generate('red hair, abs')
+        self.assertEqual(
+            adapter.pipe.kwargs['prompt'],
+            'score_9, score_8_up, score_7_up, red hair, abs')
+        self.assertEqual(adapter.pipe.kwargs['clip_skip'], 2)
+
+    def test_explicit_style_gets_no_entry_prefix(self):
+        adapter = self.make(
+            {'style': 'tags', 'prefix': 'score_9'}, clip_skip=2)
+        adapter.generate('a woman smiling', style='natural')
+        self.assertEqual(adapter.pipe.kwargs['prompt'],
+                         'a woman smiling')
+
+    def test_realvis_defaults_are_natural_no_clip_skip(self):
+        adapter = self.make({'style': 'natural'})
+        adapter.generate('a  woman   smiling')
+        self.assertEqual(adapter.pipe.kwargs['prompt'],
+                         'a woman smiling')
+        self.assertNotIn('clip_skip', adapter.pipe.kwargs)
+
+
+class QueueContentPackWiringTests(unittest.TestCase):
+    """The real JobQueue + a real Models registry over a temp data
+    tree: an SDXL job reaches residency with resolved installed
+    paths; a missing component fails the job clean, named, before
+    dispatch."""
+
+    def setUp(self):
+        from workspace_store import WorkspaceStore
+        from studio_queue import JobQueue
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.store = WorkspaceStore(base / 'workspaces')
+        self.w = self.store.create('SDXL wiring test')['id']
+        self.models_root = base / 'models'
+        self.launched = []
+        hub = SimpleNamespace(store=self.store, gate=threading.RLock(),
+                              reserved=False, instances={},
+                              busy=lambda **kw: False,
+                              models=Models(self.models_root))
+        def start(engine, value):
+            self.launched.append((engine, value))
+        st = SimpleNamespace(
+            chat=SimpleNamespace(stop=lambda: None),
+            start=lambda v: start('video', v),
+            start_image=lambda v: start('image', v),
+            voice=SimpleNamespace(start=lambda v: start('voice', v),
+                                  cancel=lambda: None),
+            cancel=lambda: None, cancel_image=lambda: None,
+            image_service=None)
+        hub.studio = lambda w: st
+        self.hub = hub
+        self.queue = JobQueue(hub)
+        self.queue.available_gpu = lambda row: True
+
+    def install_pack(self, *mids):
+        for mid in mids:
+            stub_install(self.models_root, mid, PACK_STUBS[mid])
+        self.hub.models = Models(self.models_root)
+
+    def submit(self, model_id):
+        return self.queue.enqueue(self.w, 'image',
+                                  dict(prompt='A portrait',
+                                       model_id=model_id))
+
+    def job(self, row):
+        return next(j for j in self.queue.doc['jobs']
+                    if j['id'] == row['id'])
+
+    def test_sdxl_job_reaches_residency_with_resolved_paths(self):
+        self.install_pack(*PACK_STUBS)
+        seen = []
+        self.queue.residency = SimpleNamespace(
+            ensure=lambda mid, e: seen.append((mid, e)))
+        row = self.submit('image-sdxl-pony')
+        self.queue.tick()
+        self.assertEqual(len(self.launched), 1)
+        mid, reg = seen[0]
+        self.assertEqual(mid, 'image-sdxl-pony')
+        self.assertEqual(reg['paths'],
+                         [str(self.models_root / 'image-sdxl-pony'
+                              / 'v6.safetensors')])
+        self.assertTrue(
+            reg['components']['ip-adapter-faceid'].endswith(
+                'ip-adapter-faceid-plusv2_sdxl.bin'))
+        self.assertEqual(reg['loader']['clip_skip'], 2)
+
+    def test_missing_component_fails_clean_named_no_dispatch(self):
+        self.install_pack('image-sdxl-realvis',
+                          'image-sdxl-controlnet-openpose')
+        seen = []
+        self.queue.residency = SimpleNamespace(
+            ensure=lambda mid, e: seen.append(mid))
+        row = self.submit('image-sdxl-realvis')
+        self.queue.tick()
+        job = self.job(row)
+        self.assertEqual(job['status'], 'failed')
+        self.assertIn('ip-adapter-faceid', job['message'])
+        self.assertIn('image-sdxl-ipadapter-faceid', job['message'])
+        self.assertFalse(self.launched)
+        self.assertFalse(seen)
 
 
 if __name__ == '__main__':
