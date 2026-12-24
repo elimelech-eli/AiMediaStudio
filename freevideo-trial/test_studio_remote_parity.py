@@ -16,9 +16,35 @@ local-only route (/api/folder, an OS shell action) must keep
 refusing; local submission must not move.
 """
 import http.client, json, tempfile, threading, unittest
+import importlib.util, sys, types
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
+
+
+def _pil_absent():
+    try:
+        return importlib.util.find_spec('PIL') is None
+    except (ImportError, ValueError):
+        return True
+
+
+if _pil_absent():
+    # The node-tests CI job's bare python has no Pillow, but importing
+    # the real studio pulls it in transitively (studio_attachments
+    # does `from PIL import Image, ImageOps` at module level), so the
+    # suite died at import there while passing everywhere PIL exists.
+    # Install a minimal stand-in for the import only, in the spirit of
+    # test_image_refine.py's scoped PIL stub: studio_attachments uses
+    # Image/ImageOps solely inside its thumbnail helper, which these
+    # tests never call (no uploads are exercised), and the real PIL is
+    # used untouched whenever it is present.
+    _pil = types.ModuleType('PIL')
+    _pil.Image = types.ModuleType('PIL.Image')
+    _pil.ImageOps = types.ModuleType('PIL.ImageOps')
+    sys.modules.setdefault('PIL', _pil)
+    sys.modules.setdefault('PIL.Image', _pil.Image)
+    sys.modules.setdefault('PIL.ImageOps', _pil.ImageOps)
 
 import studio
 
