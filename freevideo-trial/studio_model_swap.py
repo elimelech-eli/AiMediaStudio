@@ -223,8 +223,21 @@ class SdxlAdapter:
             if ip_path and Path(ip_path).exists():
                 folder, weight_name, lora_name = ip_adapter_target(
                     ip_path)
+                # FaceID consumes InsightFace embeddings, NOT a CLIP
+                # image encoder -- and diffusers 0.40's
+                # IPAdapterMixin.load_ip_adapter defaults
+                # image_encoder_folder='image_encoder', which makes it
+                # CLIPVisionModelWithProjection.from_pretrained() the
+                # component folder and die seeking model.safetensors
+                # in it (the folder holds only the FaceID .bin + its
+                # LoRA). image_encoder_folder=None is the API's own
+                # FaceID exemption (loaders/ip_adapter.py in the
+                # pinned diffusers: the None branch exists for exactly
+                # this; its feature-extractor fallback even comments
+                # that FaceID adapters don't need the image encoder).
                 self.pipe.load_ip_adapter(
-                    folder, subfolder='', weight_name=weight_name)
+                    folder, subfolder='', weight_name=weight_name,
+                    image_encoder_folder=None)
                 if lora_name:
                     # The companion LoRA ships with the FaceID
                     # component itself; Plus v2 loads with it.
