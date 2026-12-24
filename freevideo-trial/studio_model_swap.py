@@ -57,7 +57,7 @@ def probe_free_vram_mib():
     return int(total - used)
 
 
-def build_prompt(prompt, style='natural'):
+def build_prompt(prompt, style='natural', prefix=None):
     """Normalize a prompt for the SDXL adapter's two prompt styles.
 
     'tags': comma-separated tag list -- whitespace collapsed, empty
@@ -66,6 +66,14 @@ def build_prompt(prompt, style='natural'):
     half the SDXL adherence win (Pony/Illustrious-class checkpoints
     are trained on it); natural language stays first-class for
     photoreal finetunes that read sentences.
+
+    prefix is a DECLARED per-entry prompt-style option (the catalog
+    entry's prompt_defaults.prefix -- e.g. Pony's score_9..score_4
+    string): in tags mode, its tags are prepended when not already
+    present. It comes from the catalog, is surfaced via the
+    registry, and is applied only when the caller passes the loaded
+    entry's declared defaults -- never hard-coded here and never
+    applied silently to a caller's own style choice.
     """
     text = ' '.join(str(prompt or '').split())
     if style == 'tags':
@@ -74,10 +82,45 @@ def build_prompt(prompt, style='natural'):
             tag = tag.strip()
             if tag and tag not in tags:
                 tags.append(tag)
+        if prefix:
+            head = []
+            for tag in str(prefix).split(','):
+                tag = ' '.join(tag.split())
+                if tag and tag not in head:
+                    head.append(tag)
+            tags = head + [tag for tag in tags if tag not in head]
         return ', '.join(tags)
     if style != 'natural':
         raise SwapError('unknown prompt style: %r' % (style,))
     return text
+
+
+# The FaceID Plus v2 component's two files (catalog-pinned names in
+# h94/IP-Adapter-FaceID): the adapter weights and the companion LoRA
+# that ships WITH the component (diffusers loads Plus v2 with it).
+FACEID_WEIGHT = 'ip-adapter-faceid-plusv2_sdxl.bin'
+FACEID_LORA = 'ip-adapter-faceid-plusv2_sdxl_lora.safetensors'
+
+
+def ip_adapter_target(path):
+    """Resolve an installed IP-Adapter FaceID component path to
+    (folder, weight_name, companion_lora_name_or_None).
+
+    The component's installed record path is its primary weights
+    file; the companion LoRA is its sibling in the same install
+    folder. A folder path (multi-file install rooted at the folder)
+    resolves the same way. Pure path logic -- unit-testable with no
+    torch/diffusers present.
+    """
+    from pathlib import Path
+    p = Path(path)
+    if p.is_dir():
+        lora = p / FACEID_LORA
+        return str(p), FACEID_WEIGHT, (FACEID_LORA if lora.is_file()
+                                       else None)
+    lora = p.parent / FACEID_LORA
+    return str(p.parent), p.name, (FACEID_LORA if lora.is_file()
+                                   else None)
 
 
 class ManagedAdapter:
@@ -122,15 +165,18 @@ class SdxlAdapter:
         self.loaded = None
         self.ip_loaded = False
         self.controlnet_loaded = False
+        self.prompt_defaults = {}
+        self.clip_skip = None
 
     def _checkpoint_path(self, entry):
         for path in entry.get('paths') or []:
             if path:
                 return path
         raise SwapError(
-            'SDXL checkpoint is not installed: the checkpoint slot is '
-            'catalogued but no checkpoint has been selected/downloaded '
-            'yet (program approval point)')
+            'SDXL checkpoint is not installed: this entry carries no '
+            'installed checkpoint path (generation-time resolution '
+            'supplies it from the catalog install records; install '
+            'the checkpoint in Settings → Models first)')
 
     def load(self, model_id, entry):
         checkpoint = self._checkpoint_path(entry)
@@ -175,10 +221,19 @@ class SdxlAdapter:
             ip_path = (entry.get('components') or {}).get(
                 'ip-adapter-faceid')
             if ip_path and Path(ip_path).exists():
+                folder, weight_name, lora_name = ip_adapter_target(
+                    ip_path)
                 self.pipe.load_ip_adapter(
-                    str(Path(ip_path).parent), subfolder='',
-                    weight_name=Path(ip_path).name)
+                    folder, subfolder='', weight_name=weight_name)
+                if lora_name:
+                    # The companion LoRA ships with the FaceID
+                    # component itself; Plus v2 loads with it.
+                    self.pipe.load_lora_weights(
+                        folder, weight_name=lora_name)
                 self.ip_loaded = True
+            self.prompt_defaults = entry.get('prompt_defaults') or {}
+            loader_opts = entry.get('loader') or {}
+            self.clip_skip = loader_opts.get('clip_skip')
         except SwapError:
             raise
         except Exception as exc:
@@ -190,6 +245,8 @@ class SdxlAdapter:
         self.pipe = None
         self.ip_loaded = False
         self.controlnet_loaded = False
+        self.prompt_defaults = {}
+        self.clip_skip = None
         if self.loaded == model_id:
             self.loaded = None
         try:
@@ -204,7 +261,7 @@ class SdxlAdapter:
     def ready(self, model_id):
         return self.pipe is not None and self.loaded == model_id
 
-    def generate(self, prompt, negative_prompt='', style='natural',
+    def generate(self, prompt, negative_prompt='', style=None,
                  reference_image=None, pose_image=None, steps=25,
                  seed=None, width=1024, height=1024):
         """One SDXL generation through the resident pipeline.
@@ -213,14 +270,28 @@ class SdxlAdapter:
         must have its FaceID weights installed; a reference with no
         weights is a stated failure, never a silent identity-less
         generation). pose_image -> OpenPose ControlNet conditioning.
+
+        style=None means the loaded entry's declared prompt defaults
+        are in force (prompt_defaults from the catalog: RealVisXL is
+        natural-first; Pony is tags-first with its declared score
+        prefix, applied by build_prompt in tags mode). An explicit
+        style is the caller's own choice and gets NO entry prefix.
+        The entry's loader clip_skip (Pony requires 2) is forwarded
+        to the pipeline call.
         """
         if not self.ready(self.loaded):
             raise SwapError('SDXL generate called with no resident '
                             'pipeline')
-        kwargs = dict(prompt=build_prompt(prompt, style),
+        prefix = None
+        if style is None:
+            style = self.prompt_defaults.get('style') or 'natural'
+            prefix = self.prompt_defaults.get('prefix')
+        kwargs = dict(prompt=build_prompt(prompt, style, prefix=prefix),
                       negative_prompt=negative_prompt,
                       num_inference_steps=steps, width=width,
                       height=height)
+        if self.clip_skip:
+            kwargs['clip_skip'] = int(self.clip_skip)
         if reference_image is not None:
             if not self.ip_loaded:
                 raise SwapError('reference image supplied but the '
