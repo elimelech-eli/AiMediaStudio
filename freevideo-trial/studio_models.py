@@ -138,12 +138,23 @@ CATALOG={
  # GGUF row above is 'unsupported' -- and the FP8 single-file
  # builds (e.g. unsloth/Wan2.2-TI2V-5B-FP8's .pt) target the
  # original Wan/Comfy checkpoints format, not diffusers folders.
- # So quantization is a LOAD-TIME cast in the adapter: the DiT
- # loads as fp8-e4m3 (halving its resident weight bytes), the
- # umt5-xxl text encoder stays bf16 on CPU, the VAE decodes tiled
- # + sliced, and the pipeline runs under sequential CPU offload
- # (PR #88, below). That is the combination that makes the 5B an
- # 8GB citizen; the honest costs are the install size
+ # So fp8 is an ADAPTER-APPLIED, STORAGE-ONLY policy: the DiT
+ # loads in bf16 and is then put under diffusers' layerwise
+ # casting with fp8-e4m3 storage (weights rest in fp8, compute
+ # runs in bf16), the umt5-xxl text encoder stays bf16 on CPU,
+ # the VAE decodes tiled + sliced, and the pipeline runs under
+ # sequential CPU offload (PR #88, below). CORRECTION (PR #89,
+ # 2026-12-26): this note originally described the fp8 as "a
+ # LOAD-TIME cast in the adapter: the DiT loads as fp8-e4m3".
+ # That cast is what killed acceptance attempts five and six --
+ # a whole-module fp8 load makes transformer.dtype report fp8,
+ # the pinned pipeline propagates that dtype into its latents,
+ # and no kernel on this card (Ampere) executes fp8: cuDNN
+ # refused the patch_embedding convolution outright. The
+ # checkpoint was never an fp8 build; fp8 is only ever how the
+ # weights REST here, never the dtype they compute in. That is
+ # the combination that makes the 5B an 8GB citizen; the honest
+ # costs are the install size
  # (34,201,418,400 bytes total, mostly the bf16 DiT + umt5-xxl on
  # disk) and the segment envelope the adapter defaults to
  # (832x480, 121 frames = 5s @ 24fps -- the model's native 720p
@@ -169,9 +180,13 @@ CATALOG={
  # adapter is refused by name at load), and the derivation is
  # pinned in wan_pinned_api.json's offload_contract. gpu_mib
  # stays 6800: the conservative admission bound from the
- # original profile; sequential's live peak is measured by no
- # repo record and is the acceptance job's to report.
- 'video-wan22-ti2v-5b':dict(engine='video-wan',name='Wan 2.2 TI2V · 5B · FP8 load-time (official diffusers)',repo='Wan-AI/Wan2.2-TI2V-5B-Diffusers',revision='b8fff7315c768468a5333511427288870b2e9635',files=['model_index.json','scheduler/scheduler_config.json','text_encoder/config.json','text_encoder/model-00001-of-00003.safetensors','text_encoder/model-00002-of-00003.safetensors','text_encoder/model-00003-of-00003.safetensors','text_encoder/model.safetensors.index.json','tokenizer/special_tokens_map.json','tokenizer/spiece.model','tokenizer/tokenizer.json','tokenizer/tokenizer_config.json','transformer/config.json','transformer/diffusion_pytorch_model-00001-of-00005.safetensors','transformer/diffusion_pytorch_model-00002-of-00005.safetensors','transformer/diffusion_pytorch_model-00003-of-00005.safetensors','transformer/diffusion_pytorch_model-00004-of-00005.safetensors','transformer/diffusion_pytorch_model-00005-of-00005.safetensors','transformer/diffusion_pytorch_model.safetensors.index.json','vae/config.json','vae/diffusion_pytorch_model.safetensors'],license='Apache 2.0',gpu_mib=6800,kind='video',adapter='wan-diffusers',precision='fp8-e4m3-loadtime',loader={'offload':'sequential-cpu-offload','text_encoders':'cpu','transformer_dtype':'fp8-e4m3','vae_tiling':True,'vae_slicing':True},component='checkpoint',prompt_styles=['natural']),
+ # original profile. PR #89 closes the measurement gap the
+ # sentence used to end on: the Wan finish path now records
+ # peak_vram_mib (the generation window's peak device
+ # allocation) into every Wan job record, success and failure
+ # alike, so the acceptance job's report is a filed number,
+ # not an impression.
+ 'video-wan22-ti2v-5b':dict(engine='video-wan',name='Wan 2.2 TI2V · 5B · official bf16 (fp8 storage-only)',repo='Wan-AI/Wan2.2-TI2V-5B-Diffusers',revision='b8fff7315c768468a5333511427288870b2e9635',files=['model_index.json','scheduler/scheduler_config.json','text_encoder/config.json','text_encoder/model-00001-of-00003.safetensors','text_encoder/model-00002-of-00003.safetensors','text_encoder/model-00003-of-00003.safetensors','text_encoder/model.safetensors.index.json','tokenizer/special_tokens_map.json','tokenizer/spiece.model','tokenizer/tokenizer.json','tokenizer/tokenizer_config.json','transformer/config.json','transformer/diffusion_pytorch_model-00001-of-00005.safetensors','transformer/diffusion_pytorch_model-00002-of-00005.safetensors','transformer/diffusion_pytorch_model-00003-of-00005.safetensors','transformer/diffusion_pytorch_model-00004-of-00005.safetensors','transformer/diffusion_pytorch_model-00005-of-00005.safetensors','transformer/diffusion_pytorch_model.safetensors.index.json','vae/config.json','vae/diffusion_pytorch_model.safetensors'],license='Apache 2.0',gpu_mib=6800,kind='video',adapter='wan-diffusers',precision='bf16+fp8-e4m3-storage',loader={'offload':'sequential-cpu-offload','text_encoders':'cpu','transformer_dtype':'fp8-e4m3','vae_tiling':True,'vae_slicing':True},component='checkpoint',prompt_styles=['natural']),
  # --- Auditor semantic stage VLM (Pluggable Models PR 3) ---
  # A small quantized VLM that answers the per-character audit
  # checklist (studio_audit_semantic) as the PC auditor's semantic

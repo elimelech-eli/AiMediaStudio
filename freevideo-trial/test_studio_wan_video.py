@@ -746,6 +746,220 @@ class WanSettleTests(WanVideoCase):
         self.assertEqual(row['message'], 'direct')
 
 
+@unittest.skipUnless(REAL_PIL, 'frame execution needs a real Pillow')
+class WanPeakTelemetryTests(WanVideoCase):
+    """PR #89 Part E: the Wan finish path files the generation
+    window's peak VRAM as peak_vram_mib on the job record --
+    success AND failure alike (the read lives in the finally,
+    before the record is written) -- measured against a stubbed
+    CUDA counter: reset immediately before generate_segment,
+    read once at the end. In a posture with no measurable
+    counter (no torch, no CUDA) the field is simply ABSENT and
+    the job is unaffected: telemetry never fails a job. The gap
+    this closes: before PR #89 no Wan record carried any peak,
+    so the catalog's 6,800 MiB admission bound had never met a
+    measurement; the acceptance job's filed number is the
+    bound's first real check.
+
+    The honesty fix (Kavya's review of the first cut): filing
+    every non-None read filed LIES -- her probe drove the real
+    finish path with an adapter that raises before any CUDA
+    allocation and a counter reading 0, and the record filed
+    peak_vram_mib: 0; a failed reset likewise let a stale
+    baseline through, because the reset's outcome was
+    discarded. The rule now: a peak is filed only when the
+    reset succeeded AND the window provably did CUDA work --
+    the counter advanced past its post-reset baseline, or the
+    adapter's progress signal fired. The cases below pin each
+    branch: advance-then-succeed, advance-then-fail and
+    advance-then-cancel file the real number; failure before
+    any CUDA work, a reading that never leaves the baseline,
+    and a failed reset over a stale counter file NOTHING."""
+
+    BASELINE_MIB = 2000
+    PEAK_MIB = 6500
+
+    def stub_cuda_counter(self, baseline_mib=None,
+                          fail_reset=False, stale_mib=None):
+        # A stateful stand-in for the torch.cuda peak counter,
+        # shaped like the real one: the card already holds the
+        # residency baseline when the window opens; a
+        # successful reset returns the window peak to that
+        # baseline; work inside the window raises it (the
+        # allocating adapters below). A FAILED reset leaves
+        # whatever stale peak a previous window left behind.
+        # Returns (state, events): state['peak'] is the
+        # counter in bytes; events records the helper calls
+        # in order.
+        if baseline_mib is None:
+            baseline_mib = self.BASELINE_MIB
+        state = {'peak': (stale_mib if stale_mib is not None
+                          else baseline_mib) * 1048576}
+        events = []
+
+        def reset():
+            events.append('reset')
+            if fail_reset:
+                raise RuntimeError('counter reset refused')
+            state['peak'] = baseline_mib * 1048576
+
+        def read():
+            events.append('read')
+            return state['peak']
+
+        cuda = SimpleNamespace(
+            is_available=lambda: True,
+            reset_peak_memory_stats=reset,
+            max_memory_allocated=read)
+        patcher = mock.patch.dict(
+            sys.modules, {'torch': SimpleNamespace(cuda=cuda)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return state, events
+
+    def allocating_adapter(self, state, fail=False):
+        # A RecordingWanAdapter whose generation does the CUDA
+        # work the counter exists to measure: it raises the
+        # window peak to PEAK_MIB, then returns (or dies).
+        peak_bytes = self.PEAK_MIB * 1048576
+
+        class AllocatingWanAdapter(RecordingWanAdapter):
+            def generate_segment(self, **kwargs):
+                self.calls.append(kwargs)
+                state['peak'] = max(state['peak'], peak_bytes)
+                if fail:
+                    raise RuntimeError('boom after allocating')
+                return ['frame-0']
+
+        return AllocatingWanAdapter()
+
+    def submit(self):
+        submitted = self.queue.enqueue(
+            self.workspace, 'video',
+            {'prompt': 'she turns to camera and smiles',
+             'model_id': WAN_ID, 'images': ['frame.png'],
+             'seed': 424242})
+        self.queue.tick()
+        return submitted
+
+    def test_success_files_the_peak(self):
+        state, events = self.stub_cuda_counter()
+        self.queue.residency = FakeResidency(
+            self.allocating_adapter(state))
+        submitted = self.submit()
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'completed')
+        self.assertEqual(filed['peak_vram_mib'], self.PEAK_MIB)
+        # The window discipline: one reset, the baseline read,
+        # the final read -- in that order, around this
+        # generation only.
+        self.assertEqual(events, ['reset', 'read', 'read'])
+
+    def test_failure_files_the_peak_too(self):
+        state, events = self.stub_cuda_counter()
+        self.queue.residency = FakeResidency(
+            self.allocating_adapter(state, fail=True))
+        submitted = self.submit()
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'failed')
+        self.assertEqual(filed['peak_vram_mib'], self.PEAK_MIB)
+        self.assertEqual(events, ['reset', 'read', 'read'])
+
+    def test_failure_before_any_cuda_files_nothing(self):
+        # Kavya's probe, as a test: the adapter raises before
+        # any CUDA allocation and the counter sits at 0. The
+        # first cut filed peak_vram_mib: 0 here -- a number the
+        # job never made. Now: no advance past the baseline, no
+        # progress signal, no field.
+        state, events = self.stub_cuda_counter(baseline_mib=0)
+        self.queue.residency = FakeResidency(FailingWanAdapter())
+        submitted = self.submit()
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'failed')
+        self.assertNotIn('peak_vram_mib', filed)
+
+    def test_reading_that_never_leaves_baseline_files_nothing(self):
+        # A completed generation whose counter never advances
+        # past the post-reset baseline made no measurement
+        # this window: the baseline is residency, not this
+        # job's peak, and filing it would bill the load to
+        # the job.
+        state, events = self.stub_cuda_counter()
+        submitted = self.submit()
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'completed')
+        self.assertNotIn('peak_vram_mib', filed)
+
+    def test_failed_reset_files_nothing(self):
+        # The reset raised, so the counter still holds a stale
+        # peak from a previous window (7,000 MiB) -- higher
+        # than anything this job does. The first cut discarded
+        # the reset's outcome and filed the stale number; now
+        # a failed reset files nothing, and the job itself is
+        # unaffected: telemetry never fails a job.
+        state, events = self.stub_cuda_counter(
+            fail_reset=True, stale_mib=7000)
+        self.queue.residency = FakeResidency(
+            self.allocating_adapter(state))
+        submitted = self.submit()
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'completed')
+        self.assertNotIn('peak_vram_mib', filed)
+
+    def test_cancelled_with_real_peak_files_it(self):
+        # The cancel path files too: the REAL adapter runs a
+        # stepping pipe that does the window's CUDA work, the
+        # queue cancel lands mid-generation, and the record
+        # carries the real peak beside its 'cancelled' status.
+        state, events = self.stub_cuda_counter()
+        # The real adapter's seed path also touches torch:
+        # lend the counter stub the WanCancelTests Generator.
+        class FakeGenerator:
+            def __init__(self, device=None):
+                self.device = device
+
+            def manual_seed(self, seed):
+                self.seed = seed
+                return self
+
+        sys.modules['torch'].Generator = FakeGenerator
+        peak_bytes = self.PEAK_MIB * 1048576
+
+        class AllocatingPipe(SteppingWanPipe):
+            def __call__(self, **kwargs):
+                state['peak'] = max(state['peak'], peak_bytes)
+                return super().__call__(**kwargs)
+
+        pipe = AllocatingPipe(steps=60, delay=0.05)
+        self.queue.residency = FakeResidency(
+            SteppingWanAdapter(pipe))
+        submitted = self.submit()
+        self.assertTrue(pipe.started.wait(10))
+        deadline = time.time() + 10
+        while pipe.completed < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertGreaterEqual(pipe.completed, 2)
+        self.queue.action({'id': submitted['id'],
+                           'action': 'cancel'})
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'cancelled')
+        self.assertEqual(filed['peak_vram_mib'], self.PEAK_MIB)
+
+    def test_no_counter_no_field_no_harm(self):
+        # torch present but carrying no cuda surface at all:
+        # the helpers must tolerate it (the WanCancelTests torch
+        # stub has the same shape) and the job completes with
+        # the field absent.
+        patcher = mock.patch.dict(
+            sys.modules, {'torch': SimpleNamespace()})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        submitted = self.submit()
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'completed')
+        self.assertNotIn('peak_vram_mib', filed)
+
+
 class SteppingWanPipe:
     """The pipeline's step cadence as a stand-in: invokes the
     call's callback_on_step_end once per step (the pinned
