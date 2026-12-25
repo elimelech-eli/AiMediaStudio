@@ -875,11 +875,145 @@ class Studio:
                 pass
         return rows
 
+    def _start_wan_video(self,options,model_id,entry):
+        # Called from start() with self.lock held. The adapter comes
+        # ONLY from the queue's residency (JobQueue.tick sets
+        # self.swap_residency to the instance its _ensure_model
+        # verified for this job); there is deliberately no fallback
+        # load here and NO fallthrough to prepare() -- a named Wan
+        # model that is not resident fails clean, named, before any
+        # job folder or GPU work exists. Loading a pipeline is not
+        # dispatch; this branch is the dispatch.
+        residency=getattr(self,'swap_residency',None)
+        adapter=residency.resident_adapter(model_id) if residency is not None else None
+        if adapter is None:raise ValueError("Wan video model '%s' is not resident; video jobs naming it must run through the queue so the swap protocol loads and verifies it first."%model_id)
+        prompt=options.get('prompt')
+        if not isinstance(prompt,str) or not prompt.strip():raise ValueError('Enter a prompt for the Wan video job')
+        # The TI2V frame contract: the catalog row is Wan2.2-TI2V-5B
+        # -- an image-to-video model whose generate_segment takes
+        # the start frame as its image kwarg, and neither the row
+        # nor the adapter names a text-only mode for it. A Wan-named
+        # job arriving without a frame in EITHER field the house
+        # sends one in is therefore refused by name, here, before
+        # generation; the pre-#84 code resolved the same
+        # contradiction by dropping the frame and letting the H3
+        # engine invent the subject from text.
+        references=options.get('images')
+        frame_ref=references[0] if isinstance(references,list) and references else None
+        if not isinstance(frame_ref,str) or not frame_ref:
+            # The singular-field fallback (PR #84 fix pass, Kavya
+            # blocker 1): the house's own capture writes a video
+            # job's context frame into the SINGULAR image field
+            # (studio_workspaces.capture, engine 'video': context
+            # references land at result['image']), and prepare() --
+            # the video route's own convention -- treats singular
+            # image as the first frame. A branch reading only
+            # images[0] refused that canonical shape, so the Wan
+            # route was unreachable from the Studio's own context
+            # flow. Precedence: images[0] wins when both fields are
+            # present (the incident's shape); the singular field is
+            # the fallback; neither refuses by name, below. The
+            # fallback frame passes the same asset() check and is
+            # stamped identically -- the record names the consumed
+            # reference the same way regardless of which field
+            # carried it.
+            frame_ref=options.get('image')
+        if not isinstance(frame_ref,str) or not frame_ref:raise ValueError("Wan TI2V model '%s' requires a start frame (images[0], or the singular image field capture fills from project context); a text-only run would invent the subject."%model_id)
+        # The frame is validated through the image route's own
+        # asset() check, so a Wan job's frame obeys exactly the
+        # rules an image job's references obey.
+        frame_path=asset(frame_ref,'image')
+        seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647)
+        try:seed=int(seed)
+        except (TypeError,ValueError):raise ValueError('Seed must be an integer')
+        value=dict(prompt=prompt,seed=seed,model_id=model_id,image=frame_ref,task='ti2v')
+        for key in ('width','height','fps','steps','num_frames','guidance','negative_prompt'):
+            if options.get(key) is not None:value[key]=options[key]
+        if value.get('num_frames') is None and options.get('frames') is not None:value['num_frames']=options['frames']
+        if value.get('guidance') is None and options.get('guidance_scale') is not None:value['guidance']=options['guidance_scale']
+        identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
+        folder=jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
+        action=_queued_action(jobs_root(),options.get('_queued_id'))
+        # Testimony (PR #83 doctrine, carried to video): the record
+        # states what EXECUTED -- the ti2v task, the Wan spec that
+        # ran, the frame reference actually consumed -- minted here,
+        # in the branch that runs, never copied from the request
+        # (whose model_spec, stamped at capture from the global
+        # video selection, named the H3 default for the incident
+        # job). The prepare()-path records keep their shape.
+        spec=dict(id=model_id,name=entry.get('name'),engine=entry.get('engine'),adapter=entry.get('adapter'),kind=entry.get('kind'))
+        row=dict(id=identifier,action=action,status='running',checkpoint_capable=False,elapsed_base=0,started=time.time(),
+                 task='ti2v',model_spec=spec,image=frame_ref,
+                 settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=spec,character_snapshot=options.get('character_snapshot')))
+        # checkpoint_capable=False, honestly: the diffusers adapter
+        # generates synchronously and cannot checkpoint-pause mid-
+        # sampling the way the legacy worker can (same posture as
+        # the SDXL image branch). The queue's pause/thermal paths
+        # read this flag and refuse rather than fake a checkpoint.
+        # Establish writable durable metadata before launching any GPU work.
+        write_json(folder/'job.json',row)
+        (folder/'prompt.txt').write_text(prompt,encoding='utf-8')
+        self.current=identifier
+        LOG.record('info','video','Wan video generation started (%s)'%model_id,options.get('workspace_id'),identifier)
+        threading.Thread(target=_thread_in_action,args=(action,self.finish_wan_video,folder,row,adapter,value,frame_path),daemon=True).start()
+        return row
+
+    def finish_wan_video(self,folder,row,adapter,value,frame_path):
+        # The Wan hop's completion path: the resident adapter
+        # generates synchronously here (its pipeline is already
+        # loaded; generation is one call), write_segment exports
+        # <folder>/video.mp4 -- the artifact the generic finish()
+        # and every downstream stage already consume -- and the
+        # completion tail mirrors finish(): attach_media on success,
+        # the underlying error text on the record on failure, the
+        # video lock released either way.
+        try:
+            from PIL import Image
+            with Image.open(frame_path) as opened:frame=opened.copy()
+            call=dict(prompt=value['prompt'],image=frame,seed=value['seed'])
+            for key in ('width','height','num_frames','fps','steps','guidance','negative_prompt'):
+                if value.get(key) is not None:call[key]=value[key]
+            result=adapter.generate_segment(**call)
+            adapter.write_segment(result,folder)
+            if not (folder/'video.mp4').is_file():raise ValueError('Wan adapter finished without producing video.mp4')
+            row.update(status='completed')
+        except Exception as exc:
+            row.update(status='failed',message=str(exc))
+            LOG.record_error('video','Wan video generation failed: %s'%exc,exc,row['settings'].get('workspace_id'),row['id'])
+        finally:
+            LOG.record('error' if row.get('status')=='failed' else 'info','video','Wan video generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
+            if row.get('status')=='completed':
+                from studio_media import attach_media;attach_media(row,folder)
+            row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']);row.pop('phase',None)
+            try:write_json(folder/'job.json',row)
+            except OSError as exc:
+                row['persistence_error']=str(exc);LOG.record('error','video','Could not save final video-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
+            finally:
+                with self.lock:self.current=None
+
     def start(self, options):
         with self.lock:
             if self.current or self.image_current or self.voice.current:
                 raise ValueError('A generation is already running. Wait or cancel it first.')
             if self.image_service:self.image_service.stop_for_generation()
+            # Pluggable Models video last hop (PR #84): a job naming
+            # a wan-diffusers catalog entry generates through the
+            # queue's resident WanAdapter -- the video twin of
+            # start_image's SDXL branch. Until this branch existed,
+            # start() routed EVERY video job into prepare() and the
+            # legacy H3 engine: the Wan pipeline the queue's
+            # _ensure_model had loaded sat resident and unused, the
+            # submitted images[] frame was read by nobody (prepare
+            # reads only the singular image field), and the record
+            # testified about the H3 default instead of an execution.
+            # Any other model_id (or none) keeps the legacy path
+            # below bit-for-bit.
+            model_id=options.get('model_id')
+            if model_id:
+                from studio_models import CATALOG
+                entry=CATALOG.get(model_id)
+                if entry is not None and entry.get('adapter')=='wan-diffusers':
+                    return self._start_wan_video(options,model_id,entry)
             identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=jobs_root()/identifier
             resuming=options.get('_resume',False);previous={}

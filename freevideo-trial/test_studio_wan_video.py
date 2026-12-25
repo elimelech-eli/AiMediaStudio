@@ -1,0 +1,641 @@
+"""PR #84 tests: the video last hop -- a Wan-named video job
+dispatches to the resident WanAdapter.
+
+Origin (2026-12-25): job 9c86121b was submitted correctly --
+POST /api/generate with model video-wan22-ti2v-5b, seed 424242 and
+images[] carrying the Vexia keeper frame -- and reported
+'completed', but its job.json recorded task 't2va', image null and
+model_spec video-h3, and the clip was a text-invented stranger.
+Two breaks, both in the last hop (the video twin of PR #60):
+
+(1) MODEL: the queue honored model_id -- _ensure_model resolved
+the Wan entry and residency.ensure() loaded the Wan pipeline --
+but tick assigned st.swap_residency only for image rows, and
+Studio.start never read model_id, took no residency, and called
+prepare() unconditionally, which builds the legacy H3 command.
+The Wan pipeline sat resident and was never asked to generate.
+(2) IMAGE: prepare() reads only the singular image/video/
+identity_image fields; the submitted images[] is read by nobody
+on the video path, so with no singular image prepare derived
+task='t2va', wrote a media.json with no first frame, and H3
+invented the subject. The record then testified about the H3
+default (capture stamps the GLOBAL video selection), not about
+an execution.
+
+Design under test (side by side, PR #83 testimony doctrine):
+tick hands the residency to the video start path for rows naming
+a wan-diffusers model, exactly as it does for image rows;
+Studio.start gains a Wan branch mirroring start_image's SDXL
+branch -- generate_segment + write_segment through the queue's
+resident adapter, then a finish flow over the produced
+video.mp4. A named Wan model the residency does not hold refuses
+BY NAME; there is no fallthrough to prepare()/H3. The frame is
+validated through the image route's own asset() and passed as
+generate_segment(image=...).
+
+THE FRAME RULING: a Wan TI2V-named job arriving WITHOUT a frame
+refuses by name before generation. Basis: the catalog row is
+Wan2.2-TI2V-5B -- an image-to-video model; WanAdapter.
+generate_segment's image kwarg IS the TI2V first-frame
+conditioning, and neither the catalog row nor the adapter names
+a text-only mode for this entry (generate_segment's image=None
+t2v capability is the adapter's generic shape, not this model's
+contract). A frameless ti2v is a contradiction; the old code
+resolved it by lying, this branch resolves it by refusing.
+
+FIX PASS (Kavya's extra-hard review of the first #84 build --
+two blockers, both the incident's own disease in other fields):
+(1) THE SINGULAR FIELD: the branch read only images[0], but the
+house's own capture writes a video job's context frame into the
+SINGULAR image field (studio_workspaces.capture, engine
+'video': context references land at result['image']) -- the
+field prepare() itself treats as the first frame. A capture-
+shaped Wan submission refused despite carrying its frame in the
+route's canonical field, making Wan unreachable from the
+Studio's own context flow. The branch now falls back to
+options['image'] when images[] is absent/empty (images[0] wins
+when both are present), validated through the same asset()
+check and stamped identically; WanCaptureShapeTests drives the
+REAL capture on a real StudioHub to prove the shape end to end.
+(2) CROSS-ENGINE NAMES: a video row naming an image-route model
+('image-sdxl-realvis', no LoRA) passed _ensure_model -- the
+SDXL engine check inside _resolve_job_lora fires only when a
+LoRA is named -- loaded the wrong residency and fell through to
+prepare(): a named model silently replaced by the H3 default,
+violating the rule this PR appends. The mirror held for an
+image row naming the Wan id (fell through to the Qwen Service).
+_ensure_model now refuses by name, beside the dit check and
+before residency.ensure, any row whose named entry's route
+(ENGINE_KIND) is not the row's engine -- both directions tested
+with the residency provably unloaded and the start path
+provably uncalled.
+
+The job record for a Wan-branch job carries the EXECUTED task
+('ti2v'), the EXECUTED spec id and the image reference actually
+consumed, minted in the branch that ran; prepare()-path records
+keep their existing shape untouched (the golden in
+WanLegacyGoldenTests is byte-identical to the pre-#84 prepare
+output for the same payload).
+
+The integration test is REAL-API in the PR #71 parity pattern:
+real HTTP against the real Handler, the real JobQueue and the
+real Studio; the only stand-ins are the hub's workspace-context
+capture (returns the submission, as the parity suite's does)
+and a recording fake adapter at the residency seam -- the
+house's established stand-in level for generation hops.
+"""
+import http.client
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+
+WAN_ID = 'video-wan22-ti2v-5b'
+PNG_1PX = bytes.fromhex(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
+    '0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082')
+
+
+def _pil_absent():
+    try:
+        return importlib.util.find_spec('PIL') is None
+    except (ImportError, ValueError):
+        return True
+
+
+REAL_PIL = not _pil_absent()
+if _pil_absent():
+    # Import-only stand-in (the PR #79/#81 pattern): importing the
+    # real studio pulls PIL in transitively; the bare CI python has
+    # none. The frame-execution tests additionally need a REAL PIL
+    # (the branch opens the frame), so they skip unless one is
+    # present -- the Node shim provisions the pinned Pillow, so CI
+    # runs them for real.
+    import types
+    _pil = types.ModuleType('PIL')
+    _pil.Image = types.ModuleType('PIL.Image')
+    _pil.ImageOps = types.ModuleType('PIL.ImageOps')
+    sys.modules.setdefault('PIL', _pil)
+    sys.modules.setdefault('PIL.Image', _pil.Image)
+    sys.modules.setdefault('PIL.ImageOps', _pil.ImageOps)
+
+import studio
+from studio_queue import JobQueue, _wan_video_target
+from workspace_store import WorkspaceStore
+
+
+class RecordingWanAdapter:
+    """The residency seam's stand-in: records generate_segment
+    calls and exports a real video.mp4 via write_segment."""
+
+    def __init__(self):
+        self.calls = []
+        self.exports = []
+
+    def ready(self, model_id):
+        return True
+
+    def generate_segment(self, **kwargs):
+        self.calls.append(kwargs)
+        return ['frame-0']
+
+    def write_segment(self, frames, folder, fps=None):
+        self.exports.append((frames, str(folder)))
+        target = Path(folder) / 'video.mp4'
+        target.write_bytes(b'fake-wan-segment')
+        return str(target)
+
+
+class FakeResidency:
+    """ModelResidency's shape at the seams the queue and the start
+    path touch: ensure() marks the model resident; resident_
+    adapter() returns the adapter only for the resident model."""
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.resident = None
+        self.ensured = []
+
+    def ensure(self, model_id, resolved):
+        self.ensured.append(model_id)
+        self.resident = model_id
+
+    def resident_adapter(self, model_id):
+        if self.resident != model_id:
+            return None
+        if self.adapter is None or not self.adapter.ready(model_id):
+            return None
+        return self.adapter
+
+    def release(self):
+        self.resident = None
+
+
+class FakeModels:
+    def resolved_wan_entry(self, model_id):
+        return {'paths': ['/fake/wan2.2-ti2v-5b']}
+
+    def resolved_entry(self, model_id):
+        # An INSTALLED SDXL model resolves cleanly -- deliberately:
+        # Kavya's blocker-2 scenario is the installed case, where
+        # resolution succeeds and only the route mismatch can
+        # refuse the job. (An uninstalled one refuses earlier, in
+        # this same call, with its own named reason.)
+        return {'paths': ['/fake/sdxl-checkpoint']}
+
+
+class FakeConversations:
+    def busy(self, workspace=None):
+        return False
+
+
+class FakeHub:
+    """The hub surface the Handler, the queue and the Studio
+    share: the real WorkspaceStore, the real JobQueue and the
+    real Studio; capture returns the submission unchanged (the
+    parity suite's stand-in level -- workspace context enrichment
+    is not the hop under test)."""
+
+    def __init__(self, store, app):
+        self.store = store
+        self.gate = threading.RLock()
+        self.models = FakeModels()
+        self.conversations = FakeConversations()
+        self.instances = {}
+        self.reserved = False
+        self.queue = None
+        self.training = None
+        self._app = app
+
+    @contextmanager
+    def admission(self, path, workspace=None):
+        yield
+
+    def capture(self, workspace, engine, value):
+        return value
+
+    def studio(self, workspace):
+        return self._app
+
+    def busy(self, include_queue=True):
+        return False
+
+
+class WanVideoCase(unittest.TestCase):
+    def setUp(self):
+        (studio.ROOT / 'tmp').mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=studio.ROOT / 'tmp')
+        self.root = Path(self.temp.name)
+        self.store = WorkspaceStore(self.root / 'store')
+        doc = self.store.create('Wan Video')
+        self.workspace = doc['id']
+        self.folder = self.store.folder(self.workspace)
+        self.app = studio.Studio(str(self.folder))
+        # StudioHub.studio() stamps this on every instance it hands
+        # out; the Handler and the queue read it.
+        self.app.workspace_id = self.workspace
+        self.adapter = RecordingWanAdapter()
+        self.residency = FakeResidency(self.adapter)
+        self.hub = FakeHub(self.store, self.app)
+        self.queue = JobQueue(self.hub)
+        self.hub.queue = self.queue
+        self.queue.residency = self.residency
+        self.gpu_patch = mock.patch.object(
+            self.queue, 'available_gpu', lambda row: True)
+        self.gpu_patch.start()
+        (self.folder / 'uploads').mkdir(parents=True, exist_ok=True)
+        (self.folder / 'uploads' / 'frame.png').write_bytes(PNG_1PX)
+
+    def tearDown(self):
+        self.gpu_patch.stop()
+        self.temp.cleanup()
+
+    def wait_job(self, job_id, timeout=15):
+        file = self.folder / 'jobs' / job_id / 'job.json'
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                row = json.loads(file.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                row = {}
+            if row.get('status') in ('completed', 'failed', 'cancelled'):
+                return row
+            time.sleep(0.05)
+        self.fail('job %s never finished; last row: %r' % (job_id, row))
+
+
+class WanTargetTests(unittest.TestCase):
+    def test_wan_video_target_routing(self):
+        self.assertEqual(
+            _wan_video_target({'model_id': WAN_ID}), WAN_ID)
+        self.assertIsNone(_wan_video_target({}))
+        self.assertIsNone(_wan_video_target({'model_id': 'video-h3'}))
+        self.assertIsNone(_wan_video_target({'model_id': 'nope'}))
+        self.assertIsNone(_wan_video_target({'model_id': None}))
+        self.assertIsNone(_wan_video_target('not-a-dict'))
+
+
+@unittest.skipUnless(REAL_PIL, 'frame execution needs a real Pillow')
+class WanHttpIntegrationTests(WanVideoCase):
+    """(a) A Wan-named video POST with images[] enqueues and
+    dispatches to the Wan branch: real HTTP, real Handler, real
+    queue, real Studio; the recording fake adapter sits at the
+    residency seam."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = studio.ThreadingHTTPServer(
+            ('127.0.0.1', 0), studio.Handler)
+        self.server.hub = self.hub
+        self.server.studio = self.app
+        self.port = self.server.server_address[1]
+        self.port_patch = mock.patch.object(studio, 'PORT', self.port)
+        self.port_patch.start()
+        threading.Thread(target=self.server.serve_forever,
+                         daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.port_patch.stop()
+        super().tearDown()
+
+    def post(self, path, body):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port,
+                                          timeout=30)
+        conn.request('POST', path, body=json.dumps(body), headers={
+            'Host': '127.0.0.1:%d' % self.port,
+            'X-Studio-Token': studio.TOKEN,
+            'Origin': 'http://127.0.0.1:%d' % self.port,
+            'Content-Type': 'application/json'})
+        response = conn.getresponse()
+        payload = response.read()
+        status = response.status
+        conn.close()
+        return status, json.loads(payload) if payload else {}
+
+    def test_wan_named_post_dispatches_to_wan_branch(self):
+        body = {'prompt': 'she turns to camera and smiles',
+                'model_id': WAN_ID, 'images': ['frame.png'],
+                'seed': 424242}
+        status, payload = self.post('/api/generate', body)
+        self.assertEqual(status, 202, payload)
+        self.assertEqual(payload.get('status'), 'queued')
+        job_id = payload['id']
+        queued = next(j for j in self.queue.doc['jobs']
+                      if j['id'] == job_id)
+        self.assertTrue(queued.get('action'))
+        self.queue.tick()
+        row = self.wait_job(job_id)
+        # The branch ran: the adapter was asked to generate, with
+        # the validated frame as the TI2V image kwarg.
+        self.assertEqual(self.residency.ensured, [WAN_ID])
+        self.assertEqual(len(self.adapter.calls), 1)
+        call = self.adapter.calls[0]
+        self.assertEqual(call['prompt'], body['prompt'])
+        self.assertEqual(call['seed'], 424242)
+        self.assertIsNotNone(call.get('image'))
+        self.assertEqual(call['image'].size, (1, 1))
+        self.assertEqual(len(self.adapter.exports), 1)
+        # finish() completed on the produced video.mp4.
+        self.assertEqual(row['status'], 'completed')
+        self.assertTrue((self.folder / 'jobs' / job_id
+                         / 'video.mp4').is_file())
+        # Testimony: the record states the EXECUTED task, spec and
+        # consumed frame -- not the request's H3-shaped defaults.
+        self.assertEqual(row['task'], 'ti2v')
+        self.assertEqual(row['model_spec']['id'], WAN_ID)
+        self.assertEqual(row['image'], 'frame.png')
+        self.assertEqual(row['settings']['task'], 'ti2v')
+        self.assertEqual(row['settings']['model_spec']['id'], WAN_ID)
+        self.assertEqual(row['settings']['image'], 'frame.png')
+        self.assertEqual(row['settings']['seed'], 424242)
+        self.assertFalse(row['checkpoint_capable'])
+        # The action GUID the queue established flows to the record.
+        self.assertEqual(row['action'], queued['action'])
+        # And the queue's own view of the job completes on the
+        # next tick's reconciliation with the job file.
+        self.queue.tick()
+        done = next(j for j in self.queue.doc['jobs']
+                    if j['id'] == job_id)
+        self.assertEqual(done['status'], 'completed')
+
+
+class WanRefusalTests(WanVideoCase):
+    """(b)+(c): the refusals are by name, before generation, and
+    prepare() -- the H3 fallthrough -- is provably never called."""
+
+    def test_frameless_wan_job_refuses_by_name(self):
+        self.residency.resident = WAN_ID
+        self.app.swap_residency = self.residency
+        with mock.patch.object(
+                studio, 'prepare',
+                side_effect=AssertionError('prepare must not run')):
+            with self.assertRaises(ValueError) as caught:
+                self.app.start({'prompt': 'a stranger appears',
+                                'model_id': WAN_ID, 'seed': 424242})
+        message = str(caught.exception)
+        self.assertIn(WAN_ID, message)
+        self.assertIn('start frame', message)
+        self.assertEqual(self.adapter.calls, [])
+        self.assertEqual(list((self.folder / 'jobs').glob('*')), [])
+
+    def test_empty_frame_fields_still_refuse_by_name(self):
+        # The fallback widens WHERE a frame may ride, not WHETHER
+        # one is required: images[] empty AND the singular field
+        # empty is still the frameless contradiction, refused.
+        self.residency.resident = WAN_ID
+        self.app.swap_residency = self.residency
+        with mock.patch.object(
+                studio, 'prepare',
+                side_effect=AssertionError('prepare must not run')):
+            with self.assertRaises(ValueError) as caught:
+                self.app.start({'prompt': 'a stranger appears',
+                                'model_id': WAN_ID, 'images': [],
+                                'image': '', 'seed': 424242})
+        message = str(caught.exception)
+        self.assertIn(WAN_ID, message)
+        self.assertIn('start frame', message)
+        self.assertEqual(self.adapter.calls, [])
+        self.assertEqual(list((self.folder / 'jobs').glob('*')), [])
+
+    def test_residency_mismatch_refuses_by_name(self):
+        # The residency holds a DIFFERENT model, and then no
+        # residency at all: both refuse by name, neither falls
+        # through to prepare().
+        self.residency.resident = 'image-qwen-image-2'
+        for residency in (self.residency, None):
+            self.app.swap_residency = residency
+            with mock.patch.object(
+                    studio, 'prepare',
+                    side_effect=AssertionError('prepare must not run')):
+                with self.assertRaises(ValueError) as caught:
+                    self.app.start(
+                        {'prompt': 'she turns to camera',
+                         'model_id': WAN_ID, 'images': ['frame.png'],
+                         'seed': 424242})
+            message = str(caught.exception)
+            self.assertIn(WAN_ID, message)
+            self.assertIn('not resident', message)
+        self.assertEqual(self.adapter.calls, [])
+        self.assertEqual(list((self.folder / 'jobs').glob('*')), [])
+
+
+@unittest.skipUnless(REAL_PIL, 'frame execution needs a real Pillow')
+class WanSingularFrameTests(WanVideoCase):
+    """(b1) The singular image field supplies the frame when
+    images[] is absent/empty -- the shape the house's own capture
+    produces for a video job -- and images[0] wins when both
+    fields carry one (the incident's shape)."""
+
+    def start_and_wait(self, options):
+        self.residency.resident = WAN_ID
+        self.app.swap_residency = self.residency
+        row = self.app.start(options)
+        return self.wait_job(row['id'])
+
+    def test_singular_image_field_supplies_the_frame(self):
+        row = self.start_and_wait(
+            {'prompt': 'she turns to camera and smiles',
+             'model_id': WAN_ID, 'image': 'frame.png',
+             'seed': 424242})
+        self.assertEqual(row['status'], 'completed')
+        self.assertEqual(len(self.adapter.calls), 1)
+        call = self.adapter.calls[0]
+        self.assertEqual(call['seed'], 424242)
+        self.assertIsNotNone(call.get('image'))
+        self.assertEqual(call['image'].size, (1, 1))
+        # Stamped identically to an images[] frame: the record
+        # names the consumed reference the same way regardless of
+        # which field carried it.
+        self.assertEqual(row['task'], 'ti2v')
+        self.assertEqual(row['model_spec']['id'], WAN_ID)
+        self.assertEqual(row['image'], 'frame.png')
+        self.assertEqual(row['settings']['image'], 'frame.png')
+
+    def test_images_list_wins_over_singular_image(self):
+        (self.folder / 'uploads' / 'other.png').write_bytes(PNG_1PX)
+        row = self.start_and_wait(
+            {'prompt': 'she turns to camera and smiles',
+             'model_id': WAN_ID, 'images': ['other.png'],
+             'image': 'frame.png', 'seed': 424242})
+        self.assertEqual(row['status'], 'completed')
+        self.assertEqual(len(self.adapter.calls), 1)
+        self.assertEqual(row['image'], 'other.png')
+        self.assertEqual(row['settings']['image'], 'other.png')
+
+
+@unittest.skipUnless(REAL_PIL, 'frame execution needs a real Pillow')
+class WanCaptureShapeTests(WanVideoCase):
+    """(b1, integration) A Wan submission shaped the way the
+    house's own capture ACTUALLY shapes it dispatches with its
+    frame. The settings dict is produced by the real
+    studio_workspaces.capture on a real StudioHub (the
+    workspace-adapters idiom), not written by hand: for a video
+    job, capture lands the project-context frame in the SINGULAR
+    image field and stamps model_spec from the global video
+    selection -- video-h3, the incident's exact record shape.
+    Only the residency/models seams are this suite's fakes."""
+
+    def test_capture_shaped_wan_submission_dispatches(self):
+        from studio_workspaces import StudioHub
+        from workspace_store import atomic
+        hub_root = self.root / 'hub-root'
+        hub_root.mkdir()
+        hub_store = WorkspaceStore(hub_root)
+        atomic(hub_root / 'migration.json', {'state': 'complete'})
+        hub = StudioHub(hub_root)
+        # The live machine's registry state, seeded as one record:
+        # H3 installed (the path is this existing folder) and
+        # selected by default for the video slot -- which is why
+        # capture stamps model_spec video-h3 onto a Wan-named
+        # submission. Everything downstream of the seed is the
+        # real capture code.
+        hub.models.state['installed']['video-h3'] = dict(
+            path=str(hub_root), verified=True)
+        w = hub_store.create('Capture-shaped Wan')['id']
+        source = self.root / 'keeper.png'
+        source.write_bytes(PNG_1PX)
+        asset_row = hub_store.import_file(w, source)
+        hub_store.context(w, dict(revision=0,
+                                  references=[asset_row['id']]))
+        captured = hub.capture(w, 'video', {
+            'prompt': 'she turns to camera and smiles',
+            'model_id': WAN_ID, 'seed': 424242})
+        # The shape capture actually produces: no images[] key at
+        # all, the frame in the singular field, and the H3 default
+        # still stamped as model_spec.
+        self.assertNotIn('images', captured)
+        self.assertEqual(captured.get('image'),
+                         asset_row['id'] + '.png')
+        self.assertEqual(captured['model_spec']['id'], 'video-h3')
+        self.assertEqual(captured['model_id'], WAN_ID)
+        # The captured frame lives in the hub workspace's uploads;
+        # stage the same upload in this harness's workspace so the
+        # branch's asset() check resolves it. The VALUE under test
+        # is capture's own output, untouched.
+        staged = self.folder / 'uploads' / captured['image']
+        staged.write_bytes(
+            (hub_store.folder(w) / 'uploads'
+             / captured['image']).read_bytes())
+        submitted = self.queue.enqueue(self.workspace, 'video',
+                                       captured)
+        self.queue.tick()
+        row = self.wait_job(submitted['id'])
+        self.assertEqual(self.residency.ensured, [WAN_ID])
+        self.assertEqual(len(self.adapter.calls), 1)
+        self.assertEqual(self.adapter.calls[0]['image'].size, (1, 1))
+        self.assertEqual(row['status'], 'completed')
+        # Testimony: despite the H3-shaped capture stamp, the
+        # record states the EXECUTED task, spec and frame.
+        self.assertEqual(row['task'], 'ti2v')
+        self.assertEqual(row['model_spec']['id'], WAN_ID)
+        self.assertEqual(row['image'], captured['image'])
+        self.assertEqual(row['settings']['image'], captured['image'])
+        self.assertEqual(row['settings']['seed'], 424242)
+
+
+class WanEngineMismatchTests(WanVideoCase):
+    """(b2) A row naming a model of ANOTHER route refuses by name
+    at dispatch -- before any residency load (ensured stays
+    empty) and before the start path runs (start/start_image
+    provably uncalled) -- in both directions. Same-route rows are
+    untouched: the Wan and legacy suites above are that proof."""
+
+    def failed_row(self, submitted):
+        return next(j for j in self.queue.doc['jobs']
+                    if j['id'] == submitted['id'])
+
+    def test_video_row_naming_sdxl_model_refuses_by_name(self):
+        with mock.patch.object(studio.Studio, 'start') as start_mock, \
+                mock.patch.object(
+                    studio, 'prepare',
+                    side_effect=AssertionError('prepare must not run')):
+            submitted = self.queue.enqueue(
+                self.workspace, 'video',
+                {'prompt': 'a clip', 'model_id': 'image-sdxl-realvis',
+                 'seed': 424242})
+            self.queue.tick()
+        start_mock.assert_not_called()
+        row = self.failed_row(submitted)
+        self.assertEqual(row['status'], 'failed')
+        message = row['message']
+        # The refusal names the requested model, its engine, and
+        # the row's engine.
+        self.assertIn('image-sdxl-realvis', message)
+        self.assertIn("catalog engine 'image-sdxl'", message)
+        self.assertIn("not 'video' jobs", message)
+        self.assertEqual(self.residency.ensured, [])
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_image_row_naming_wan_model_refuses_by_name(self):
+        with mock.patch.object(
+                studio.Studio, 'start_image') as start_image_mock:
+            submitted = self.queue.enqueue(
+                self.workspace, 'image',
+                {'prompt': 'a portrait', 'model_id': WAN_ID,
+                 'seed': 424242})
+            self.queue.tick()
+        # start_image is the Qwen Service's only door: uncalled
+        # means the mirror fallthrough is closed before it.
+        start_image_mock.assert_not_called()
+        row = self.failed_row(submitted)
+        self.assertEqual(row['status'], 'failed')
+        message = row['message']
+        self.assertIn(WAN_ID, message)
+        self.assertIn("catalog engine 'video-wan'", message)
+        self.assertIn("not 'image' jobs", message)
+        self.assertEqual(self.residency.ensured, [])
+        self.assertEqual(self.adapter.calls, [])
+
+
+class WanLegacyGoldenTests(WanVideoCase):
+    """(d) A model-less video job keeps the legacy prepare() path
+    byte-identically: the settings start() files for it equal
+    prepare()'s own output for the same payload, golden-style."""
+
+    def test_model_less_video_keeps_prepare_settings(self):
+        payload = {'prompt': 'a quiet lake at dawn', 'seed': 777,
+                   'model_spec': {'id': 'video-h3',
+                                  'name': 'VDN-H3 (legacy)'}}
+        golden_folder = self.root / 'golden'
+        golden_folder.mkdir()
+        _, expected = studio.prepare(dict(payload), golden_folder)
+        self.assertEqual(expected['task'], 't2va')
+        try:
+            # CREATE_NO_WINDOW is a Windows-only subprocess constant
+            # the legacy start path references directly; lend it to
+            # non-Windows test hosts so the launch attempt itself
+            # (not the constant) is what fails there.
+            with mock.patch.object(subprocess, 'CREATE_NO_WINDOW', 0,
+                                   create=True):
+                self.app.start(dict(payload, _queued_id='d' * 32))
+        except OSError:
+            # The legacy engine executable does not exist in the
+            # test environment: start() files the job (with the
+            # prepare settings) and fails the launch -- the filed
+            # record is the evidence under test either way.
+            pass
+        row = json.loads((self.folder / 'jobs' / ('d' * 32)
+                          / 'job.json').read_text(encoding='utf-8'))
+        self.assertEqual(row['settings'], expected)
+        self.assertEqual(row['settings']['task'], 't2va')
+        self.assertEqual(row['settings']['model_spec']['id'],
+                         'video-h3')
+        # No Wan testimony leaks into a legacy record.
+        self.assertNotIn('task', {k: v for k, v in row.items()
+                                  if k != 'settings'})
+
+
+if __name__ == '__main__':
+    unittest.main()
