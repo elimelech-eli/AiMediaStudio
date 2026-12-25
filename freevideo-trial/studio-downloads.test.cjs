@@ -16,7 +16,7 @@ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 // unprovisionable Python is a failure, not a silent pass.
 const PILLOW='pillow==12.3.0';
 function runSuite(exe){
- return spawnSync(exe,['-m','unittest','test_studio_downloads','test_studio_models','-v'],
+ return spawnSync(exe,['-m','unittest','test_studio_downloads','test_studio_download_transport','test_studio_models','-v'],
   {cwd:__dirname,encoding:'utf8',timeout:300000,
    env:{...process.env,PYTHONPATH:[__dirname,path.join(__dirname,'FreeVideo')].join(path.delimiter)}});
 }

@@ -40,6 +40,10 @@ except ImportError:  # unit tests load this module standalone
 
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp'}
 SMOKE_STEPS = 20
+# _finish joins the reader thread before it reports (see there): the
+# bound past which a still-draining reader (e.g. a trainer descendant
+# holding the output pipe open) stops blocking the terminal record.
+READER_DRAIN_SECONDS = 60
 # Recipe defaults: the proven Nyxie config (config/nyxie-ai-toolkit.yaml).
 DEFAULTS = dict(trigger='nyxieprime', rank=32, lr=1e-4, batch=1, steps=1500,
                 save_every=250, sample_every=250, buckets=[512, 768],
@@ -74,6 +78,38 @@ NAME_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 TORCH_STACK = ('torch==2.9.1', 'torchaudio==2.9.1', 'torchvision==0.24.1')
 TORCH_INDEX = 'https://download.pytorch.org/whl/cu126'
 TRAINING_IMPORT_CHECK = 'import torch, torchaudio, torchvision, timm'
+# The stack pin is a promise about FLAVOR, not just version: pip
+# judges torch==2.9.1 "already satisfied" by a CPU-only build of
+# the same version (the PR #62 voice-venv no-op), which imports
+# cleanly and only fails at the first CUDA training step. The
+# flavor probe reads the build's own report -- torch.version.cuda
+# is None on CPU-only wheels, the cu126 version string on CUDA
+# builds -- and needs no GPU, so it judges the build itself,
+# never the machine it happens to run on.
+TORCH_FLAVOR_CHECK = 'import torch,sys; sys.exit(0 if torch.version.cuda else 1)'
+
+
+def _torch_flavor_ok(python, runner):
+    """True when the venv's torch is the CUDA build TORCH_STACK
+    promises. A probe that cannot run or exits non-zero (no torch,
+    broken venv, CPU-only build) answers False: not the promised
+    flavor. A runner result of None (the test fakes' no-op) reads
+    as pass, matching verify_training_imports' contract."""
+    try:
+        result = runner([str(python), '-c', TORCH_FLAVOR_CHECK], check=False)
+    except Exception:
+        return False
+    return result is None or not getattr(result, 'returncode', 0)
+
+
+def _install_torch_stack(python, runner, force=False):
+    """The pinned stack install. force adds --force-reinstall:
+    the only pip mode that replaces a same-version wrong-flavor
+    build instead of reporting the pin satisfied."""
+    args = [str(python), '-m', 'pip', 'install', '--disable-pip-version-check']
+    if force: args.append('--force-reinstall')
+    args += ['--index-url', TORCH_INDEX, *TORCH_STACK]
+    runner(args, check=True)
 
 
 def validate_params(value, smoke=False):
@@ -429,6 +465,22 @@ def install_toolkit(root, opener=None, runner=subprocess.run):
         archive = root / 'downloads' / 'ai-toolkit.zip'
         if archive.is_file() and digest(archive) != stamp['archive_sha256']:
             raise ValueError('AI-Toolkit archive no longer matches its install stamp; refusing to run it')
+        python = Path(status['venv']) / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        if not _torch_flavor_ok(python, runner):
+            # The stamp matches but the venv's torch is not the
+            # pinned CUDA flavor -- a CPU-only build satisfied the
+            # version pin on some earlier install and nothing ever
+            # re-judged it. Repair it in place (the functional-
+            # satisfaction pattern, same as the install path below)
+            # instead of returning already-installed over a venv
+            # whose first CUDA step would fail.
+            _install_torch_stack(python, runner, force=True)
+            verify_training_imports(python, runner)
+            if not _torch_flavor_ok(python, runner):
+                raise ValueError('Training venv torch is not the pinned CUDA build '
+                                 '(torch.version.cuda is empty) even after a forced '
+                                 'reinstall of the pinned stack; refusing to call '
+                                 'the install done')
         return dict(status, state='already-installed')
     import urllib.request
     opener = opener or urllib.request.urlopen
@@ -456,9 +508,21 @@ def install_toolkit(root, opener=None, runner=subprocess.run):
     # torchaudio -- see TORCH_STACK). Pin the stack from the CUDA
     # index AFTER the requirements, exactly as the field fix did,
     # then prove the venv imports before calling the install done.
-    runner([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
-            '--index-url', TORCH_INDEX, *TORCH_STACK], check=True)
+    _install_torch_stack(python, runner)
+    if not _torch_flavor_ok(python, runner):
+        # pip judged the pin by version alone: the requirements
+        # resolve (or a pre-existing venv) already held a CPU-only
+        # torch of the pinned version, so the plain stack install
+        # above was a no-op and the wrong flavor is still in place
+        # -- the PR #62 deployment defect, second site. Force the
+        # reinstall so the CUDA build actually lands.
+        _install_torch_stack(python, runner, force=True)
     verify_training_imports(python, runner)
+    if not _torch_flavor_ok(python, runner):
+        raise ValueError('Training venv torch is not the pinned CUDA build '
+                         '(torch.version.cuda is empty) even after a forced '
+                         'reinstall of the pinned stack; refusing to call '
+                         'the install done')
     return dict(toolkit_status(root), state='installed', archive_sha256=sha)
 
 
@@ -674,7 +738,8 @@ class TrainingService:
                    suspended=False, cancelled=False, step_marks=[])
         with self.lock: self.jobs[row['id']] = job
         self._write(job)
-        threading.Thread(target=self._reader, args=(job, log_file), daemon=True).start()
+        job['reader'] = threading.Thread(target=self._reader, args=(job, log_file), daemon=True)
+        job['reader'].start()
         threading.Thread(target=self._watcher, args=(job,), daemon=True).start()
         return job['row']
 
@@ -736,6 +801,25 @@ class TrainingService:
         self._finish(job)
 
     def _finish(self, job):
+        # Settle before reporting: the watcher saw the process exit,
+        # but the reader thread may not have drained the pipe yet --
+        # the final progress lines can still be in flight, and the
+        # log's tail with them. The terminal record and the smoke
+        # report below read job['step'] and trainer.log, so they are
+        # only truthful once the reader has reached EOF; join it
+        # first. Bounded: a trainer descendant holding the pipe open
+        # must not hang the finish forever -- past the bound the
+        # report proceeds as it did before, with the lag logged
+        # rather than silent. (PR #78 push leg, run 51732946880: a
+        # completed 20-step smoke finalized at step 10 because the
+        # watcher won this race on a loaded runner.)
+        reader = job.get('reader')
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(READER_DRAIN_SECONDS)
+            if reader.is_alive():
+                self.log('warning', 'training',
+                         'Trainer output still draining %ds after exit; final report may lag the last progress line'
+                         % READER_DRAIN_SECONDS, job=job['row']['id'])
         code = job['proc'].returncode
         log_text = ''
         try: log_text = (job['folder'] / 'trainer.log').read_text(encoding='utf-8', errors='replace')[-20000:]

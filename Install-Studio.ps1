@@ -648,6 +648,34 @@ function Test-VoiceTorchCuda([string]$VoicePython) {
     return ($probe.Code -eq 0)
 }
 
+function Install-VoiceTorchStack([string]$VoicePython, [bool]$HasGpu) {
+    # Installs the pinned CUDA torch stack (Get-VoiceTorchStackArgs)
+    # and judges the result FUNCTIONALLY, never by pip's exit code:
+    # pip calls a version pin "already satisfied" without regard to
+    # which index the installed build came from, so at the PR #62
+    # deployment a CPU-only torch==2.9.1 already in the venv made
+    # this step a no-op, voice reported DEGRADED, and only a manual
+    # force-reinstall repaired it. The pattern, here and anywhere
+    # a pin carries a functional requirement:
+    #   * functionally satisfied already -> no pip run at all;
+    #   * a torch is present but fails the functional check ->
+    #     the pin is satisfied by the wrong flavor:
+    #     --force-reinstall, the only pip mode that replaces a
+    #     same-version build instead of reporting it satisfied;
+    #   * no torch present -> a plain install cannot no-op.
+    # The return value is the post-install functional check on GPU
+    # machines (a still-CPU result is $false, never a silent pass);
+    # on GPU-less machines a CPU torch is the correct build and a
+    # clean pip exit is the whole contract.
+    if ($HasGpu -and (Test-VoiceTorchCuda $VoicePython)) { return $true }
+    $stackArgs = @('-m', 'pip', 'install', '--disable-pip-version-check')
+    if ($HasGpu -and (Test-PythonImport $VoicePython 'torch')) { $stackArgs += '--force-reinstall' }
+    $stackArgs += Get-VoiceTorchStackArgs
+    $code = Invoke-External $VoicePython $stackArgs 'pip install voice CUDA torch stack'
+    if ($code -ne 0) { return $false }
+    return ((-not $HasGpu) -or (Test-VoiceTorchCuda $VoicePython))
+}
+
 function Expand-PinnedTarGz([string]$TarFile, [string]$StagingDir, [string]$SourceSubDir, [string]$TargetDir, [string]$MarkerFile) {
     # tar.gz sibling of Expand-PinnedZip (python-build-standalone ships
     # .tar.gz): extract once with the Windows-bundled tar.exe, then copy
@@ -1420,16 +1448,20 @@ if ($SkipPdf) {
 # --- LoRA training runtime (AI-Toolkit, pinned by commit) ----------------------
 # Idempotent: studio_training.py skips the download when its install stamp
 # matches the pinned commit, and verifies the archived zip against the
-# stamp on every run. Everything lands under media-workspaces\lora-training
+# stamp on every run. The hook runs on EVERY install (no stamp-file
+# skip here): the stamp proves the toolkit archive, not the venv,
+# and the hook's already-installed path also functionally checks
+# the venv's torch flavor, repairing a wrong-flavor build in place
+# -- a stamp-only skip would let a CPU-only torch of the pinned
+# version satisfy this section forever (the pin+flavor trap).
+# Everything lands under media-workspaces\lora-training
 # (Studio data), never in the app tree or on the Windows drive.
 $trainingRoot = Join-Many @($Workspaces, 'lora-training')
 if (-not (Test-File $UnifiedPython)) {
     Write-Step 'LoRA training runtime'
     Add-Degraded 'LoRA training runtime (AI-Toolkit)' 'Unified Python env not present; not installed. Remedy: re-run Install-Studio.ps1 without -SkipEngine.'
-} elseif (Test-File (Join-Many @($trainingRoot, 'toolkit', 'install-stamp.json'))) {
-    Write-Step 'LoRA training runtime already present (stamp found; backend verifies it)'
 } else {
-    Write-Step 'Installing LoRA training runtime (AI-Toolkit, pinned commit)'
+    Write-Step 'Installing/verifying LoRA training runtime (AI-Toolkit, pinned commit)'
     $trainArgs = @((Join-Many @($RepoRoot, 'freevideo-trial', 'studio_training.py')), 'install', '--root', $trainingRoot)
     $code = Invoke-External $UnifiedPython $trainArgs 'install AI-Toolkit training runtime'
     if ($code -ne 0) { Add-Degraded 'LoRA training runtime (AI-Toolkit)' "install exited $code; LoRA training stays unavailable. Remedy: re-run Install-Studio.ps1, or use POST /api/training/install from Studio." }
@@ -1556,15 +1588,18 @@ if ($SkipVoice) {
         # Mirror studio_training.py (INSTALL_FIXLIST #14): pin the
         # torch stack from the CUDA index AFTER the requirements,
         # so the CUDA build is the one that lands even when the
-        # requirements resolve picked a CPU-only wheel.
-        $voiceStackArgs = @('-m', 'pip', 'install', '--disable-pip-version-check') + (Get-VoiceTorchStackArgs)
-        $code = Invoke-External $voicePython $voiceStackArgs 'pip install voice CUDA torch stack'
-        if ($code -ne 0) { $voiceOk = $false }
+        # requirements resolve picked a CPU-only wheel. The step
+        # judges satisfaction FUNCTIONALLY (Install-VoiceTorchStack):
+        # a same-version CPU-only torch already in the venv makes
+        # pip call the pin satisfied and no-op -- the PR #62
+        # deployment defect -- so a present-but-wrong-flavor torch
+        # is force-reinstalled instead of passed.
+        if (-not (Install-VoiceTorchStack $voicePython ([bool]$nvidia))) { $voiceOk = $false }
     }
     if ($voiceOk -and (Test-VoiceRuntimePresent $voicePython) -and ((-not $nvidia) -or (Test-VoiceTorchCuda $voicePython))) {
         Write-Info 'Voice runtime provisioned; download voice-base-06 and voice-design-17 in-app (Settings > Models) to enable voice read/design.'
     } elseif ($voiceOk -and (Test-VoiceRuntimePresent $voicePython)) {
-        Add-Degraded 'Voice runtime' "the voice venv's torch is not CUDA-enabled (torch.cuda.is_available() is false) although this machine has an NVIDIA GPU; voice jobs will fail with 'Torch not compiled with CUDA enabled'. Remedy: & `"$voicePython`" -m pip install --index-url https://download.pytorch.org/whl/cu126 torch==2.9.1 torchaudio==2.9.1, or re-run Install-Studio.ps1."
+        Add-Degraded 'Voice runtime' "the voice venv's torch is not CUDA-enabled (torch.cuda.is_available() is false) although this machine has an NVIDIA GPU; voice jobs will fail with 'Torch not compiled with CUDA enabled'. Remedy: & `"$voicePython`" -m pip install --force-reinstall --index-url https://download.pytorch.org/whl/cu126 torch==2.9.1 torchaudio==2.9.1, or re-run Install-Studio.ps1."
     } else {
         Add-Degraded 'Voice runtime' "provisioning failed; voice read/design will not work. Remedy: re-run Install-Studio.ps1, or manually: & `"$(Join-Many @($MediaRuntime, 'python311', 'python.exe'))`" -m venv `"$(Join-Many @($voiceRoot, '.venv'))`" then & `"$voicePython`" -m pip install -r `"$(Join-Many @($RepoRoot, 'freevideo-trial', 'requirements-voice.txt'))`"."
     }

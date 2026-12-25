@@ -1,6 +1,7 @@
 """LoRA training integration: recipe, datasets, installer, runner, promote."""
-import io, json, struct, subprocess, sys, tempfile, time, unittest, zipfile
+import io, json, struct, subprocess, sys, tempfile, threading, time, unittest, zipfile
 import importlib.util, types
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -386,6 +387,92 @@ config:
         with self.assertRaisesRegex(ValueError, 'import check'):
             tr.install_toolkit(self.root, opener=opener, runner=runner)
 
+    def _toolkit_payload(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as zf:
+            zf.writestr('ai-toolkit-abc/run.py', '# real-ish')
+            zf.writestr('ai-toolkit-abc/requirements.txt', '')
+        return buffer.getvalue()
+
+    def test_install_force_reinstalls_a_cpu_flavored_torch(self):
+        # Debts PR: the requirements resolve lands a CPU-only torch
+        # of the pinned version, so pip calls the plain stack
+        # install "already satisfied" and no-ops (the PR #62 voice
+        # deployment defect, second site). The flavor probe must
+        # catch it and the install must force the reinstall.
+        payload = self._toolkit_payload()
+        state = {'cuda': False}; calls = []
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def runner(cmd, check=False):
+            calls.append(cmd)
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            if 'pip' in cmd and '--force-reinstall' in cmd: state['cuda'] = True
+            if '-c' in cmd and tr.TORCH_FLAVOR_CHECK in cmd:
+                return SimpleNamespace(returncode=0 if state['cuda'] else 1)
+            return SimpleNamespace(returncode=0)
+        result = tr.install_toolkit(self.root, opener=opener, runner=runner)
+        self.assertEqual(result['state'], 'installed')
+        stack = [c for c in calls if 'pip' in c and '--index-url' in c]
+        self.assertEqual(len(stack), 2)
+        self.assertNotIn('--force-reinstall', stack[0])
+        self.assertIn('--force-reinstall', stack[1])
+        self.assertIn(tr.TORCH_INDEX, stack[1])
+
+    def test_install_fails_loudly_when_torch_flavor_never_lands(self):
+        # Imports pass (a CPU torch imports fine) but the flavor
+        # probe never passes, even after the forced reinstall: the
+        # install must fail loudly, never report itself done.
+        payload = self._toolkit_payload()
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def runner(cmd, check=False):
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            if '-c' in cmd and tr.TORCH_FLAVOR_CHECK in cmd:
+                return SimpleNamespace(returncode=1)
+            return SimpleNamespace(returncode=0)
+        with self.assertRaisesRegex(ValueError, 'not the pinned CUDA build'):
+            tr.install_toolkit(self.root, opener=opener, runner=runner)
+
+    def test_already_installed_repairs_a_cpu_flavored_venv(self):
+        # The stamp matches, but the venv's torch lost its flavor
+        # (or never had it): already-installed must not pass over
+        # it -- it repairs in place, with no re-download.
+        payload = self._toolkit_payload()
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def healthy(cmd, check=False):
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            return SimpleNamespace(returncode=0)
+        first = tr.install_toolkit(self.root, opener=opener, runner=healthy)
+        self.assertEqual(first['state'], 'installed')
+        state = {'cuda': False}; calls = []; downloads = []
+        def opener2(url, timeout=None): downloads.append(url); return io.BytesIO(payload)
+        def runner(cmd, check=False):
+            calls.append(cmd)
+            if 'pip' in cmd and '--force-reinstall' in cmd: state['cuda'] = True
+            if '-c' in cmd and tr.TORCH_FLAVOR_CHECK in cmd:
+                return SimpleNamespace(returncode=0 if state['cuda'] else 1)
+            return SimpleNamespace(returncode=0)
+        second = tr.install_toolkit(self.root, opener=opener2, runner=runner)
+        self.assertEqual(second['state'], 'already-installed')
+        self.assertEqual(downloads, [])
+        forced = [c for c in calls if 'pip' in c and '--force-reinstall' in c]
+        self.assertEqual(len(forced), 1)
+
+    def test_already_installed_with_cuda_flavor_runs_no_pip(self):
+        # Present + right flavor is genuinely satisfied: the
+        # already-installed path runs no pip at all.
+        payload = self._toolkit_payload()
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def healthy(cmd, check=False):
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            return SimpleNamespace(returncode=0)
+        tr.install_toolkit(self.root, opener=opener, runner=healthy)
+        calls = []
+        def recording(cmd, check=False):
+            calls.append(cmd); return SimpleNamespace(returncode=0)
+        second = tr.install_toolkit(self.root, opener=opener, runner=recording)
+        self.assertEqual(second['state'], 'already-installed')
+        self.assertEqual([c for c in calls if 'pip' in c], [])
+
     def test_promote_copies_with_sha_and_refuses_clobber(self):
         job = self.root.parent / 'proj' / 'lora-training' / 'job1' / 'output'
         job.mkdir(parents=True); ck = job / 'ckpt_000000500.safetensors'; ck.write_bytes(b'weights')
@@ -449,6 +536,63 @@ config:
         self.assertGreater(report['sec_per_step'], 0)
         self.assertTrue((folder / 'config.yaml').is_file())
         self.assertIn('steps: 20', (folder / 'config.yaml').read_text(encoding='utf-8'))
+        self.wait_drained(service)
+
+    def test_finish_waits_for_reader_to_drain_final_progress(self):
+        # Regression (PR #78 push leg, run 51732946880): a completed
+        # 20-step smoke finalized with training.step 10. The watcher
+        # saw the trainer exit and _finish read job['step'] while the
+        # reader thread had not yet drained the pipe's final line --
+        # the terminal record settled from a stale read (the sibling
+        # reconcile test never caught it: its checkpoint metadata
+        # supplies step 20 even when the log parse lags). The gate
+        # below forces the interleaving deterministically: the reader
+        # cannot parse the second progress line until the gate opens,
+        # so a service that finalizes early writes its terminal
+        # record (step 10) while the gate is held, and a settled
+        # service cannot complete at all until the drain finishes.
+        gate = threading.Event()
+        real_parse = tr.parse_progress
+        calls = []
+        def gated_parse(line, expected_total=None):
+            calls.append(line)
+            if len(calls) > 1: gate.wait(30)
+            return real_parse(line, expected_total)
+        folder = self.root.parent / 'ws' / 'jobdrain'; folder.mkdir(parents=True)
+        job_file = folder / 'job.json'
+        service = self.fake_service("print('step 10/20', flush=True); print('step 20/20', flush=True)")
+        terminal = None
+        with mock.patch.object(tr, 'parse_progress', gated_parse):
+            try:
+                service.start(dict(id='9' * 32, workspace='free-work'), dict(dataset='nyxie', smoke=True), job_file)
+                # Condition: the reader consumed the first line (step
+                # 10 is on the record) and is parked in the gated
+                # second parse; the trainer itself has already exited.
+                deadline = time.time() + 30
+                row = None
+                while time.time() < deadline:
+                    try: row = json.loads(Path(job_file).read_text(encoding='utf-8'))
+                    except (OSError, ValueError): row = None
+                    if row and row.get('training', {}).get('step') == 10: break
+                    time.sleep(0.05)
+                self.assertIsNotNone(row)
+                self.assertEqual(row['training']['step'], 10)
+                # Observation window, not synchronization: the
+                # watcher's poll cadence is 2s, so a service that
+                # finalizes on exit writes its terminal record well
+                # inside 10s. A settled service writes nothing here.
+                deadline = time.time() + 10
+                while time.time() < deadline and terminal is None:
+                    try: row = json.loads(Path(job_file).read_text(encoding='utf-8'))
+                    except (OSError, ValueError): row = None
+                    if row and row['status'] in ('completed', 'failed', 'cancelled'): terminal = row
+                    else: time.sleep(0.05)
+            finally:
+                gate.set()
+            done = terminal or self.wait_status(job_file, {'completed'})
+        self.assertEqual(done['status'], 'completed')
+        self.assertEqual(done['training']['step'], 20)
+        self.assertEqual(done['training_report']['steps_done'], 20)
         self.wait_drained(service)
 
     def test_smoke_report_reconciles_with_checkpoint_metadata(self):

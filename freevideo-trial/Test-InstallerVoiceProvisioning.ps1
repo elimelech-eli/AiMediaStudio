@@ -106,6 +106,108 @@ try {
         Assert-True ($text -match "Add-Degraded 'Model catalog verification'") 'catalog check failure degrades loudly by name'
         Assert-True ($text -match 'pip install voice CUDA torch stack') 'installer installs the voice CUDA torch stack as its own step'
         
+        # --- Functional stack satisfaction (Debts PR) ------------------
+        # Install-VoiceTorchStack judges the pinned stack by the
+        # FUNCTIONAL check, not pip's version satisfaction. The
+        # fake interpreter below is stateful (flag files in a state
+        # dir passed via $env:FAKEVOICE_STATE):
+        #   torch-present  -> "import torch" exits 0
+        #   cuda-ok        -> the CUDA probe exits 0
+        #   pip-lands-cuda -> a plain pip install lands the CUDA build
+        #   pip-broken     -> no pip install ever lands CUDA
+        # A pip call is logged to pip.log; only --force-reinstall
+        # changes the flavor -- exactly the live defect's shape.
+        function Invoke-External([string]$File, [string[]]$Arguments, [string]$What) {
+            # Test double for the installer's runner (not extracted
+            # by this harness): same contract -- run it, return the
+            # exit code -- plus a record of every call.
+            $script:ExternalCalls += ,@($File, $Arguments, $What)
+            & $File @Arguments | Out-Null
+            $code = $LASTEXITCODE
+            if ($null -eq $code) { $code = 0 }
+            return $code
+        }
+        $fakeDir = Join-Path $tmp 'fake-runtime'
+        New-Item -ItemType Directory -Path (Join-Path $fakeDir 'voice\.venv\Scripts') -Force | Out-Null
+        $fakePython = Join-Path $fakeDir 'voice\.venv\Scripts\python.cmd'
+        $fakeLines = @(
+            '@echo off',
+            'set "ST=%FAKEVOICE_STATE%"',
+            'echo %* | findstr /C:"torch.cuda.is_available" >nul',
+            'if %errorlevel%==0 goto cuda',
+            'echo %* | findstr /C:"pip" >nul',
+            'if %errorlevel%==0 goto pip',
+            'if exist "%ST%\torch-present" exit /b 0',
+            'exit /b 1',
+            ':cuda',
+            'if exist "%ST%\cuda-ok" exit /b 0',
+            'exit /b 1',
+            ':pip',
+            'echo %* >> "%ST%\pip.log"',
+            'echo %* | findstr /C:"--force-reinstall" >nul',
+            'if %errorlevel%==0 goto forced',
+            'if exist "%ST%\pip-lands-cuda" copy /y nul "%ST%\cuda-ok" >nul',
+            'copy /y nul "%ST%\torch-present" >nul',
+            'exit /b 0',
+            ':forced',
+            'if exist "%ST%\pip-broken" exit /b 0',
+            'copy /y nul "%ST%\torch-present" >nul',
+            'copy /y nul "%ST%\cuda-ok" >nul',
+            'exit /b 0'
+        )
+        [IO.File]::WriteAllText($fakePython, ($fakeLines -join "`r`n") + "`r`n")
+        function Reset-FakeVoice([string]$Scenario) {
+            $state = Join-Path $tmp "fake-state-$Scenario"
+            New-Item -ItemType Directory -Path $state -Force | Out-Null
+            $env:FAKEVOICE_STATE = $state
+            $script:ExternalCalls = @()
+            return $state
+        }
+        function Set-FakeFlag([string]$State, [string]$Name) {
+            [IO.File]::WriteAllText((Join-Path $State $Name), '')
+        }
+
+        # Absent torch -> plain install (nothing present to force
+        # over); the install lands CUDA and the helper passes.
+        $state = Reset-FakeVoice 'absent'
+        Set-FakeFlag $state 'pip-lands-cuda'
+        Assert-True (Install-VoiceTorchStack $fakePython $true) 'absent torch: stack install passes when pip lands the CUDA build'
+        $pipLog = Get-Content -LiteralPath (Join-Path $state 'pip.log') -Raw
+        Assert-False ($pipLog -match 'force-reinstall') 'absent torch: no force-reinstall is used'
+
+        # Correct flavor already -> functionally satisfied: the
+        # helper returns true without running pip at all.
+        $state = Reset-FakeVoice 'ready'
+        Set-FakeFlag $state 'torch-present'
+        Set-FakeFlag $state 'cuda-ok'
+        Assert-True (Install-VoiceTorchStack $fakePython $true) 'CUDA-ready torch: stack reads as satisfied'
+        Assert-Equal $script:ExternalCalls.Count 0 'CUDA-ready torch: pip never runs'
+
+        # Wrong flavor present (the PR #62 incident): a plain
+        # install would no-op on the version pin, so the helper
+        # must force the reinstall, after which the probe passes.
+        $state = Reset-FakeVoice 'wrong-flavor'
+        Set-FakeFlag $state 'torch-present'
+        Assert-True (Install-VoiceTorchStack $fakePython $true) 'CPU-flavored torch: forced reinstall repairs the flavor'
+        $pipLog = Get-Content -LiteralPath (Join-Path $state 'pip.log') -Raw
+        Assert-True ($pipLog -match 'force-reinstall') 'CPU-flavored torch: pip ran with --force-reinstall'
+
+        # Unfixable: pip "succeeds" but the flavor never lands --
+        # the helper must return $false (the caller's loud degraded
+        # path), never a silent satisfaction.
+        $state = Reset-FakeVoice 'unfixable'
+        Set-FakeFlag $state 'torch-present'
+        Set-FakeFlag $state 'pip-broken'
+        Assert-False (Install-VoiceTorchStack $fakePython $true) 'unfixable flavor: helper fails instead of passing silently'
+        $pipLog = Get-Content -LiteralPath (Join-Path $state 'pip.log') -Raw
+        Assert-True ($pipLog -match 'force-reinstall') 'unfixable flavor: the forced reinstall was attempted'
+
+        # Wiring: the voice section routes its stack step through
+        # the helper, and the degraded remedy is a working repair.
+        Assert-True ($text -match 'Install-VoiceTorchStack \$voicePython') 'voice section installs its torch stack via Install-VoiceTorchStack'
+        Assert-True ($text -match 'pip install --force-reinstall --index-url') 'voice degraded remedy quotes the force-reinstall command'
+        Remove-Item Env:FAKEVOICE_STATE -ErrorAction SilentlyContinue
+
         Write-Host "PASS: $script:Passed assertions"
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
