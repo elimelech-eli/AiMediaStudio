@@ -948,6 +948,66 @@ class WanAdapterTests(unittest.TestCase):
         self.assertEqual(residency.resident, WAN_ID)
 
 
+class WanFrameModeTests(unittest.TestCase):
+    """PR #87: the frame-mode contract. Job 5aab6af0's keeper
+    frame is an RGBA PNG; generate_segment forwarded it
+    unchanged, the vendored Wan VideoProcessor never converts
+    to RGB (do_convert_rgb defaults False), and the VAE's
+    patchify quadrupled its 4 channels to 16 against a conv_in
+    built for patchified RGB (12). The adapter -- not the
+    caller -- owns the normalization: any non-RGB PIL frame is
+    RGB by the time it reaches the pipe, and an RGB frame is
+    the identical object (no gratuitous copy). On the pre-#87
+    code the RGBA tests below fail by assertion: the pipe
+    receives the frame still wearing its alpha channel."""
+
+    def make_resident(self, pipeline_class=None):
+        adapter = WanAdapter()
+        adapter.pipe = WanCapturePipe()
+        adapter.loaded = WAN_ID
+        adapter.pipeline_class = pipeline_class
+        return adapter
+
+    def test_rgba_frame_is_rgb_at_the_pipe_seam(self):
+        from PIL import Image
+        adapter = self.make_resident()
+        frame = Image.new('RGBA', (8, 8), (10, 20, 30, 128))
+        adapter.generate_segment('continue the motion', image=frame)
+        forwarded = adapter.pipe.kwargs['image']
+        self.assertEqual(forwarded.mode, 'RGB')
+        # The conversion produces a new image; the caller's
+        # original is not mutated behind its back.
+        self.assertIsNot(forwarded, frame)
+        self.assertEqual(frame.mode, 'RGBA')
+
+    def test_rgba_frame_converts_on_the_ti2v_class_too(self):
+        # The production seam: the resident class is the TI2V
+        # pipeline (PR #85's load decision), and the frame job
+        # 5aab6af0 carried died behind exactly this class.
+        from PIL import Image
+        adapter = self.make_resident('WanImageToVideoPipeline')
+        frame = Image.new('RGBA', (8, 8), (10, 20, 30, 255))
+        adapter.generate_segment('continue the motion', image=frame)
+        self.assertEqual(adapter.pipe.kwargs['image'].mode, 'RGB')
+
+    def test_other_modes_normalize_too(self):
+        # The contract is any-mode -> RGB, not an RGBA special
+        # case: a palette frame off a chained segment's export
+        # is covered by the same seam.
+        from PIL import Image
+        adapter = self.make_resident()
+        frame = Image.new('P', (8, 8))
+        adapter.generate_segment('continue the motion', image=frame)
+        self.assertEqual(adapter.pipe.kwargs['image'].mode, 'RGB')
+
+    def test_rgb_frame_is_the_identical_object_at_the_pipe(self):
+        from PIL import Image
+        adapter = self.make_resident()
+        frame = Image.new('RGB', (8, 8), (10, 20, 30))
+        adapter.generate_segment('continue the motion', image=frame)
+        self.assertIs(adapter.pipe.kwargs['image'], frame)
+
+
 # --- Wan import surface (PR #72) ---
 # The PR #59 adapter imported UMT5EncoderModel from diffusers. The
 # class is a TRANSFORMERS export; diffusers has never carried it --
@@ -1350,6 +1410,115 @@ class WanPipelineClassTests(unittest.TestCase):
         adapter, sink, modules = self.load_adapter(None)
         self.assertEqual(adapter.pipeline_class, 'WanPipeline')
         self.assertEqual(sink['pipeline_class'], 'WanPipeline')
+
+
+class WanFrameChannelContractTests(unittest.TestCase):
+    """PR #87: the channel agreement job 5aab6af0 died for lack
+    of, held as a construction test. The checkpoint's own
+    configs (recorded in wan_pinned_api.json's
+    frame_channel_contract from the installed folder) declare
+    the VAE's conv_in at in_channels=12 -- patchified RGB,
+    3 channels x patch_size^2 -- and the latent width three
+    ways in agreement (vae z_dim == transformer in_channels
+    == len(latents_mean) == 48). The vendored VideoProcessor
+    never converts a frame, so the frame's mode decides the
+    condition's channels: RGB satisfies the agreement, RGBA
+    breaks it by exactly the alpha channel (4 x 4 = 16 != 12).
+
+    WHAT EACH LEG PROVES, stated exactly:
+    - The fixture legs (always on, pure stdlib reads): the
+      recorded config values still satisfy -- and the recorded
+      RGBA value still violates -- the agreement above. A
+      future checkpoint whose configs drift from this record
+      fails here until the record is re-read from the real
+      folder.
+    - The adapter leg (always on; PIL per the suite's existing
+      posture): the frame generate_segment actually forwards
+      for an RGBA input carries the channel count the
+      agreement requires -- the fixture is tied to the code's
+      real output, not just to itself.
+    - The processor leg (posture-limited): where the pinned
+      stack is importable, the REAL VideoProcessor's own
+      do_convert_rgb default is False and an RGBA frame keeps
+      4 channels through its preprocess while an RGB frame
+      keeps 3 -- the premise the adapter's normalization rests
+      on, proven against the library instead of the record.
+      Where diffusers/torch are absent (the bare CI
+      interpreter, this VM) the leg SKIPS: absence there is
+      the runner's posture, not the defect. Its first real
+      run is the provisioned unified env (the deploy canary's
+      surface), the same honest limit PRs #85/#86 recorded.
+    """
+
+    def contract(self):
+        return WAN_PINNED_API['frame_channel_contract']
+
+    def test_fixture_configs_agree_on_the_latent_width(self):
+        contract = self.contract()
+        vae = contract['vae_config']
+        self.assertEqual(vae['z_dim'],
+                         contract['transformer_config']
+                         ['in_channels'])
+        self.assertEqual(vae['z_dim'], vae['latents_mean_len'])
+
+    def test_fixture_rgb_satisfies_and_rgba_breaks_the_agreement(self):
+        contract = self.contract()
+        vae = contract['vae_config']
+        patch_area = vae['patch_size'] ** 2
+        channels = contract['frame_channels']
+        self.assertEqual(channels['RGB'] * patch_area,
+                         vae['in_channels'])
+        # The 5aab6af0 death, as arithmetic: the alpha channel
+        # is the whole defect, and it is exactly one channel
+        # too many before the patchify multiplies it by four.
+        self.assertEqual(channels['RGBA'] * patch_area, 16)
+        self.assertNotEqual(channels['RGBA'] * patch_area,
+                            vae['in_channels'])
+        # The premise: nobody downstream converts, so the
+        # adapter's seam is the only place the mode can change.
+        self.assertIs(contract['video_processor']
+                      ['do_convert_rgb_default'], False)
+
+    def test_adapter_forwarded_frame_satisfies_the_agreement(self):
+        from PIL import Image
+        contract = self.contract()
+        vae = contract['vae_config']
+        adapter = WanAdapter()
+        adapter.pipe = WanCapturePipe()
+        adapter.loaded = WAN_ID
+        adapter.generate_segment(
+            'continue the motion',
+            image=Image.new('RGBA', (8, 8), (10, 20, 30, 128)))
+        forwarded = adapter.pipe.kwargs['image']
+        self.assertEqual(forwarded.mode, 'RGB')
+        self.assertEqual(len(forwarded.getbands()),
+                         contract['frame_channels']['RGB'])
+        self.assertEqual(len(forwarded.getbands())
+                         * vae['patch_size'] ** 2,
+                         vae['in_channels'])
+
+    def test_real_video_processor_never_converts_where_importable(self):
+        import importlib.util
+        if importlib.util.find_spec('diffusers') is None \
+                or importlib.util.find_spec('torch') is None:
+            self.skipTest(
+                'diffusers/torch are not importable in this '
+                'posture (bare CI interpreter / this VM): the '
+                'fixture and adapter legs above are the '
+                'always-on proof here; this leg runs for real '
+                'in the provisioned unified env')
+        from PIL import Image
+        from diffusers.video_processor import VideoProcessor
+        processor = VideoProcessor()
+        self.assertIs(processor.do_convert_rgb, False)
+        rgba = processor.preprocess(
+            [Image.new('RGBA', (32, 32), (10, 20, 30, 128))])
+        self.assertEqual(rgba.shape[1],
+                         self.contract()['frame_channels']['RGBA'])
+        rgb = processor.preprocess(
+            [Image.new('RGB', (32, 32), (10, 20, 30))])
+        self.assertEqual(rgb.shape[1],
+                         self.contract()['frame_channels']['RGB'])
 
 
 class WanCallSurfaceTests(unittest.TestCase):

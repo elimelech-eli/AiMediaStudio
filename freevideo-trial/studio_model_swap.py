@@ -1831,6 +1831,19 @@ class WanAdapter:
         TypeError from inside the pipe. Frame counts must
         satisfy the Wan VAE's temporal rule (4n+1); anything else
         is a stated failure here, not a surprise inside the pipe.
+
+        Frame-mode contract (PR #87): the adapter accepts a
+        frame in ANY PIL mode and always hands the pipeline an
+        RGB frame. The conversion is the adapter's own, at this
+        seam, so every caller is covered -- the Studio's Wan
+        branch today, chained-segment anchor frames tomorrow;
+        callers keep their own opens and never pre-convert. The
+        Wan VAE is built for patchified RGB and the vendored
+        video processor never converts modes (see the seam
+        comment below), so an unconverted alpha channel is a
+        generation-time death inside the VAE, not a choice the
+        caller gets to make.
+
         Returns the frame list; write_segment() puts them on disk
         as the workflow's video.mp4.
         """
@@ -1869,6 +1882,28 @@ class WanAdapter:
                 'no image parameter; a job carrying a first frame '
                 'names the TI2V entry, whose resident pipeline is '
                 'WanImageToVideoPipeline')
+        # Frame-mode normalization (PR #87; the frame contract in
+        # the docstring above): any non-RGB PIL frame is converted
+        # to RGB HERE, after the class/frame refusals (a frame
+        # offered to the text-to-video class still refuses by
+        # name, unconverted) and before the pipeline kwargs are
+        # built. The vendored Wan VideoProcessor never converts:
+        # it has no __init__ override and its do_convert_rgb
+        # defaults False, so a frame's own channels are exactly
+        # what prepare_latents hands the VAE as the video
+        # condition. Job 5aab6af0's keeper frame is an RGBA PNG
+        # (alpha 237-255): its 4 channels patchify (patch_size 2)
+        # to 16, and AutoencoderKLWan's conv_in -- built
+        # faithfully from the checkpoint's own vae/config.json,
+        # in_channels 12 = patchified RGB (3 x 2 x 2) -- refused
+        # them. The checkpoint is innocent; the frame wore a
+        # fourth channel. An RGB frame passes through as the
+        # identical object (no copy, no conversion), and a
+        # non-PIL frame (no .mode -- the historical forward-what-
+        # you-are-given seam) is untouched.
+        if image is not None and getattr(image, 'mode', None) \
+                not in (None, 'RGB'):
+            image = image.convert('RGB')
         kwargs = dict(prompt=prompt,
                       negative_prompt=negative_prompt or None,
                       height=int(opts['height']),
