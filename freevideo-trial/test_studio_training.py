@@ -1,6 +1,7 @@
 """LoRA training integration: recipe, datasets, installer, runner, promote."""
-import io, json, struct, subprocess, sys, tempfile, time, unittest, zipfile
+import io, json, struct, subprocess, sys, tempfile, threading, time, unittest, zipfile
 import importlib.util, types
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -535,6 +536,63 @@ config:
         self.assertGreater(report['sec_per_step'], 0)
         self.assertTrue((folder / 'config.yaml').is_file())
         self.assertIn('steps: 20', (folder / 'config.yaml').read_text(encoding='utf-8'))
+        self.wait_drained(service)
+
+    def test_finish_waits_for_reader_to_drain_final_progress(self):
+        # Regression (PR #78 push leg, run 51732946880): a completed
+        # 20-step smoke finalized with training.step 10. The watcher
+        # saw the trainer exit and _finish read job['step'] while the
+        # reader thread had not yet drained the pipe's final line --
+        # the terminal record settled from a stale read (the sibling
+        # reconcile test never caught it: its checkpoint metadata
+        # supplies step 20 even when the log parse lags). The gate
+        # below forces the interleaving deterministically: the reader
+        # cannot parse the second progress line until the gate opens,
+        # so a service that finalizes early writes its terminal
+        # record (step 10) while the gate is held, and a settled
+        # service cannot complete at all until the drain finishes.
+        gate = threading.Event()
+        real_parse = tr.parse_progress
+        calls = []
+        def gated_parse(line, expected_total=None):
+            calls.append(line)
+            if len(calls) > 1: gate.wait(30)
+            return real_parse(line, expected_total)
+        folder = self.root.parent / 'ws' / 'jobdrain'; folder.mkdir(parents=True)
+        job_file = folder / 'job.json'
+        service = self.fake_service("print('step 10/20', flush=True); print('step 20/20', flush=True)")
+        terminal = None
+        with mock.patch.object(tr, 'parse_progress', gated_parse):
+            try:
+                service.start(dict(id='9' * 32, workspace='free-work'), dict(dataset='nyxie', smoke=True), job_file)
+                # Condition: the reader consumed the first line (step
+                # 10 is on the record) and is parked in the gated
+                # second parse; the trainer itself has already exited.
+                deadline = time.time() + 30
+                row = None
+                while time.time() < deadline:
+                    try: row = json.loads(Path(job_file).read_text(encoding='utf-8'))
+                    except (OSError, ValueError): row = None
+                    if row and row.get('training', {}).get('step') == 10: break
+                    time.sleep(0.05)
+                self.assertIsNotNone(row)
+                self.assertEqual(row['training']['step'], 10)
+                # Observation window, not synchronization: the
+                # watcher's poll cadence is 2s, so a service that
+                # finalizes on exit writes its terminal record well
+                # inside 10s. A settled service writes nothing here.
+                deadline = time.time() + 10
+                while time.time() < deadline and terminal is None:
+                    try: row = json.loads(Path(job_file).read_text(encoding='utf-8'))
+                    except (OSError, ValueError): row = None
+                    if row and row['status'] in ('completed', 'failed', 'cancelled'): terminal = row
+                    else: time.sleep(0.05)
+            finally:
+                gate.set()
+            done = terminal or self.wait_status(job_file, {'completed'})
+        self.assertEqual(done['status'], 'completed')
+        self.assertEqual(done['training']['step'], 20)
+        self.assertEqual(done['training_report']['steps_done'], 20)
         self.wait_drained(service)
 
     def test_smoke_report_reconciles_with_checkpoint_metadata(self):

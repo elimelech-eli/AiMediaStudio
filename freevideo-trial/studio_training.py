@@ -40,6 +40,10 @@ except ImportError:  # unit tests load this module standalone
 
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp'}
 SMOKE_STEPS = 20
+# _finish joins the reader thread before it reports (see there): the
+# bound past which a still-draining reader (e.g. a trainer descendant
+# holding the output pipe open) stops blocking the terminal record.
+READER_DRAIN_SECONDS = 60
 # Recipe defaults: the proven Nyxie config (config/nyxie-ai-toolkit.yaml).
 DEFAULTS = dict(trigger='nyxieprime', rank=32, lr=1e-4, batch=1, steps=1500,
                 save_every=250, sample_every=250, buckets=[512, 768],
@@ -734,7 +738,8 @@ class TrainingService:
                    suspended=False, cancelled=False, step_marks=[])
         with self.lock: self.jobs[row['id']] = job
         self._write(job)
-        threading.Thread(target=self._reader, args=(job, log_file), daemon=True).start()
+        job['reader'] = threading.Thread(target=self._reader, args=(job, log_file), daemon=True)
+        job['reader'].start()
         threading.Thread(target=self._watcher, args=(job,), daemon=True).start()
         return job['row']
 
@@ -796,6 +801,25 @@ class TrainingService:
         self._finish(job)
 
     def _finish(self, job):
+        # Settle before reporting: the watcher saw the process exit,
+        # but the reader thread may not have drained the pipe yet --
+        # the final progress lines can still be in flight, and the
+        # log's tail with them. The terminal record and the smoke
+        # report below read job['step'] and trainer.log, so they are
+        # only truthful once the reader has reached EOF; join it
+        # first. Bounded: a trainer descendant holding the pipe open
+        # must not hang the finish forever -- past the bound the
+        # report proceeds as it did before, with the lag logged
+        # rather than silent. (PR #78 push leg, run 51732946880: a
+        # completed 20-step smoke finalized at step 10 because the
+        # watcher won this race on a loaded runner.)
+        reader = job.get('reader')
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(READER_DRAIN_SECONDS)
+            if reader.is_alive():
+                self.log('warning', 'training',
+                         'Trainer output still draining %ds after exit; final report may lag the last progress line'
+                         % READER_DRAIN_SECONDS, job=job['row']['id'])
         code = job['proc'].returncode
         log_text = ''
         try: log_text = (job['folder'] / 'trainer.log').read_text(encoding='utf-8', errors='replace')[-20000:]
