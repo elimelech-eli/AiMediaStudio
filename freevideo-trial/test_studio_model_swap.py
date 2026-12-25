@@ -1030,6 +1030,7 @@ class WanImportSurfaceTests(unittest.TestCase):
         # job at 2 AM -- is where that surfaces.
         pairs = wan_adapter_imports()
         for expected in (('diffusers', 'WanPipeline'),
+                         ('diffusers', 'WanImageToVideoPipeline'),
                          ('diffusers', 'WanTransformer3DModel'),
                          ('diffusers', 'AutoencoderKLWan'),
                          ('diffusers.utils', 'export_to_video'),
@@ -1062,12 +1063,89 @@ class WanImportSurfaceTests(unittest.TestCase):
                       % WAN_PINNED_API['pins']['diffusers'], portable)
 
 
+# --- Signature-faithful fake Wan pipelines (PR #85) ---
+# Module-level and named exactly as the pinned classes, so a
+# wrong-kwarg call dies with the pinned stack's own TypeError
+# wording ("WanPipeline.__call__() got an unexpected keyword
+# argument 'image'" -- the e86fd040 live error, verbatim). Their
+# __call__ parameter lists are copied from the pinned diffusers
+# v0.40.0 sources and held against wan_pinned_api.json's
+# call_surface record by WanCallSurfaceTests: drift in either the
+# fakes or the fixture fails the suite until the pinned source
+# has been re-read.
+
+class _FakeWanPipeBase:
+    sink = None
+
+    def __init__(self, path, **kwargs):
+        self.load_call = (path, kwargs)
+        self.text_encoder = kwargs['text_encoder']
+        self.transformer = kwargs['transformer']
+        self.vae = kwargs['vae']
+        self.offloaded = False
+        self.kwargs = None
+
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        pipe = cls(path, **kwargs)
+        if cls.sink is not None:
+            cls.sink['pipeline'] = pipe
+            cls.sink['pipeline_class'] = cls.__name__
+        return pipe
+
+    def enable_model_cpu_offload(self):
+        self.offloaded = True
+
+    def _record(self, recorded):
+        self.kwargs = recorded
+        return SimpleNamespace(frames=[['frame0', 'frame1']])
+
+
+class WanPipeline(_FakeWanPipeBase):
+    """The pinned text-to-video class's __call__ surface
+    (pipeline_wan.py line 714): NO image parameter."""
+
+    def __call__(self, prompt=None, negative_prompt=None,
+                 height=480, width=832, num_frames=81,
+                 num_inference_steps=50, guidance_scale=5.0,
+                 guidance_scale_2=None, num_videos_per_prompt=1,
+                 generator=None, latents=None, prompt_embeds=None,
+                 negative_prompt_embeds=None, output_type='np',
+                 return_dict=True, attention_kwargs=None,
+                 callback_on_step_end=None,
+                 callback_on_step_end_tensor_inputs=['latents'],
+                 max_sequence_length=512):
+        return self._record(
+            {k: v for k, v in locals().items() if k != 'self'})
+
+
+class WanImageToVideoPipeline(_FakeWanPipeBase):
+    """The pinned image-to-video class's __call__ surface
+    (pipeline_wan_i2v.py line 951): image is a REQUIRED first
+    parameter (PipelineImageInput; the real class preprocesses
+    the PIL image itself via its video_processor)."""
+
+    def __call__(self, image, prompt=None, negative_prompt=None,
+                 height=480, width=832, num_frames=81,
+                 num_inference_steps=50, guidance_scale=5.0,
+                 guidance_scale_2=None, num_videos_per_prompt=1,
+                 generator=None, latents=None, prompt_embeds=None,
+                 negative_prompt_embeds=None, image_embeds=None,
+                 last_image=None, output_type='np', return_dict=True,
+                 attention_kwargs=None, callback_on_step_end=None,
+                 callback_on_step_end_tensor_inputs=['latents'],
+                 max_sequence_length=512):
+        return self._record(
+            {k: v for k, v in locals().items() if k != 'self'})
+
+
 def fake_wan_stack():
     """sys.modules stand-ins mirroring the recorded pinned surface:
     the Wan classes + export_to_video in fake diffusers, the text
     encoder class in fake transformers ONLY. Returns (modules,
     sink); sink records every built component by role."""
     sink = {}
+    _FakeWanPipeBase.sink = sink
 
     class Component:
         def __init__(self, label):
@@ -1097,33 +1175,25 @@ def fake_wan_stack():
                 return comp
         return C
 
-    class FakePipe:
-        def __init__(self, path, **kwargs):
-            self.load_call = (path, kwargs)
-            self.text_encoder = kwargs['text_encoder']
-            self.transformer = kwargs['transformer']
-            self.vae = kwargs['vae']
-            self.offloaded = False
+    class FakeGenerator:
+        def __init__(self, device=None):
+            self.device = device
+            self.seed = None
 
-        def enable_model_cpu_offload(self):
-            self.offloaded = True
-
-    class WanPipeline:
-        @classmethod
-        def from_pretrained(cls, path, **kwargs):
-            pipe = FakePipe(path, **kwargs)
-            sink['pipeline'] = pipe
-            return pipe
+        def manual_seed(self, seed):
+            self.seed = seed
+            return self
 
     torch = SimpleNamespace(
         bfloat16='bf16', float32='f32', float8_e4m3fn='fp8-e4m3',
-        Generator=object,
+        Generator=FakeGenerator,
         cuda=SimpleNamespace(is_available=lambda: False,
                              empty_cache=lambda: None))
     diffusers = SimpleNamespace(
         AutoencoderKLWan=component_class('vae'),
         WanTransformer3DModel=component_class('transformer'),
-        WanPipeline=WanPipeline)
+        WanPipeline=WanPipeline,
+        WanImageToVideoPipeline=WanImageToVideoPipeline)
     transformers = SimpleNamespace(
         UMT5EncoderModel=component_class('text_encoder'))
     modules = {'torch': torch, 'diffusers': diffusers,
@@ -1176,6 +1246,167 @@ class WanLoadStackTests(unittest.TestCase):
                                             'Wan stack unavailable'):
                     adapter.load(WAN_ID, {'paths': [tmp],
                                           'loader': {}})
+
+
+class WanPipelineClassTests(unittest.TestCase):
+    """PR #85: the pipeline class is the checkpoint's own
+    declaration (model_index.json's expand_timesteps), and
+    generate_segment's call conforms to the loaded class's real
+    signature. The TI2V tests are the e86fd040 regression: on the
+    pre-#85 code load() built the text-to-video class for a TI2V
+    folder, so the segment call below dies with the verbatim live
+    TypeError -- WanPipeline.__call__() got an unexpected keyword
+    argument 'image' -- against these signature-faithful fakes."""
+
+    # The installed TI2V-5B folder's model_index.json, as read on
+    # Eli's PC (2026-12-25): _class_name names the text-to-video
+    # class; expand_timesteps is the TI2V declaration.
+    TI2V_INDEX = {'_class_name': 'WanPipeline',
+                  '_diffusers_version': '0.35.0.dev0',
+                  'boundary_ratio': None, 'expand_timesteps': True,
+                  'scheduler': ['diffusers', 'UniPCMultistepScheduler'],
+                  'text_encoder': ['transformers', 'UMT5EncoderModel'],
+                  'tokenizer': ['transformers', 'T5TokenizerFast'],
+                  'transformer': ['diffusers', 'WanTransformer3DModel'],
+                  'transformer_2': [None, None],
+                  'vae': ['diffusers', 'AutoencoderKLWan']}
+
+    def load_adapter(self, index):
+        import sys
+        from unittest import mock
+        modules, sink = fake_wan_stack()
+        adapter = WanAdapter()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        if index is not None:
+            (Path(tmp.name) / 'model_index.json').write_text(
+                json.dumps(index), encoding='utf-8')
+        with mock.patch.dict(sys.modules, modules):
+            adapter.load(WAN_ID, {'paths': [tmp.name], 'loader': {
+                'transformer_dtype': 'fp8-e4m3',
+                'text_encoders': 'cpu', 'vae_tiling': True,
+                'vae_slicing': True}})
+        return adapter, sink, modules
+
+    def test_ti2v_folder_loads_the_image_to_video_pipeline(self):
+        adapter, sink, modules = self.load_adapter(self.TI2V_INDEX)
+        self.assertEqual(adapter.pipeline_class,
+                         'WanImageToVideoPipeline')
+        self.assertEqual(sink['pipeline_class'],
+                         'WanImageToVideoPipeline')
+        self.assertTrue(adapter.ready(WAN_ID))
+        # The 8GB loader discipline is unchanged on the new class.
+        self.assertTrue(sink['pipeline'].offloaded)
+        self.assertEqual(sink['text_encoder'].to_calls, ['cpu'])
+        self.assertTrue(sink['vae'].tiling)
+        self.assertTrue(sink['vae'].slicing)
+
+    def test_ti2v_segment_forwards_the_frame_and_conforms(self):
+        # The incident regression itself: the exact call job
+        # e86fd040 made (prompt + PIL frame + seed through the
+        # segment envelope) completes against the loaded class.
+        import sys
+        from unittest import mock
+        adapter, sink, modules = self.load_adapter(self.TI2V_INDEX)
+        frame = object()  # the PIL stand-in; forwarded unchanged
+        with mock.patch.dict(sys.modules, modules):
+            frames = adapter.generate_segment('continue the motion',
+                                              image=frame,
+                                              seed=424242)
+        self.assertEqual(frames, ['frame0', 'frame1'])
+        kwargs = sink['pipeline'].kwargs
+        self.assertIs(kwargs['image'], frame)
+        self.assertEqual(kwargs['prompt'], 'continue the motion')
+        self.assertEqual(kwargs['num_frames'], 121)
+        self.assertEqual(kwargs['width'], 832)
+        self.assertEqual(kwargs['height'], 480)
+        self.assertEqual(kwargs['num_inference_steps'], 30)
+        self.assertEqual(kwargs['guidance_scale'], 5.0)
+        self.assertEqual(kwargs['generator'].seed, 424242)
+
+    def test_ti2v_segment_without_a_frame_fails_stated(self):
+        adapter, sink, modules = self.load_adapter(self.TI2V_INDEX)
+        with self.assertRaisesRegex(SwapError,
+                                    'requires a first frame'):
+            adapter.generate_segment('a woman dancing')
+        self.assertIsNone(sink['pipeline'].kwargs)
+
+    def test_text_only_folder_keeps_the_t2v_pipeline(self):
+        index = dict(self.TI2V_INDEX, expand_timesteps=False)
+        adapter, sink, modules = self.load_adapter(index)
+        self.assertEqual(adapter.pipeline_class, 'WanPipeline')
+        frames = adapter.generate_segment('a woman dancing')
+        self.assertEqual(frames, ['frame0', 'frame1'])
+        self.assertNotIn('image', sink['pipeline'].kwargs)
+
+    def test_frame_offered_to_a_t2v_pipeline_fails_stated(self):
+        index = dict(self.TI2V_INDEX, expand_timesteps=False)
+        adapter, sink, modules = self.load_adapter(index)
+        with self.assertRaisesRegex(SwapError, 'no image parameter'):
+            adapter.generate_segment('x', image=object())
+        self.assertIsNone(sink['pipeline'].kwargs)
+
+    def test_folder_without_an_index_keeps_the_t2v_pipeline(self):
+        adapter, sink, modules = self.load_adapter(None)
+        self.assertEqual(adapter.pipeline_class, 'WanPipeline')
+        self.assertEqual(sink['pipeline_class'], 'WanPipeline')
+
+
+class WanCallSurfaceTests(unittest.TestCase):
+    """The fixture's call_surface record, the fake pipelines'
+    signatures, and generate_segment's kwargs are three writings
+    of one fact; this suite holds them to each other, so the next
+    drift fails here instead of on a live job."""
+
+    def test_fixture_records_both_classes_and_the_frame(self):
+        surface = WAN_PINNED_API['call_surface']
+        t2v = surface['classes']['WanPipeline']
+        i2v = surface['classes']['WanImageToVideoPipeline']
+        self.assertIsNone(t2v['frame_parameter'])
+        self.assertNotIn('image', t2v['call_params'])
+        self.assertEqual(i2v['frame_parameter']['name'], 'image')
+        self.assertTrue(i2v['frame_parameter']['required'])
+        declaration = surface['model_declaration']
+        self.assertEqual(declaration['expand_timesteps'], True)
+        self.assertEqual(declaration['model_index_class_name'],
+                         'WanPipeline')
+        self.assertEqual(declaration['revision'],
+                         'b8fff7315c768468a5333511427288870b2e9635')
+
+    def test_fake_signatures_match_the_recorded_surface(self):
+        import inspect
+        surface = WAN_PINNED_API['call_surface']['classes']
+        for cls in (WanPipeline, WanImageToVideoPipeline):
+            params = [name for name in inspect.signature(
+                cls.__call__).parameters if name != 'self']
+            self.assertEqual(
+                params, surface[cls.__name__]['call_params'],
+                '%s fake signature drifted from the pinned record'
+                % cls.__name__)
+
+    def test_adapter_kwargs_fit_both_recorded_surfaces(self):
+        surface = WAN_PINNED_API['call_surface']
+        kwargs = set(surface['adapter_call_kwargs'])
+        i2v = set(surface['classes']['WanImageToVideoPipeline']
+                  ['call_params'])
+        t2v = set(surface['classes']['WanPipeline']['call_params'])
+        self.assertTrue(kwargs <= i2v)
+        # The frame is the ONLY adapter kwarg the text-to-video
+        # class cannot take -- the whole defect in one set.
+        self.assertEqual(kwargs - t2v, {'image'})
+
+    def test_the_fake_t2v_pipeline_dies_with_the_live_error(self):
+        # The regression's teeth: the fake WanPipeline must reject
+        # a frame with the pinned stack's verbatim TypeError, or
+        # the class tests above could pass against a fake that
+        # accepts anything.
+        pipe = WanPipeline('unused', text_encoder=None,
+                           transformer=None, vae=None)
+        with self.assertRaisesRegex(
+                TypeError,
+                r"WanPipeline\.__call__\(\) got an unexpected "
+                r"keyword argument 'image'"):
+            pipe(prompt='x', image=object())
 
 
 class WanResolvedEntryTests(unittest.TestCase):

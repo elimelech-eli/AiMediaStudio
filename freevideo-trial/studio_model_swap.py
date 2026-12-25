@@ -1672,6 +1672,25 @@ class WanAdapter:
     studio.finish) already consumes. The workflow's contract, the
     queue's priorities and the audit surfaces are untouched; this
     adapter only changes WHICH engine renders the segment.
+
+    Pipeline class (PR #85): the class is chosen at load from the
+    installed folder's OWN model_index.json -- and the field that
+    decides is expand_timesteps, NOT _class_name. The TI2V-5B
+    folder's index names _class_name 'WanPipeline', and PR #59
+    followed it: in the pinned diffusers 0.40.0 that class's
+    __call__ has NO frame parameter at all, so the first live TI2V
+    job (e86fd040, 2026-12-25) died in 3 seconds with "WanPipeline
+    .__call__() got an unexpected keyword argument 'image'". The
+    checkpoint's image-to-video surface in the pinned stack is
+    WanImageToVideoPipeline with expand_timesteps=True -- the flag
+    the same model_index.json declares -- built from the same
+    components, with image_encoder/image_processor None (the
+    folder ships neither, and the TI2V transformer's image_dim is
+    None, so no CLIP embeds are consumed). A folder without the
+    TI2V flag keeps WanPipeline: the text-to-video class stays the
+    route for text-only Wan entries, side by side. Both classes'
+    __call__ surfaces are pinned in wan_pinned_api.json
+    (call_surface) and walked by the test suite.
     """
 
     # The 8GB segment envelope: 832x480 at 24fps, 121 frames is
@@ -1686,6 +1705,7 @@ class WanAdapter:
     def __init__(self):
         self.pipe = None
         self.loaded = None
+        self.pipeline_class = None
         self.loader_options = {}
 
     def _model_path(self, entry):
@@ -1705,7 +1725,8 @@ class WanAdapter:
             raise SwapError('Wan 2.2 model path is missing: %s' % path)
         try:
             import torch
-            from diffusers import (AutoencoderKLWan, WanPipeline,
+            from diffusers import (AutoencoderKLWan,
+                                   WanImageToVideoPipeline, WanPipeline,
                                    WanTransformer3DModel)
             # UMT5EncoderModel is a transformers class -- diffusers
             # has never exported it (its own Wan pipeline imports it
@@ -1717,6 +1738,25 @@ class WanAdapter:
         except Exception as exc:
             raise SwapError('Wan stack unavailable (torch/diffusers): '
                             '%s' % exc)
+        # Pipeline class from the model's own declaration (PR #85;
+        # see the class docstring): the TI2V folder's
+        # model_index.json declares expand_timesteps=true, which is
+        # the Wan2.2 TI2V marker in the pinned stack -- its frame
+        # surface is WanImageToVideoPipeline. The index's
+        # _class_name ('WanPipeline') is the text-to-video class and
+        # has no frame parameter; following it was the e86fd040
+        # defect. An unreadable or flag-less index keeps the
+        # text-to-video class, exactly the pre-#85 behavior.
+        ti2v = False
+        try:
+            index = json.loads(
+                (Path(path) / 'model_index.json').read_text(
+                    encoding='utf-8'))
+            ti2v = bool(index.get('expand_timesteps'))
+        except (OSError, ValueError, AttributeError):
+            ti2v = False
+        pipeline_class = (WanImageToVideoPipeline if ti2v
+                          else WanPipeline)
         loader = entry.get('loader') or {}
         try:
             transformer_dtype = torch.bfloat16
@@ -1730,10 +1770,17 @@ class WanAdapter:
                 torch_dtype=transformer_dtype)
             vae = AutoencoderKLWan.from_pretrained(
                 path, subfolder='vae', torch_dtype=torch.float32)
-            self.pipe = WanPipeline.from_pretrained(
+            # from_pretrained reads the folder's model_index.json
+            # for the pipeline config (expand_timesteps, scheduler,
+            # tokenizer), so the I2V class is built with the
+            # checkpoint's declared TI2V config and no image_encoder
+            # (the folder ships none; it is an optional component
+            # and the TI2V transformer consumes no CLIP embeds).
+            self.pipe = pipeline_class.from_pretrained(
                 path, text_encoder=text_encoder,
                 transformer=transformer, vae=vae,
                 torch_dtype=torch.bfloat16)
+            self.pipeline_class = pipeline_class.__name__
             # 8GB discipline: the 11GB text encoder never leaves
             # the CPU; the rest offloads per-module.
             if loader.get('text_encoders') == 'cpu':
@@ -1748,11 +1795,13 @@ class WanAdapter:
             raise
         except Exception as exc:
             self.pipe = None
+            self.pipeline_class = None
             raise SwapError('Wan 2.2 load failed: %s' % exc)
         self.loaded = model_id
 
     def unload(self, model_id):
         self.pipe = None
+        self.pipeline_class = None
         self.loader_options = {}
         if self.loaded == model_id:
             self.loaded = None
@@ -1774,7 +1823,12 @@ class WanAdapter:
 
         image=None is text-to-video; an image makes it
         image-to-video (the TI2V route's first-frame conditioning,
-        e.g. a chained segment's anchor frame). Frame counts must
+        e.g. a chained segment's anchor frame). Which of the two
+        the resident pipeline accepts is the load-time class
+        decision (see the class docstring): the TI2V pipeline
+        requires the frame, the text-to-video pipeline refuses
+        one -- both as stated SwapErrors here, never a raw
+        TypeError from inside the pipe. Frame counts must
         satisfy the Wan VAE's temporal rule (4n+1); anything else
         is a stated failure here, not a surprise inside the pipe.
         Returns the frame list; write_segment() puts them on disk
@@ -1791,6 +1845,30 @@ class WanAdapter:
             raise SwapError(
                 'Wan 2.2 frame count must be 4n+1 (the VAE temporal '
                 'stride), got %s' % (opts['num_frames'],))
+        # The frame contract follows the resident class (PR #85):
+        # WanImageToVideoPipeline REQUIRES the frame -- its
+        # check_inputs raises without one -- and WanPipeline has no
+        # image parameter at all, so a frame forwarded to it dies
+        # inside the pipe with the raw TypeError job e86fd040 died
+        # of. Both mismatches are stated failures here, at the
+        # adapter, before any GPU work. A pipe injected without a
+        # load() (pipeline_class None, the test seam) keeps the
+        # historical forward-what-you-are-given behavior.
+        if (self.pipeline_class == 'WanImageToVideoPipeline'
+                and image is None):
+            raise SwapError(
+                'Wan 2.2 TI2V generation requires a first frame: '
+                'the resident WanImageToVideoPipeline takes the '
+                'frame as its image argument and refuses a '
+                'frame-less call; a text-only run belongs to a '
+                'text-to-video Wan entry (WanPipeline)')
+        if (self.pipeline_class == 'WanPipeline'
+                and image is not None):
+            raise SwapError(
+                'Wan 2.2 text-to-video pipeline (WanPipeline) has '
+                'no image parameter; a job carrying a first frame '
+                'names the TI2V entry, whose resident pipeline is '
+                'WanImageToVideoPipeline')
         kwargs = dict(prompt=prompt,
                       negative_prompt=negative_prompt or None,
                       height=int(opts['height']),
