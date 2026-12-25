@@ -140,8 +140,50 @@ class JobQueue:
    # any load is attempted -- and before the H3 route is touched.
    try:resolved=models.resolved_wan_entry(model_id)
    except ValueError as exc:return 'Model swap failed: %s' % exc
+  if entry.get('adapter')=='sdxl-diffusers':
+   # Generation-side trained LoRA (PR #77): an SDXL image job may
+   # name settings.lora -- a TRAINING-CATALOG id, never a path.
+   # Resolution + SHA verification happen HERE, at dispatch,
+   # beside the swap and BEFORE residency.ensure: an unknown id,
+   # a missing file or a hash mismatch fails the job clean with
+   # the reason, before any generation -- and before a model load
+   # is spent on a job that can never run. Jobs naming no LoRA
+   # pass through untouched (side by side: the pre-#77 dispatch
+   # is byte-for-byte theirs).
+   lora_error=self._resolve_job_lora(row)
+   if lora_error:return lora_error
   try:self.residency.ensure(model_id,resolved)
   except SwapError as exc:return 'Model swap failed: %s' % exc
+  return None
+ def _resolve_job_lora(self,row):
+  """Resolve an SDXL job's settings.lora (PR #77): a training-
+  catalog LoRA id -> the promoted file + its catalog-pinned SHA,
+  verified against the file's actual bytes at dispatch
+  (studio_training.resolve_catalog_lora reads the same catalog
+  the trainer's promote flow writes). The resolved pair rides
+  the row settings as _lora_path/_lora_sha256 -- server-side
+  bookkeeping in the _queued_id/_resume internal-key convention;
+  the job payload itself only ever carries the id, so a payload
+  can never point generation at an arbitrary file. Returns None
+  when the job names no LoRA or the resolution verified, else
+  the stated failure reason -- the caller fails the job clean
+  with it, before any generation starts. lora_scale is validated
+  here too: a number in [0, 2], default 1.0 -- the bake-off's
+  working weights live well inside it, and an out-of-range scale
+  is a stated refusal, never a clamped surprise."""
+  settings=row['settings']
+  lora_id=settings.get('lora')
+  if not lora_id:return None
+  if row.get('engine')!='image':
+   return 'SDXL LoRA failed: settings.lora applies to image jobs, not %r jobs' % (row.get('engine'),)
+  scale=settings.get('lora_scale')
+  if scale is None:scale=1.0
+  if isinstance(scale,bool) or not isinstance(scale,(int,float)) or not 0<=float(scale)<=2:
+   return 'SDXL LoRA failed: lora_scale must be a number between 0 and 2, got %r' % (scale,)
+  from studio_training import resolve_catalog_lora
+  try:resolved=resolve_catalog_lora(self.training.root,lora_id)
+  except ValueError as exc:return 'SDXL LoRA failed: %s' % exc
+  settings['_lora_path']=resolved['path'];settings['_lora_sha256']=resolved['sha256'];settings['lora_scale']=float(scale)
   return None
  def _evict_blocking_resident(self,row):
   """Gate/swap ordering (PR #74): when the head job names a model_id

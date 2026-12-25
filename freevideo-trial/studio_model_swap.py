@@ -256,6 +256,127 @@ FACEID_PROJECTION_PLUS = 'plus (deluxe clip wired)'
 # does not use it), vs the PLAIN/PLUS values on faceid builds.
 
 FACEID_PROJECTION_NONE = 'none (no reference)'
+
+# ------------------------------------------------------------------
+# Trained-LoRA loading (PR #77)
+#
+# A job may name a TRAINING-CATALOG LoRA (settings.lora, an id in
+# the catalog studio_training.promote writes). The queue resolves
+# the id to the promoted file + its catalog-pinned SHA-256 and
+# verifies the bytes at dispatch (studio_queue._resolve_job_lora);
+# the adapter receives the resolved triple (id, path, SHA) and
+# loads the file through the SAME load_lora_weights entry point
+# the FaceID companion LoRA already uses -- under a NAME, because
+# the bake-off's third arm stacks the trained LoRA with the
+# FaceID companion at independent weights, and diffusers blends
+# named adapters via set_adapters (loaders/lora_base.py in the
+# pinned 0.40: set_adapters(adapter_names, adapter_weights)).
+#
+# Named-adapter discipline, reconciled minimally: a build that
+# carries a trained LoRA names BOTH LoRAs (the companion as
+# 'faceid', the trained as 'trained_lora') and sets the active
+# set + weights explicitly after loading. A build WITHOUT a
+# trained LoRA keeps the historical surface byte-for-byte: the
+# companion loads unnamed, exactly as PRs #66-#70 left it, and
+# set_adapters is never called.
+#
+# The LoRA is a third BUILD dimension beside (pipeline class,
+# faceid): the key is (variant, faceid, (lora id, scale) | None),
+# named like 'plain+lora[nyxie-sdxl-500@0.7]'. A job with a LoRA
+# and a job without never share a resident build, and a scale
+# change is a build switch -- a resident pipe's adapter weights
+# are build state, not call state, so they are never mutated
+# under a job that did not ask for them.
+
+TRAINED_LORA_ADAPTER = 'trained_lora'
+FACEID_LORA_ADAPTER = 'faceid'
+
+# The kohya key dialect's prefixes, exactly the set diffusers
+# 0.40's SDXL lora_state_dict detection accepts (loaders/
+# lora_pipeline.py: conversion runs iff EVERY key starts with
+# one of these). The pinned ai-toolkit saves this dialect
+# (SPIKE.md Q2); the adapter asserts it once, at build time,
+# from the file's own header -- a file outside the dialect
+# would die inside diffusers' converter with a leftover-keys
+# error, and failing named here is the same honesty one layer
+# earlier. ('lora_te_' does not prefix-match 'lora_te1_' --
+# position 7 differs -- so all four are listed.)
+KOHYA_LORA_PREFIXES = ('lora_unet_', 'lora_te1_', 'lora_te2_',
+                       'lora_te_')
+
+
+def safetensors_keys(path):
+    """The tensor keys of a .safetensors file, from its header
+    alone: 8-byte little-endian header length + the JSON header
+    (key -> {dtype, shape, data_offsets}, plus an optional
+    '__metadata__' entry that is not a tensor). No tensor data
+    is read and no safetensors library is needed, so the check
+    runs anywhere the adapter does. A malformed or truncated
+    file is a stated SwapError."""
+    path = Path(path)
+    try:
+        with path.open('rb') as handle:
+            raw_len = handle.read(8)
+            if len(raw_len) < 8:
+                raise SwapError(
+                    'LoRA file %s is too small to be a safetensors '
+                    'file (no header length)' % path)
+            header_len = int.from_bytes(raw_len, 'little')
+            # The claimed header must fit inside the file itself;
+            # a corrupt length prefix is refused BEFORE the read,
+            # never trusted as an allocation size.
+            file_size = path.stat().st_size
+            if header_len > file_size - 8:
+                raise SwapError(
+                    'LoRA file %s is malformed: its header length '
+                    'prefix claims %d bytes in a %d-byte file'
+                    % (path, header_len, file_size))
+            header = handle.read(header_len)
+            if len(header) < header_len:
+                raise SwapError(
+                    'LoRA file %s is truncated: its header promises '
+                    '%d bytes, the file carries %d'
+                    % (path, header_len, len(header)))
+    except SwapError:
+        raise
+    except OSError as exc:
+        raise SwapError('LoRA file %s is unreadable: %s'
+                        % (path, exc))
+    try:
+        parsed = json.loads(header.decode('utf-8'))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise SwapError(
+            'LoRA file %s carries a malformed safetensors header: '
+            '%s' % (path, exc))
+    if not isinstance(parsed, dict):
+        raise SwapError(
+            'LoRA file %s carries a malformed safetensors header '
+            '(not a JSON object)' % path)
+    return [key for key in parsed if key != '__metadata__']
+
+
+def assert_kohya_lora_dialect(path):
+    """Refuse (stated SwapError) a trained-LoRA file outside the
+    kohya key dialect diffusers 0.40 converts: detection is
+    all-keys-prefixed, so ONE foreign key defeats it. Returns
+    the key list on success. An empty file (no tensor keys at
+    all) is refused too -- there is nothing to load, and loading
+    nothing quietly is the silent skip this PR exists to ban."""
+    keys = safetensors_keys(path)
+    if not keys:
+        raise SwapError(
+            'LoRA file %s carries no tensor keys; there is no '
+            'LoRA to load' % path)
+    foreign = [key for key in keys
+               if not key.startswith(KOHYA_LORA_PREFIXES)]
+    if foreign:
+        raise SwapError(
+            'LoRA file %s is not in the kohya key dialect '
+            'diffusers 0.40 converts (every key must start with '
+            'lora_unet_/lora_te1_/lora_te2_/lora_te_); first '
+            'foreign key: %r' % (path, foreign[0]))
+    return keys
+
 FACEID_CLIP_COMPONENT = 'faceid-clip-encoder'
 # The Plus resampler's expected CLIP token width: proj_in of the
 # installed Plus v2 checkpoint is (2048, 1280) -- the ViT-H/14
@@ -491,8 +612,12 @@ class SdxlAdapter:
     reference-driven: IP-Adapter FaceID weights load when the job
     supplies a reference image (phase-1 identity; Qwen LoRAs do not
     transfer to SDXL and are never consulted here). Pose comes from
-    the OpenPose ControlNet when a pose image is supplied. No LoRA
-    support, by program scope.
+    the OpenPose ControlNet when a pose image is supplied. Trained
+    LoRAs are supported (PR #77): a job may carry a training-catalog
+    LoRA the queue resolved + SHA-verified at dispatch, loaded
+    under a named adapter at the job's scale and stacked with the
+    FaceID companion LoRA when both ride -- see the PR #77 section
+    above and _load_trained_lora.
 
     All heavy imports are lazy, inside load(): this module imports
     clean on machines (and CI) with no torch/diffusers installed, and
@@ -520,6 +645,15 @@ class SdxlAdapter:
         # (pipe_variant, _build_faceid); generate() re-keys both
         # dimensions per job shape.
         self._build_faceid = False
+        # The build key's third dimension (PR #77): the trained
+        # LoRA in force on the resident build, as (catalog id,
+        # scale), or None. Plus lora_used: the same pair as a
+        # record dict, stamped by generate() per job and copied
+        # onto the job row by studio.finish_sdxl_image (the
+        # faceid_projection precedent -- what was loaded is on
+        # the record, not assumed). None on a LoRA-less job.
+        self._build_lora = None
+        self.lora_used = None
         self._load_ctx = None
         self._controlnet_installed = False
         self.variant_switches = []    # stated record of every switch
@@ -608,16 +742,20 @@ class SdxlAdapter:
         self.clip_skip = (entry.get('loader') or {}).get('clip_skip')
         self.loaded = model_id
 
-    def _build_pipe(self, variant, faceid=True):
-        """Construct ONE pipeline build -- (variant, faceid) --
-        from the stored load context. The FaceID weights (and
-        companion LoRA) attach only on a faceid build: the attach
-        sequence is per-build, so a build switch re-attaches to
-        the new pipe, and a reference-less build never calls
-        load_ip_adapter at all (its UNet config never flips to
-        ip_image_proj, so no call on it can require image_embeds
-        -- PR #70). Sets ip_loaded / controlnet_loaded /
-        _build_faceid for the pipe actually built."""
+    def _build_pipe(self, variant, faceid=True, lora=None):
+        """Construct ONE pipeline build -- (variant, faceid,
+        lora) -- from the stored load context. The FaceID weights
+        (and companion LoRA) attach only on a faceid build: the
+        attach sequence is per-build, so a build switch
+        re-attaches to the new pipe, and a reference-less build
+        never calls load_ip_adapter at all (its UNet config
+        never flips to ip_image_proj, so no call on it can
+        require image_embeds -- PR #70). A trained LoRA (PR #77)
+        attaches per build the same way, after the FaceID
+        attach, through _load_trained_lora. Sets ip_loaded /
+        controlnet_loaded / _build_faceid / _build_lora for the
+        pipe actually built. lora is None or the queue-resolved
+        spec dict {id, path, sha256, scale}."""
         # A (re)build discards the previous pipe's layers, so
         # the previous wiring's alignment hooks (PR #69) die
         # with it -- cleared here, at the one funnel every
@@ -663,6 +801,7 @@ class SdxlAdapter:
         self.ip_loaded = False
         self.faceid_projection = None
         self._deluxe_available = False
+        self._build_lora = None
         ip_path = ctx.get('ip_path')
         self._build_faceid = bool(faceid and ip_path)
         if ip_path and not faceid:
@@ -675,6 +814,7 @@ class SdxlAdapter:
                 'job supplies no reference image, so the UNet '
                 'keeps its plain text-to-image config '
                 '(faceid_projection=%s)', FACEID_PROJECTION_NONE)
+        companion_named = False
         if self._build_faceid:
             folder, weight_name, lora_name = ip_adapter_target(ip_path)
             # FaceID consumes InsightFace embeddings, NOT a CLIP
@@ -694,11 +834,73 @@ class SdxlAdapter:
                 image_encoder_folder=None)
             if lora_name:
                 # The companion LoRA ships with the FaceID
-                # component itself; Plus v2 loads with it.
-                pipe.load_lora_weights(folder, weight_name=lora_name)
+                # component itself; Plus v2 loads with it. It
+                # loads UNNAMED -- the historical surface -- unless
+                # this build also carries a trained LoRA: stacking
+                # two LoRAs at independent weights is the one
+                # place named-adapter discipline is required, so
+                # only there is the companion named 'faceid' and
+                # the active set stated via set_adapters (PR #77).
+                if lora:
+                    pipe.load_lora_weights(
+                        folder, weight_name=lora_name,
+                        adapter_name=FACEID_LORA_ADAPTER)
+                    companion_named = True
+                else:
+                    pipe.load_lora_weights(folder,
+                                           weight_name=lora_name)
             self.ip_loaded = True
             self._apply_faceid_projection(pipe, ip_path)
+        if lora:
+            self._load_trained_lora(pipe, lora,
+                                    companion_named=companion_named)
         return pipe
+
+    def _load_trained_lora(self, pipe, lora, companion_named=False):
+        """Attach the job's trained LoRA to a fresh build (PR #77).
+
+        lora is the queue-resolved spec {id, path, sha256, scale}:
+        the catalog id was resolved to this file and its bytes
+        SHA-verified against the catalog pin at dispatch, so what
+        remains here is build-time honesty -- the file must still
+        exist, and its keys must be the kohya dialect diffusers
+        0.40 converts (asserted from the header, once, before the
+        load). The load itself is the existing load_lora_weights
+        path with adapter_name=TRAINED_LORA_ADAPTER; the active
+        adapter set + weights are then stated explicitly via
+        set_adapters -- [trained] at the job's scale alone, or
+        [faceid, trained] at [1.0, scale] when the FaceID
+        companion was named for the stack (the bake-off's third
+        arm: trained LoRA + FaceID at ip_adapter_scale, the two
+        dials independent). Any failure is a stated SwapError
+        BEFORE generation -- never a partial or silent load."""
+        path = Path(lora['path'])
+        if not path.is_file():
+            raise SwapError(
+                'trained LoRA file is missing: %s (catalog id %r '
+                'resolved to it at dispatch; the file vanished '
+                'before the build)' % (path, lora['id']))
+        assert_kohya_lora_dialect(path)
+        try:
+            pipe.load_lora_weights(str(path.parent),
+                                   weight_name=path.name,
+                                   adapter_name=TRAINED_LORA_ADAPTER)
+        except Exception as exc:
+            raise SwapError(
+                'trained LoRA %r (catalog id %r) failed to load '
+                'through load_lora_weights: %s'
+                % (path.name, lora['id'], exc))
+        names = [TRAINED_LORA_ADAPTER]
+        weights = [float(lora['scale'])]
+        if companion_named:
+            names = [FACEID_LORA_ADAPTER, TRAINED_LORA_ADAPTER]
+            weights = [1.0, float(lora['scale'])]
+        pipe.set_adapters(names, adapter_weights=weights)
+        self._build_lora = (lora['id'], float(lora['scale']))
+        LOG.info(
+            'SDXL trained LoRA loaded: catalog id %r from %s '
+            'under adapter %r, active adapters %s at weights %s',
+            lora['id'], path, TRAINED_LORA_ADAPTER, names, weights)
 
     def _faceid_image_proj_state_dict(self, folder, weight_name):
         """The installed FaceID .bin's image_proj state dict,
@@ -1037,12 +1239,18 @@ class SdxlAdapter:
             FACEID_PROJECTION_PLUS, tuple(tokens.shape), len(plus))
 
     @staticmethod
-    def _build_name(variant, faceid):
+    def _build_name(variant, faceid, lora=None):
         """The stated name of one build key: the pipeline class
-        plus '+faceid' when the build carries the FaceID attach.
-        variant_switches and the switch log line speak in these
-        names, so a switch on EITHER dimension reads honestly."""
-        return variant + ('+faceid' if faceid else '')
+        plus '+faceid' when the build carries the FaceID attach,
+        plus '+lora[<id>@<scale>]' when it carries a trained LoRA
+        (PR #77). variant_switches and the switch log line speak
+        in these names, so a switch on ANY dimension reads
+        honestly. LoRA-less names are exactly the PR #70 names --
+        the third dimension is invisible until it is in force."""
+        name = variant + ('+faceid' if faceid else '')
+        if lora:
+            name += '+lora[%s@%s]' % (lora[0], '%g' % lora[1])
+        return name
 
     def _faceid_installed(self):
         """Whether the FaceID component is installed for the
@@ -1053,38 +1261,50 @@ class SdxlAdapter:
             return bool(self._load_ctx.get('ip_path'))
         return self.ip_loaded
 
-    def _ensure_variant(self, needed, faceid=None):
+    def _ensure_variant(self, needed, faceid=None, lora=None):
         """Make the resident pipe the BUILD this job's shape
-        demands: (pipeline class, FaceID attach). Both dimensions
-        are per job. A pipeline class's conditioning contract is
-        per job: StableDiffusionXLControlNetPipeline REQUIRES an
-        `image` on every call, so reference-only jobs must run
-        the plain class and pose jobs the ControlNet class. The
-        FaceID attach is likewise per job (PR #70): attaching it
-        flips the UNet to requiring image_embeds on every call,
-        so only reference jobs may pay for a faceid build. One
-        pipe resident at a time: the other build is dropped (GC
-        + CUDA cache release) as the new one is built. A switch
-        is a stated, logged event -- never a silent reload. Pipes
-        not built by load() (no load context -- direct injection
-        in tests) are left exactly as they are. faceid=None keeps
-        the resident build's attach dimension (class-only
-        switches by legacy callers)."""
+        demands: (pipeline class, FaceID attach, trained LoRA).
+        All three dimensions are per job. A pipeline class's
+        conditioning contract is per job:
+        StableDiffusionXLControlNetPipeline REQUIRES an `image`
+        on every call, so reference-only jobs must run the plain
+        class and pose jobs the ControlNet class. The FaceID
+        attach is likewise per job (PR #70): attaching it flips
+        the UNet to requiring image_embeds on every call, so
+        only reference jobs may pay for a faceid build. The
+        trained LoRA is per job the same way (PR #77): a LoRA is
+        build state (loaded adapters + their weights), so a job
+        carrying one and a job without must never share a build,
+        and a scale change rebuilds. Unlike faceid, lora=None
+        means NO LoRA in force -- never "keep the resident's" --
+        because a job that did not ask for a LoRA must not
+        generate under the previous job's. One pipe resident at
+        a time: the other build is dropped (GC + CUDA cache
+        release) as the new one is built. A switch is a stated,
+        logged event -- never a silent reload. Pipes not built
+        by load() (no load context -- direct injection in tests)
+        are left exactly as they are. faceid=None keeps the
+        resident build's attach dimension (class-only switches
+        by legacy callers)."""
         if self._load_ctx is None or self.pipe is None:
             return
         if faceid is None:
             faceid = self._build_faceid
         faceid = bool(faceid)
+        lora_key = (lora['id'], float(lora['scale'])) \
+            if lora else None
         if self.pipe_variant == needed \
-                and self._build_faceid == faceid:
+                and self._build_faceid == faceid \
+                and self._build_lora == lora_key:
             return
         old = self._build_name(self.pipe_variant,
-                               self._build_faceid)
-        new = self._build_name(needed, faceid)
+                               self._build_faceid, self._build_lora)
+        new = self._build_name(needed, faceid, lora_key)
         LOG.info('SDXL pipeline build switch: %s -> %s', old, new)
         self.variant_switches.append(new)
         try:
-            new_pipe = self._build_pipe(needed, faceid=faceid)
+            new_pipe = self._build_pipe(needed, faceid=faceid,
+                                        lora=lora)
         except SwapError:
             raise
         except Exception as exc:
@@ -1244,6 +1464,8 @@ class SdxlAdapter:
         self.pipe = None
         self.pipe_variant = None
         self._build_faceid = False
+        self._build_lora = None
+        self.lora_used = None
         self._load_ctx = None
         self._controlnet_installed = False
         self._face_app = None
@@ -1271,7 +1493,8 @@ class SdxlAdapter:
     def generate(self, prompt, negative_prompt='', style=None,
                  reference_image=None, pose_image=None, steps=25,
                  seed=None, width=1024, height=1024,
-                 ip_adapter_scale=None):
+                 ip_adapter_scale=None, lora_id=None, lora_path=None,
+                 lora_sha256=None, lora_scale=None):
         """One SDXL generation through the resident pipeline.
 
         reference_image -> IP-Adapter FaceID identity (the adapter
@@ -1292,10 +1515,54 @@ class SdxlAdapter:
         when a reference image is used and a scale is given, it is
         applied via pipe.set_ip_adapter_scale before the call; when
         absent, the pipeline's own default stands untouched.
+
+        lora_id/lora_path/lora_sha256/lora_scale are the job's
+        trained LoRA (PR #77, settings.lora): the queue-resolved
+        triple (training-catalog id, promoted file, catalog-pinned
+        SHA-256 -- the SHA itself was verified against the file at
+        dispatch) plus the job's scale (default 1.0). The triple
+        arrives together or not at all: a partial triple, or a
+        scale with no LoRA, is a stated SwapError -- a LoRA is
+        never silently skipped and never taken from a raw path a
+        payload made up. The LoRA is build state (see
+        _ensure_variant), and the pair actually in force is
+        recorded on self.lora_used for the job record.
         """
         if not self.ready(self.loaded):
             raise SwapError('SDXL generate called with no resident '
                             'pipeline')
+        lora = None
+        if lora_id is not None or lora_path is not None \
+                or lora_sha256 is not None:
+            if not (lora_id and lora_path and lora_sha256):
+                raise SwapError(
+                    'a trained LoRA must arrive as the '
+                    'queue-resolved triple (catalog id, file path, '
+                    'recorded SHA-256); got id=%r path=%r sha=%r '
+                    '-- SDXL LoRA jobs resolve settings.lora '
+                    'through the training catalog at dispatch, '
+                    'never by raw path' % (lora_id, lora_path,
+                                           lora_sha256))
+            if self._load_ctx is None:
+                raise SwapError(
+                    'trained LoRA %r cannot be applied: the '
+                    'resident pipeline was not built by load(), '
+                    'and LoRA loading is a build-time attach'
+                    % (lora_id,))
+            try:
+                scale = 1.0 if lora_scale is None \
+                    else float(lora_scale)
+            except (TypeError, ValueError):
+                raise SwapError(
+                    'lora_scale must be a number, got %r'
+                    % (lora_scale,))
+            lora = {'id': lora_id, 'path': lora_path,
+                    'sha256': lora_sha256, 'scale': scale}
+        elif lora_scale is not None:
+            raise SwapError(
+                'lora_scale was supplied without a LoRA; a scale '
+                'with nothing to weight is a stated failure, not '
+                'a silent no-op')
         # The build is a per-job contract, on both dimensions.
         # Pipeline class: the ControlNet class REQUIRES a
         # conditioning `image` on every call (check_inputs in
@@ -1318,7 +1585,17 @@ class SdxlAdapter:
         self._ensure_variant(
             'controlnet' if pose_image is not None else 'plain',
             faceid=reference_image is not None
-            and self._faceid_installed())
+            and self._faceid_installed(),
+            lora=lora)
+        # The build in force IS the LoRA usage: stamp it for the
+        # job record (finish_sdxl_image copies it onto the row,
+        # the faceid_projection precedent). Stamped after the
+        # ensure so a failed build switch never claims a LoRA the
+        # pipe does not carry; None on a LoRA-less job, exactly
+        # the resident build's truth either way.
+        self.lora_used = {'id': lora['id'],
+                          'scale': float(lora['scale'])} \
+            if lora else None
         prefix = None
         if style is None:
             style = self.prompt_defaults.get('style') or 'natural'

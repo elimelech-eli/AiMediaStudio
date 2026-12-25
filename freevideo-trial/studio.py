@@ -641,9 +641,10 @@ class Studio:
         residency=getattr(self,'swap_residency',None)
         adapter=residency.resident_adapter(model_id) if residency is not None else None
         if adapter is None:raise ValueError("SDXL model '%s' is not resident; image jobs naming it must run through the queue so the swap protocol loads and verifies it first."%model_id)
+        if options.get('lora') and not options.get('_lora_path'):raise ValueError("SDXL LoRA '%s' is not resolved; LoRA jobs must run through the queue so the training-catalog id is resolved and SHA-verified at dispatch first."%options.get('lora'))
         if options.get('pose_image') is not None:asset(options['pose_image'],'image')
         seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647)
-        value=dict(prompt=options.get('prompt'),negative_prompt=options.get('negative_prompt',''),width=options.get('width',768),height=options.get('height',768),images=references,seed=seed,model_id=model_id,steps=options.get('steps'),style=options.get('style'),pose_image=options.get('pose_image'),ip_adapter_scale=options.get('ip_adapter_scale'))
+        value=dict(prompt=options.get('prompt'),negative_prompt=options.get('negative_prompt',''),width=options.get('width',768),height=options.get('height',768),images=references,seed=seed,model_id=model_id,steps=options.get('steps'),style=options.get('style'),pose_image=options.get('pose_image'),ip_adapter_scale=options.get('ip_adapter_scale'),lora=options.get('lora'),lora_scale=options.get('lora_scale'),_lora_path=options.get('_lora_path'),_lora_sha256=options.get('_lora_sha256'))
         identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
         folder=image_jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
         # checkpoint_capable=False, honestly: the diffusers adapter
@@ -676,6 +677,14 @@ class Studio:
             if value.get('steps') is not None:call['steps']=value['steps']
             if value.get('style') is not None:call['style']=value['style']
             if value.get('ip_adapter_scale') is not None:call['ip_adapter_scale']=value['ip_adapter_scale']
+            if value.get('lora'):
+                # The queue-resolved trained LoRA (PR #77): the id
+                # the job named, the promoted file + catalog-pinned
+                # SHA the queue verified at dispatch, the job's
+                # scale. The adapter takes the triple or nothing --
+                # see SdxlAdapter.generate.
+                call['lora_id']=value['lora'];call['lora_path']=value.get('_lora_path');call['lora_sha256']=value.get('_lora_sha256')
+                if value.get('lora_scale') is not None:call['lora_scale']=value['lora_scale']
             if value['images']:call['reference_image']=load_reference(value['images'][0])
             if value.get('pose_image'):call['pose_image']=load_reference(value['pose_image'])
             image=adapter.generate(**call)
@@ -692,6 +701,13 @@ class Studio:
             # says which path it was on when it failed.
             projection=getattr(adapter,'faceid_projection',None)
             if projection:row['faceid_projection']=projection
+            # The trained LoRA this job actually generated under
+            # (catalog id + scale in force on the resident build),
+            # named on the record by the adapter -- the same
+            # precedent as faceid_projection above. A LoRA-less
+            # job stamps nothing, exactly as before PR #77.
+            lora_used=getattr(adapter,'lora_used',None)
+            if lora_used:row['lora']=lora_used
             LOG.record('error' if row.get('status')=='failed' else 'info','image','SDXL image generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
