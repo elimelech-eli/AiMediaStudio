@@ -826,7 +826,14 @@ class WanCatalogTests(unittest.TestCase):
         self.assertEqual(row['kind'], 'video')
         self.assertEqual(row['engine'], 'video-wan')
         self.assertEqual(row['adapter'], 'wan-diffusers')
-        self.assertEqual(row['precision'], 'fp8-e4m3-loadtime')
+        # PR #89: the row stops calling the checkpoint an fp8
+        # build -- it is the official bf16 distribution; fp8 is
+        # the adapter's storage-only policy (the loader key
+        # below keeps its name/value with that redefined
+        # meaning; WanDtypePropagationTests holds the record).
+        self.assertEqual(row['precision'], 'bf16+fp8-e4m3-storage')
+        self.assertNotIn('FP8 load-time', CATALOG[WAN_ID]['name'])
+        self.assertIn('bf16', CATALOG[WAN_ID]['name'])
         self.assertEqual(row['vram_mib'], row['gpu_mib'])
         self.assertEqual(row['loader']['transformer_dtype'],
                          'fp8-e4m3')
@@ -1094,7 +1101,7 @@ class WanImportSurfaceTests(unittest.TestCase):
                          ('diffusers', 'WanImageToVideoPipeline'),
                          ('diffusers', 'WanTransformer3DModel'),
                          ('diffusers', 'AutoencoderKLWan'),
-                         ('diffusers.utils', 'export_to_video'),
+                         ('diffusers.utils', 'encode_video'),
                          ('transformers', 'UMT5EncoderModel'),
                          ('torch', None)):
             self.assertIn(expected, pairs)
@@ -1206,9 +1213,9 @@ class WanImageToVideoPipeline(_FakeWanPipeBase):
 
 def fake_wan_stack():
     """sys.modules stand-ins mirroring the recorded pinned surface:
-    the Wan classes + export_to_video in fake diffusers, the text
-    encoder class in fake transformers ONLY. Returns (modules,
-    sink); sink records every built component by role."""
+    the Wan classes in fake diffusers, the text encoder class in
+    fake transformers ONLY. Returns (modules, sink); sink records
+    every built component by role."""
     sink = {}
     _FakeWanPipeBase.sink = sink
 
@@ -1229,6 +1236,17 @@ def fake_wan_stack():
 
         def enable_slicing(self):
             self.slicing = True
+
+        def enable_layerwise_casting(self, storage_dtype=None,
+                                     compute_dtype=None, **kwargs):
+            # PR #89: records the adapter's layerwise-casting
+            # call (storage/compute dtypes) so the load-sequence
+            # tests can assert WHO was cast and HOW.
+            self.layerwise_calls = getattr(
+                self, 'layerwise_calls', [])
+            self.layerwise_calls.append(
+                {'storage_dtype': storage_dtype,
+                 'compute_dtype': compute_dtype})
 
     def component_class(label):
         class C(Component):
@@ -1284,7 +1302,21 @@ class WanLoadStackTests(unittest.TestCase):
         self.assertEqual(te_kwargs['torch_dtype'], 'bf16')
         tr_kwargs = sink['transformer'].load_call[1]
         self.assertEqual(tr_kwargs['subfolder'], 'transformer')
-        self.assertEqual(tr_kwargs['torch_dtype'], 'fp8-e4m3')
+        # PR #89: the transformer ALWAYS loads in bf16 -- the
+        # pre-#89 whole-module fp8 load cast (torch_dtype
+        # 'fp8-e4m3' here) is the attempt-six defect and must
+        # never come back. fp8 arrives as STORAGE under
+        # layerwise casting, applied to the transformer ONLY.
+        self.assertEqual(tr_kwargs['torch_dtype'], 'bf16')
+        self.assertEqual(
+            sink['transformer'].layerwise_calls,
+            [{'storage_dtype': 'fp8-e4m3',
+              'compute_dtype': 'bf16'}])
+        self.assertEqual(
+            getattr(sink['text_encoder'], 'layerwise_calls', []),
+            [])
+        self.assertEqual(
+            getattr(sink['vae'], 'layerwise_calls', []), [])
         vae_kwargs = sink['vae'].load_call[1]
         self.assertEqual(vae_kwargs['subfolder'], 'vae')
         self.assertEqual(vae_kwargs['torch_dtype'], 'f32')
@@ -1628,6 +1660,378 @@ class WanOffloadContractTests(unittest.TestCase):
         self.assertEqual(contract['refused'], 'model-cpu-offload')
         self.assertEqual(contract['catalog_gpu_mib_admission'],
                          CATALOG[WAN_ID]['gpu_mib'])
+
+
+class WanDtypePropagationTests(unittest.TestCase):
+    """PR #89: the dtype contract. fp8 is a STORAGE format on
+    this adapter, never a compute dtype: the pinned pipeline
+    reads transformer.dtype and casts its prompt embeds, image
+    embeds and latents to it (wan_pinned_api.json's
+    dtype_propagation), so the pre-#89 whole-module fp8 load
+    cast poisoned every tensor the pipeline touched, and cuDNN
+    refused the fp8 latents at patch_embedding (acceptance
+    attempt six, 2026-12-25). These tests hold the fixture
+    record, the catalog row and the adapter's load sequence
+    against each other in bare posture; the real mechanism is
+    exercised by WanLayerwiseRealStackTests where the stack is
+    importable."""
+
+    def test_fixture_records_the_propagation_rule(self):
+        section = WAN_PINNED_API['dtype_propagation']
+        self.assertEqual(
+            section['pipeline_dtype_rule']['rule_line'], 1298)
+        declarations = (section['layerwise_casting']
+                        ['wan_model_declarations'])
+        self.assertEqual(
+            declarations['_skip_layerwise_casting_patterns']
+            ['value'],
+            ['patch_embedding', 'condition_embedder', 'norm'])
+        self.assertEqual(
+            declarations['_keep_in_fp32_modules']['value'],
+            ['rope', 'time_embedder', 'scale_shift_table',
+             'norm1', 'norm2', 'norm3'])
+        self.assertIn('enable_layerwise_casting',
+                      section['layerwise_casting']['adapter_call'])
+        self.assertTrue(
+            section['offload_composition']['decision'].startswith(
+                'sequential-cpu-offload'))
+        self.assertEqual(
+            WAN_PINNED_API['offload_contract']['decision'],
+            'sequential-cpu-offload')
+
+    def test_catalog_loader_value_matches_the_record(self):
+        section = WAN_PINNED_API['dtype_propagation']
+        self.assertEqual(
+            CATALOG[WAN_ID]['loader']['transformer_dtype'],
+            'fp8-e4m3')
+        self.assertIn('storage-only',
+                      section['loader_semantics']['fp8-e4m3'])
+
+    def load_with_dtype(self, dtype_marker):
+        import sys
+        from unittest import mock
+        modules, sink = fake_wan_stack()
+        adapter = WanAdapter()
+        loader = {'text_encoders': 'cpu'}
+        if dtype_marker is not None:
+            loader['transformer_dtype'] = dtype_marker
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, modules):
+                adapter.load(WAN_ID, {'paths': [tmp],
+                                      'loader': loader})
+        return adapter, sink
+
+    def test_bf16_loader_loads_plain_no_casting(self):
+        for marker in ('bf16', None):
+            adapter, sink = self.load_with_dtype(marker)
+            self.assertTrue(adapter.ready(WAN_ID))
+            self.assertEqual(
+                sink['transformer'].load_call[1]['torch_dtype'],
+                'bf16')
+            self.assertEqual(
+                getattr(sink['transformer'], 'layerwise_calls',
+                        []), [])
+
+    def test_unknown_dtype_mode_is_refused_by_name(self):
+        import sys
+        from unittest import mock
+        modules, sink = fake_wan_stack()
+        adapter = WanAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, modules):
+                with self.assertRaisesRegex(
+                        SwapError, 'unknown transformer dtype'):
+                    adapter.load(WAN_ID, {
+                        'paths': [tmp],
+                        'loader': {'transformer_dtype': 'fp16'}})
+        self.assertIsNone(adapter.pipe)
+        # The refusal lands beside the offload refusal, before
+        # any component loads: nothing was built against it.
+        self.assertNotIn('transformer', sink)
+        self.assertNotIn('pipeline', sink)
+
+
+class WanExportSurfaceTests(unittest.TestCase):
+    """PR #89 Part D: the default exporter. Shape (ii) taken:
+    write_segment's default is diffusers' encode_video (the
+    PyAV path; av==18.1.0 already pinned, no new dependency)
+    instead of export_to_video, whose imageio/opencv dependency
+    closure exists nowhere in this repo -- the first successful
+    generation would have died at the mp4 write. The
+    injected-exporter seam is unchanged (WanAdapterTests holds
+    it); these tests hold the DEFAULT path and the fixture's
+    export_surface record."""
+
+    def test_fixture_records_exporter_and_retired_exporter(self):
+        section = WAN_PINNED_API['export_surface']
+        self.assertEqual(section['default_exporter']['name'],
+                         'encode_video')
+        self.assertEqual(section['retired_exporter']['name'],
+                         'export_to_video')
+        self.assertIn('encode_video',
+                      WAN_PINNED_API['modules']['diffusers.utils']
+                      ['exports'])
+
+    def test_default_exporter_is_encode_video_shaped(self):
+        import sys
+        from types import ModuleType
+        from unittest import mock
+        seen = {}
+
+        def encode_video(frames, fps=None, output_path=None,
+                         **kwargs):
+            seen.update(frames=frames, fps=fps,
+                        output_path=output_path)
+
+        utils = ModuleType('diffusers.utils')
+        # ONLY encode_video exists on this fake surface: a
+        # write_segment still importing export_to_video dies
+        # here with ImportError, not a soft assertion.
+        utils.encode_video = encode_video
+        diffusers = ModuleType('diffusers')
+        diffusers.utils = utils
+        modules = {'diffusers': diffusers,
+                   'diffusers.utils': utils}
+        adapter = WanAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, modules):
+                out = adapter.write_segment(['f0', 'f1'], tmp)
+            self.assertEqual(out, str(Path(tmp) / 'video.mp4'))
+        self.assertEqual(seen['frames'], ['f0', 'f1'])
+        self.assertEqual(seen['fps'], 24)
+        self.assertEqual(seen['output_path'],
+                         str(Path(tmp) / 'video.mp4'))
+
+
+def _real_wan_stack():
+    try:
+        import torch  # noqa: F401
+        import diffusers  # noqa: F401
+        from diffusers import WanTransformer3DModel  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(
+    _real_wan_stack(),
+    'pinned torch/diffusers stack not importable in this '
+    'posture; runs for real in the unified env at the deploy '
+    'canary (the ftfy/VideoProcessor leg pattern)')
+class WanLayerwiseRealStackTests(unittest.TestCase):
+    """The REAL-API construction test (house rule: a stage
+    boundary is proven against the real installed libraries,
+    CPU-only, no weights downloaded). A tiny-config
+    WanTransformer3DModel goes through the adapter's exact load
+    sequence -- bf16, then enable_layerwise_casting(storage
+    fp8-e4m3, compute bf16) -- and the assertions ARE the T8
+    fallback triggers, stated in advance:
+      * a transformer block Linear's at-rest dtype is not fp8,
+      * transformer.dtype is not bf16,
+      * a hooked block's forward raises, or returns without
+        restoring fp8 storage.
+    A fired trigger takes the PRE-NAMED fallback -- group
+    offload (block_level, 1 block/group) on the transformer
+    instead of pipeline-wide sequential, with the catalog
+    loader declaration and offload_contract moving together --
+    recorded in wan_pinned_api.json's
+    dtype_propagation.offload_composition. Posture honesty:
+    this class skips where torch/diffusers are absent (bare
+    CI) and runs for real in the unified env at the deploy
+    canary. The composition leg composes with
+    accelerate.cpu_offload -- the exact per-component call
+    DiffusionPipeline.enable_sequential_cpu_offload performs
+    (pipeline_utils.py:2565; the pipeline method itself
+    refuses a CPU-only device) -- in the adapter's order,
+    layerwise first, offload second: the device moves are CPU
+    no-ops, but the hook ORDER and interplay under test are
+    the real thing. The CUDA-device composition is the
+    acceptance job's surface."""
+
+    TINY = dict(patch_size=(1, 2, 2), num_attention_heads=2,
+                attention_head_dim=32, in_channels=48,
+                out_channels=48, text_dim=64, freq_dim=32,
+                ffn_dim=64, num_layers=2)
+
+    def build(self):
+        import torch
+        from diffusers import WanTransformer3DModel
+        model = WanTransformer3DModel(**self.TINY)
+        # The adapter's loaded state: from_pretrained with
+        # torch_dtype=torch.bfloat16.
+        model = model.to(torch.bfloat16)
+        model.eval()
+        return torch, model
+
+    def apply_adapter_casting(self, torch, model):
+        # The adapter's exact call (studio_model_swap.WanAdapter
+        # .load, PR #89).
+        model.enable_layerwise_casting(
+            storage_dtype=torch.float8_e4m3fn,
+            compute_dtype=torch.bfloat16)
+
+    def block_linears(self, torch, model):
+        linears = []
+        for block in model.blocks:
+            for module in block.modules():
+                if isinstance(module, torch.nn.Linear):
+                    linears.append(module)
+        return linears
+
+    def assert_storage_contract(self, torch, model):
+        linears = self.block_linears(torch, model)
+        self.assertTrue(linears)  # the walk is not vacuous
+        for linear in linears:
+            self.assertEqual(linear.weight.dtype,
+                             torch.float8_e4m3fn)
+        self.assertEqual(model.patch_embedding.weight.dtype,
+                         torch.bfloat16)
+        embedder_linears = [
+            module for module
+            in model.condition_embedder.modules()
+            if isinstance(module, torch.nn.Linear)]
+        self.assertTrue(embedder_linears)
+        for linear in embedder_linears:
+            self.assertEqual(linear.weight.dtype,
+                             torch.bfloat16)
+        self.assertEqual(model.dtype, torch.bfloat16)
+
+    def forward(self, torch, model):
+        hidden = torch.randn(1, 48, 1, 4, 4,
+                             dtype=torch.bfloat16)
+        timestep = torch.tensor([500])
+        encoder = torch.randn(1, 4, 64,
+                              dtype=torch.bfloat16)
+        with torch.no_grad():
+            out = model(hidden_states=hidden,
+                        timestep=timestep,
+                        encoder_hidden_states=encoder)
+        sample = out.sample if hasattr(out, 'sample') else out[0]
+        self.assertEqual(tuple(sample.shape), (1, 48, 1, 4, 4))
+        self.assertEqual(sample.dtype, torch.bfloat16)
+
+    def test_layerwise_contract_and_cpu_forward(self):
+        torch, model = self.build()
+        self.apply_adapter_casting(torch, model)
+        # At rest, immediately after the call (the hook casts
+        # on initialize): block weights are fp8 STORAGE, the
+        # skipped surfaces stay bf16, and the dtype the
+        # pipeline will read is bf16.
+        self.assert_storage_contract(torch, model)
+        # The op class that killed attempt six, exercised on
+        # CPU: bf16 latents through patch_embedding and the
+        # hooked blocks, and back out.
+        self.forward(torch, model)
+        # post_forward restored the storage dtype.
+        self.assert_storage_contract(torch, model)
+
+    def test_sequential_offload_composition(self):
+        torch, model = self.build()
+        self.apply_adapter_casting(torch, model)
+        # The ONLY honest skip left at this point is genuine
+        # absence: accelerate itself not importable (the class
+        # guard already covers torch/diffusers). Kavya's review
+        # of the first cut: the broad except converted ANY
+        # composition failure -- exactly the hook-interplay
+        # raise this leg exists to catch -- into a skip, so the
+        # canary could record 'skipped' where a fired T8 trigger
+        # belonged. Import absence skips; every other exception
+        # from applying the composition FAILS, as a trigger.
+        try:
+            from accelerate import cpu_offload
+        except ImportError as exc:
+            self.skipTest(
+                'accelerate is not importable in this posture '
+                '(%s); the composition it stands for is the '
+                'acceptance job surface' % (exc,))
+        cpu_offload(model,
+                    execution_device=torch.device('cpu'))
+        # Once composed, the contract must hold THROUGH a
+        # forward: a raise here, a non-fp8 block weight after
+        # it, or a non-bf16 transformer.dtype is a fired T8
+        # trigger and takes the group-offload fallback.
+        self.forward(torch, model)
+        for linear in self.block_linears(torch, model):
+            self.assertEqual(linear.weight.dtype,
+                             torch.float8_e4m3fn)
+        self.assertEqual(model.dtype, torch.bfloat16)
+
+
+def _real_export_stack():
+    try:
+        import av  # noqa: F401
+        import diffusers  # noqa: F401
+        from diffusers.utils import encode_video  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(
+    _real_export_stack(),
+    'pinned diffusers/av stack not importable in this posture; '
+    'runs for real in the unified env at the deploy canary '
+    '(the ftfy/VideoProcessor leg pattern)')
+class WanRealExporterTests(unittest.TestCase):
+    """The REAL-EXPORTER construction test: write_segment with
+    NO injected exporter on ~3 tiny synthetic frames produces a
+    real video.mp4 that re-opens (PyAV read-back: frame count
+    and fps match the call). Same posture honesty as the
+    layerwise class: skips without the stack, runs for real at
+    the deploy canary. The H3 leg drives the same encode_video
+    with the H3 engine's own call shape (decode.py's kwargs),
+    proving the writer H3 segments already use is the writer
+    the Wan default now shares -- side by side, one surface."""
+
+    def read_back(self, path):
+        import av
+        with av.open(str(path)) as container:
+            stream = container.streams.video[0]
+            count = sum(1 for _ in container.decode(stream))
+            rate = stream.average_rate
+        return count, rate
+
+    def test_write_segment_default_exporter_real_mp4(self):
+        from PIL import Image
+        frames = [Image.new('RGB', (64, 48), (i * 40, 20, 90))
+                  for i in range(3)]
+        adapter = WanAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = adapter.write_segment(frames, tmp, fps=24)
+            count, rate = self.read_back(out)
+        self.assertEqual(count, 3)
+        self.assertEqual(rate, 24)
+
+    def test_write_segment_numpy_frames_real_mp4(self):
+        import numpy as np
+        frames = np.zeros((3, 48, 64, 3), dtype=np.float32)
+        frames[..., 0] = 0.5
+        adapter = WanAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = adapter.write_segment(frames, tmp, fps=24)
+            count, rate = self.read_back(out)
+        self.assertEqual(count, 3)
+        self.assertEqual(rate, 24)
+
+    def test_h3_segment_writer_call_shape(self):
+        # The H3 engine's decode_to_file writes its segments
+        # via encode_video(frames, fps=FPS, output_path=str(p),
+        # audio=..., audio_sample_rate=...)
+        # (FreeVideo/freevideo_engine/decode.py:232,235). The
+        # same function under H3's own kwargs writes a readable
+        # mp4: the exporter Part D repoints Wan to is the one
+        # H3 already proves every segment.
+        from PIL import Image
+        from diffusers.utils import encode_video
+        frames = [Image.new('RGB', (64, 48), (10, 30, 50))
+                  for _ in range(3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = str(Path(tmp) / 'video.mp4')
+            encode_video(frames, fps=24, output_path=target,
+                         audio=None, audio_sample_rate=None)
+            count, rate = self.read_back(target)
+        self.assertEqual(count, 3)
+        self.assertEqual(rate, 24)
 
 
 class WanSteppingPipe:

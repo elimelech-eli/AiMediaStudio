@@ -78,6 +78,95 @@
   "refused": "model-cpu-offload",
   "catalog_loader_offload": "sequential-cpu-offload"
  },
+ "dtype_propagation": {
+  "purpose": "Why fp8 on this adapter is a STORAGE dtype and never a compute dtype (PR #89). The pinned pipeline believes transformer.dtype and propagates it into its own tensors; a whole-module fp8 load cast therefore poisons the latents, not just the weights. The adapter loads bf16 and applies upstream's layerwise casting (fp8 storage, bf16 compute), under which the dtype the pipeline reads is bf16 by the hook-aware rule recorded here. test_studio_model_swap.WanDtypePropagationTests holds this record against the catalog row and the adapter's load sequence, and WanLayerwiseRealStackTests exercises the recorded mechanism against the real stack where it is importable.",
+  "recorded": "2026-12-26",
+  "recorded_by": "PR #89 build (Maya) -- acceptance attempt six (2026-12-25) cleared every earlier wall under sequential offload and died at 97s inside the first convolution: 'RuntimeError: getCudnnDataTypeFromScalarType() not supported for Float8_e4m3fn'. The checkpoint is the official bf16 distribution (catalog record: DiT shards 19,999,224,632 bytes, no official quantized artifact); the fp8 existed only because the pre-#89 adapter cast the whole transformer at load. On Ampere (sm_86) no PyTorch path computes in fp8 -- cuDNN's convolution datatype mapper has no Float8 case on any generation, and torch._scaled_mm requires CC >= 8.9 -- so fp8 can only ever be storage on this card.",
+  "derivation": "Read from the pinned diffusers v0.40.0 sources at the tag: src/diffusers/pipelines/wan/pipeline_wan_i2v.py, src/diffusers/models/modeling_utils.py, src/diffusers/models/transformers/transformer_wan.py, src/diffusers/hooks/layerwise_casting.py, src/diffusers/pipelines/pipeline_utils.py.",
+  "pipeline_dtype_rule": {
+   "source": "src/diffusers/pipelines/wan/pipeline_wan_i2v.py",
+   "rule_line": 1298,
+   "rule": "transformer_dtype = self.transformer.dtype -- the pipeline takes the transformer's reported dtype as its own working dtype",
+   "cast_lines": {
+    "prompt_embeds": [1300, 1304],
+    "image_embeds": [1323],
+    "latent_model_input_expand_timesteps": [1434],
+    "latent_model_input_concat": [1447]
+   },
+   "consequence": "Whatever transformer.dtype reports is the dtype of the latents that reach patch_embedding (nn.Conv3d, transformer_wan.py:1103). A whole-module fp8 cast reports fp8; the latents arrive fp8; cuDNN refuses them. That was attempt six, end to end."
+  },
+  "hook_aware_dtype_rule": {
+   "source": "src/diffusers/models/modeling_utils.py",
+   "function": "ModelMixin.get_parameter_dtype",
+   "lines": [306, 403],
+   "hook_check_lines": [314, 330],
+   "rule": "get_parameter_dtype checks for a layerwise-casting hook FIRST and returns the hook's compute_dtype when one is installed; only without hooks does it fall back to the first parameter's dtype. Under layerwise casting, transformer.dtype therefore reports the COMPUTE dtype (bf16), and the pipeline rule above keeps the latents bf16."
+  },
+  "layerwise_casting": {
+   "source": "src/diffusers/models/modeling_utils.py",
+   "function": "ModelMixin.enable_layerwise_casting",
+   "line": 809,
+   "signature": ["storage_dtype", "compute_dtype", "skip_modules_pattern", "skip_modules_classes", "non_blocking"],
+   "skip_union_lines": [907, 924],
+   "skip_union": "The effective skip set is the union of DEFAULT_SKIP_MODULES_PATTERN, the model's _skip_layerwise_casting_patterns and the model's _keep_in_fp32_modules.",
+   "default_skip_modules_pattern": ["pos_embed", "patch_embed", "norm", "^proj_in$", "^proj_out$"],
+   "default_skip_source": "src/diffusers/hooks/layerwise_casting.py:53",
+   "hook_behavior": {
+    "source": "src/diffusers/hooks/layerwise_casting.py (LayerwiseCastingHook)",
+    "initialize_hook": "casts the hooked module to storage_dtype at apply time -- at-rest storage dtype is assertable immediately after enable_layerwise_casting returns",
+    "pre_forward": "casts the hooked module to compute_dtype",
+    "post_forward": "casts the hooked module back to storage_dtype"
+   },
+   "wan_model_declarations": {
+    "source": "src/diffusers/models/transformers/transformer_wan.py",
+    "_skip_layerwise_casting_patterns": {"line": 1004, "value": ["patch_embedding", "condition_embedder", "norm"]},
+    "_keep_in_fp32_modules": {"line": 1008, "value": ["rope", "time_embedder", "scale_shift_table", "norm1", "norm2", "norm3"]}
+   },
+   "adapter_call": "transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16) -- applied to the bf16-loaded transformer immediately after its from_pretrained, before pipeline assembly and before enable_sequential_cpu_offload (the documented order). No hand-rolled per-module casting exists in the adapter."
+  },
+  "loader_semantics": {
+   "key": "loader.transformer_dtype (catalog row video-wan22-ti2v-5b)",
+   "fp8-e4m3": "REDEFINED by PR #89: storage-only fp8 via layerwise casting over a bf16 load. The key and value are unchanged; the whole-module load cast they named before PR #89 no longer exists.",
+   "bf16_or_absent": "plain bf16 load, no casting hooks",
+   "any_other_value": "refused by name at load, beside the offload refusal, before any component loads (a named behavior change: before PR #89 an unknown value silently meant bf16)"
+  },
+  "offload_composition": {
+   "decision": "sequential-cpu-offload KEPT (PR #88's decision stands; PR #89 changes no offload surface)",
+   "sequential_mechanism": "DiffusionPipeline.enable_sequential_cpu_offload (src/diffusers/pipelines/pipeline_utils.py:2445) applies accelerate.cpu_offload per pipeline component (line 2565) and itself refuses a CPU-only device, so the construction test composes layerwise casting with the per-component accelerate.cpu_offload call it performs, in the adapter's order (layerwise first, offload second).",
+   "evidence": "No fallback trigger has fired: attempt six proved sequential offload itself loads and runs (it died on the fp8 dtype, not the offload), and the composition triggers below are armed in WanLayerwiseRealStackTests, which runs for real in the unified env at the deploy canary (it skips where torch/diffusers are absent).",
+   "fallback_triggers": [
+    "a transformer block Linear's at-rest dtype is not fp8 under the composition",
+    "transformer.dtype is not bf16 under the composition",
+    "a hooked block's composed forward raises, or returns without restoring fp8 storage"
+   ],
+   "fallback": "group offload on the transformer instead of pipeline-wide sequential: ModelMixin.enable_group_offload (modeling_utils.py:964) / DiffusionPipeline.enable_group_offload (pipeline_utils.py:2568) with offload_type='block_level', num_blocks_per_group=1; the catalog loader declaration and offload_contract move together with it. A trigger firing at the canary takes this fallback as the pre-named follow-up BEFORE any acceptance job -- it is not discovered on a job."
+  }
+ },
+ "export_surface": {
+  "purpose": "The Wan segment writer's default exporter and the dependency that decides it (PR #89). A generation that survives sampling still has to WRITE its mp4; the previous default exporter names a dependency this repo does not carry anywhere, so the first successful generation would have died at the write. The record below is what write_segment now relies on, and test_studio_model_swap.WanRealExporterTests exercises it against the real stack where it is importable.",
+  "recorded": "2026-12-26",
+  "recorded_by": "PR #89 build (Maya) -- the fp8 research pass (2026-12-26) grepped the whole repo for the exporter's dependency closure before the fix was designed: zero 'imageio' occurrences anywhere, and no opencv in any constraints file or pyproject.",
+  "derivation": "Read from the pinned diffusers v0.40.0 source at the tag: src/diffusers/utils/export_utils.py (export_to_video at line 263, encode_video at line 539); dependency pins read from this repo's FreeVideo/pyproject.toml and constraints files; the H3 call sites read from this repo's FreeVideo/freevideo_engine/decode.py.",
+  "default_exporter": {
+   "name": "encode_video",
+   "import": "from diffusers.utils import encode_video (re-exported from diffusers.utils.export_utils)",
+   "source": "src/diffusers/utils/export_utils.py:539",
+   "signature": ["video", "fps", "output_path", "audio", "audio_sample_rate", "video_chunks_number"],
+   "returns": "None -- write_segment returns the target path itself",
+   "backend": "PyAV only: av.open(output_path, 'w'), libx264, yuv420p. av==18.1.0 is pinned in FreeVideo/pyproject.toml and in constraints/{unified,windows-unified,windows-portable,encoder,engine,macos-runtime}.txt -- no new dependency.",
+   "accepted_inputs": "list[PIL.Image] (RGB assumed), numpy float array in [0,1] (scaled by 255), or torch tensor",
+   "adapter_seam": "write_segment adapts encode_video through a closure so the injected-exporter seam keeps its (frames, target, fps=...) convention byte-identical: encode_video(frames, fps=int(fps), output_path=str(target))."
+  },
+  "h3_shares_this_writer": {
+   "claim": "The H3 engine's segment writer already writes through this exact function, so the Wan default now shares H3's proven writer rather than introducing a second one (side by side, one surface).",
+   "evidence": "FreeVideo/freevideo_engine/decode.py:19 'from diffusers.utils.export_utils import encode_video'; call sites decode.py:232 and decode.py:235 use encode_video(frames, fps=FPS, output_path=str(path), audio=..., audio_sample_rate=...) -- the same function with the same fps/output_path kwargs the Wan closure uses (Wan segments carry no audio track). macos_decode.py:40,132,135 mirrors it."
+  },
+  "retired_exporter": {
+   "name": "export_to_video",
+   "source": "src/diffusers/utils/export_utils.py:263",
+   "why_retired": "At v0.40.0 it requires imageio (with imageio-ffmpeg) and otherwise falls back to a legacy OpenCV path that raises ImportError without opencv. NEITHER dependency exists anywhere in this repo (zero 'imageio' occurrences; no opencv pin in any constraints file or pyproject), so the previous default could not have written a single mp4 in any Studio environment. It remains in the diffusers.utils export record above -- it still exists in the pinned library; the adapter simply no longer imports it."
+  }
+ },
  "modules": {
   "torch": {
    "kind": "module",

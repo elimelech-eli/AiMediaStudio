@@ -261,6 +261,38 @@ def write_json(path, value):
     from studio_files import atomic_json
     return atomic_json(path,value)
 
+def _reset_peak_vram():
+    # Peak-VRAM telemetry (PR #89): zero the CUDA peak-allocation
+    # counter so the next read measures one generation window.
+    # Telemetry never fails a job: any posture without a usable
+    # counter (no torch, no CUDA, a stubbed torch) simply yields
+    # no measurement, and the job record carries no peak field.
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+            return True
+    except Exception:
+        pass
+    return False
+
+def _peak_vram_mib():
+    # The generation window's peak device allocation in MiB, or
+    # None when unmeasurable in this posture (see
+    # _reset_peak_vram). Read in finish_wan_video's finally so
+    # the number lands on the record on success, failure AND
+    # cancel alike; it is the peak TOTAL device allocation
+    # during the window (the load happened before the reset, so
+    # residency is not billed to the job), comparable against
+    # the catalog's gpu_mib admission bound.
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return round(torch.cuda.max_memory_allocated()/1048576)
+    except Exception:
+        pass
+    return None
+
 def _thread_in_action(guid, fn, *args):
     # Worker/finish threads do not inherit the caller's contextvars;
     # re-enter the job's action scope explicitly so the thread's log
@@ -1035,6 +1067,18 @@ class Studio:
         # completion tail mirrors finish(): attach_media on success,
         # the underlying error text on the record on failure, the
         # video lock released either way.
+        # Peak telemetry state (PR #89), judged in the finally:
+        # peak_reset records whether the counter reset actually
+        # happened, peak_baseline is the post-reset reading the
+        # window must ADVANCE past to file anything, and
+        # peak_signal collects the adapter's progress reports --
+        # its own testimony that the pipeline ran. Kavya's review
+        # of the first cut: filing every non-None read let a job
+        # that died before any CUDA work file 0 (or a stale
+        # baseline after a failed reset) as its 'peak'.
+        peak_reset=False
+        peak_baseline=None
+        peak_signal=[]
         try:
             from PIL import Image
             with Image.open(frame_path) as opened:frame=opened.copy()
@@ -1051,7 +1095,25 @@ class Studio:
             # (job 258b0fbf). Cleared in the finally: the hook
             # belongs to this job, not to the resident adapter.
             workspace_id=row['settings'].get('workspace_id')
-            adapter.progress=lambda message:LOG.record('info','video','Wan generation progress: '+message,workspace_id,row['id'])
+            def _progress(message):
+                # The hook still lands in the events log exactly
+                # as before; it ALSO records the peak telemetry's
+                # work signal -- a stage/step report from the
+                # adapter proves the pipeline genuinely ran.
+                peak_signal.append(message)
+                LOG.record('info','video','Wan generation progress: '+message,workspace_id,row['id'])
+            adapter.progress=_progress
+            # Peak telemetry (PR #89): the counter resets HERE --
+            # after residency/load (not this job's to bill),
+            # immediately before the generation call -- and is
+            # read in the finally below, so the filed peak
+            # covers exactly this generation window on every
+            # terminal path. The reset's outcome and the
+            # post-reset baseline are captured, not discarded:
+            # the finally files only a measurement this window
+            # provably made.
+            peak_reset=_reset_peak_vram()
+            if peak_reset:peak_baseline=_peak_vram_mib()
             result=adapter.generate_segment(**call)
             adapter.write_segment(result,folder)
             if not (folder/'video.mp4').is_file():raise ValueError('Wan adapter finished without producing video.mp4')
@@ -1071,6 +1133,23 @@ class Studio:
         finally:
             try:adapter.progress=None
             except Exception:pass
+            # Peak telemetry (PR #89): read BEFORE the record is
+            # filed below, on every terminal path -- success,
+            # failure and cancel alike -- but filed only when
+            # the measurement is honest: the reset succeeded AND
+            # this window provably did CUDA work, shown by the
+            # counter advancing past its post-reset baseline or
+            # by the adapter's progress signal (the pipeline
+            # ran). A failure before any CUDA work, a reading
+            # that never rose past the baseline, or a failed
+            # reset files NOTHING: an absent field is the truth,
+            # a borrowed number is not. Never an error.
+            peak_mib=_peak_vram_mib()
+            if (peak_reset and peak_mib is not None
+                    and (peak_signal
+                         or (peak_baseline is not None
+                             and peak_mib>peak_baseline))):
+                row['peak_vram_mib']=peak_mib
             LOG.record('error' if row.get('status')=='failed' else 'info','video','Wan video generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
             if row.get('status')=='completed':
                 from studio_media import attach_media;attach_media(row,folder)

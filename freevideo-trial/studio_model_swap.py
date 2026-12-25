@@ -1664,14 +1664,15 @@ class WanAdapter:
 
     Loads the official diffusers distribution (a folder model) the
     8GB way, per the catalog entry's declared loader options: the
-    DiT (transformer) loads as fp8-e4m3 -- a load-time cast of the
-    official bf16 weights, halving its resident weight bytes (there
-    is no official quantized artifact, and the GGUF/FP8-file builds
-    that exist target loaders the Studio does not have; see the
-    catalog row's decision note) -- the umt5-xxl text encoder stays
-    bf16 pinned to CPU, the VAE decodes tiled + sliced, and the
-    pipeline runs under sequential CPU offload (PR #88; the
-    Offload paragraph below). Heavy imports are lazy,
+    DiT (transformer) loads in bf16 and, when the loader declares
+    it, is put under diffusers' layerwise casting with fp8-e4m3
+    as a STORAGE-ONLY dtype (PR #89; the Dtype paragraph below --
+    there is no official quantized artifact, and the GGUF/FP8-file
+    builds that exist target loaders the Studio does not have;
+    see the catalog row's decision note) -- the umt5-xxl text
+    encoder stays bf16 pinned to CPU, the VAE decodes tiled +
+    sliced, and the pipeline runs under sequential CPU offload
+    (PR #88; the Offload paragraph below). Heavy imports are lazy,
     exactly like SdxlAdapter: this module imports clean with no
     torch/diffusers present, and a missing install or missing stack
     is a stated SwapError, never an import-time crash.
@@ -1727,6 +1728,46 @@ class WanAdapter:
     wan_pinned_api.json (offload_contract); the live peak under
     sequential offload is measured by no repo record -- the
     acceptance job is its canary.
+
+    Dtype (PR #89): fp8 is a STORAGE format on this adapter,
+    never a compute dtype. Before PR #89 the loader's fp8-e4m3
+    declaration was honored as a whole-module load-time cast
+    (torch_dtype=torch.float8_e4m3fn), which made
+    transformer.dtype REPORT fp8 -- and the pinned pipeline
+    believes that report: pipeline_wan_i2v.py reads
+    transformer.dtype and casts its prompt embeds, image embeds
+    and latents to it, so fp8 latents reached patch_embedding (a
+    Conv3d) and cuDNN refused them (acceptance attempt six,
+    2026-12-25: "getCudnnDataTypeFromScalarType() not supported
+    for Float8_e4m3fn"). On this card (Ampere) no PyTorch kernel
+    executes fp8 at all; fp8 can only ever be how weights REST.
+    The load now always builds the transformer in bf16 and, for
+    the catalog's 'fp8-e4m3' declaration, calls
+    transformer.enable_layerwise_casting(storage_dtype=fp8,
+    compute_dtype=bf16): upstream's hooks (pinned diffusers
+    0.40.0) keep each hooked leaf's weights in fp8 at rest and
+    upcast per forward, skipping patch_embedding /
+    condition_embedder / norm modules (the model's own declared
+    skip lists), and get_parameter_dtype is hook-aware, so
+    transformer.dtype reads bf16 and the pipeline keeps its
+    latents bf16. The loader key keeps its name and value; its
+    MEANING is redefined by this paragraph: 'fp8-e4m3' now names
+    the storage dtype under layerwise casting, never a load
+    cast. 'bf16' loads plain bf16 with no casting. Any other
+    value is refused by name before anything loads, exactly
+    like the offload refusal below. The propagation rule, the
+    hook rule and the model's skip lists are pinned in
+    wan_pinned_api.json (dtype_propagation).
+
+    Export (PR #89): write_segment's default exporter is
+    diffusers' encode_video -- the PyAV path (av==18.1.0 is
+    pinned house-wide), the same writer the H3 engine's
+    decode_to_file already uses. The previous default,
+    export_to_video, requires imageio+imageio-ffmpeg (or an
+    OpenCV fallback); NEITHER exists anywhere in this repo, so
+    the first successful generation would have died at the mp4
+    write. The retired surface is recorded in
+    wan_pinned_api.json (export_surface).
 
     Heartbeat + throat (PR #88): generate_segment always passes
     a callback_on_step_end to the pipeline. The callback reports
@@ -1862,16 +1903,44 @@ class WanAdapter:
                 'Wan 2.2 load refused: unknown offload mode '
                 '%r (this adapter applies sequential CPU '
                 'offload only)' % (offload,))
+        # The dtype contract (PR #89; see the class docstring's
+        # Dtype paragraph): the transformer ALWAYS loads in
+        # bf16. The loader's transformer_dtype names a STORAGE
+        # policy, never a load cast: 'fp8-e4m3' puts the loaded
+        # transformer under layerwise casting (fp8 at rest,
+        # bf16 per forward, transformer.dtype reading bf16);
+        # 'bf16' (or an absent key) loads plain bf16. Before
+        # PR #89 'fp8-e4m3' was a whole-module fp8 load cast
+        # and any other value silently meant bf16; an unknown
+        # value is now refused by name here, beside the offload
+        # refusal, before any component loads.
+        dtype_mode = loader.get('transformer_dtype') or 'bf16'
+        if dtype_mode not in ('bf16', 'fp8-e4m3'):
+            raise SwapError(
+                'Wan 2.2 load refused: unknown transformer '
+                'dtype mode %r (this adapter loads bf16 and '
+                'optionally stores fp8 under layerwise casting; '
+                'a load-time fp8 cast is the PR #89 defect)'
+                % (dtype_mode,))
         try:
-            transformer_dtype = torch.bfloat16
-            if loader.get('transformer_dtype') == 'fp8-e4m3':
-                transformer_dtype = torch.float8_e4m3fn
             text_encoder = UMT5EncoderModel.from_pretrained(
                 path, subfolder='text_encoder',
                 torch_dtype=torch.bfloat16)
             transformer = WanTransformer3DModel.from_pretrained(
                 path, subfolder='transformer',
-                torch_dtype=transformer_dtype)
+                torch_dtype=torch.bfloat16)
+            if dtype_mode == 'fp8-e4m3':
+                # Storage-only fp8 (PR #89): upstream's hooks
+                # keep each hooked leaf's weights fp8 at rest
+                # and upcast to bf16 per forward; the model's
+                # own skip lists keep patch_embedding,
+                # condition_embedder and the norms in bf16.
+                # Applied to the loaded transformer BEFORE
+                # pipeline assembly and before sequential
+                # offload is enabled -- the documented order.
+                transformer.enable_layerwise_casting(
+                    storage_dtype=torch.float8_e4m3fn,
+                    compute_dtype=torch.bfloat16)
             vae = AutoencoderKLWan.from_pretrained(
                 path, subfolder='vae', torch_dtype=torch.float32)
             # from_pretrained reads the folder's model_index.json
@@ -2070,12 +2139,29 @@ class WanAdapter:
                       exporter=None):
         """Export segment frames to <folder>/video.mp4 -- the
         artifact name the segment workflow's finish/join/audit
-        stages already read. Returns the file path."""
+        stages already read. Returns the file path.
+
+        The default exporter (PR #89) is diffusers'
+        encode_video -- the PyAV writer (av==18.1.0 is pinned
+        house-wide), the same function the H3 engine's
+        decode_to_file writes its segments through. The previous
+        default, export_to_video, requires imageio +
+        imageio-ffmpeg (or an OpenCV fallback); neither exists
+        anywhere in this repo, so a successful generation would
+        have died at this write. encode_video's own call shape
+        is (video, fps, output_path) and it returns None, so the
+        default is adapted through a closure that keeps THIS
+        method's injected-exporter seam -- exporter(frames,
+        target, fps=...) -- byte-identical for existing callers
+        and tests."""
         from pathlib import Path
         target = Path(folder) / 'video.mp4'
         if exporter is None:
-            from diffusers.utils import export_to_video
-            exporter = export_to_video
+            from diffusers.utils import encode_video
+
+            def exporter(frames_, target_, fps):
+                encode_video(frames_, fps=int(fps),
+                             output_path=str(target_))
         exporter(frames, str(target),
                  fps=int(fps or self.SEGMENT_DEFAULTS['fps']))
         return str(target)
