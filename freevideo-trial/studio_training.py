@@ -502,6 +502,41 @@ def promote(root, checkpoint, name=None):
     return entry
 
 
+def resolve_catalog_lora(root, lora_id):
+    """Resolve a promoted catalog LoRA id to its file, SHA-verified.
+
+    The generation side (SDXL trained-LoRA jobs, PR #77) names a
+    LoRA by catalog id ONLY -- never a raw path from a job payload.
+    The resolver reads the same catalog promote() writes: an
+    unknown id, a recorded file that has gone missing, or a file
+    whose bytes no longer hash to the SHA promote() pinned are
+    stated ValueErrors, raised before any generation is attempted.
+    A LoRA whose provenance cannot be verified is never loaded
+    quietly on the catalog's say-so; the returned entry is the
+    catalog row itself (id, path, sha256, bytes, source).
+    """
+    if not isinstance(lora_id, str) or not lora_id:
+        raise ValueError('lora must name a training-catalog LoRA id')
+    for entry in catalog(root):
+        if entry.get('id') == lora_id:
+            path = Path(entry['path'])
+            if not path.is_file():
+                raise ValueError(
+                    'catalog LoRA %r is recorded but its file is '
+                    'missing: %s' % (lora_id, path))
+            actual = digest(path)
+            if actual != entry.get('sha256'):
+                raise ValueError(
+                    'catalog LoRA %r failed SHA-256 verification '
+                    '(catalog pins %s, the file hashes %s); refusing '
+                    'to load bytes the catalog did not pin'
+                    % (lora_id, entry.get('sha256'), actual))
+            return dict(entry)
+    raise ValueError(
+        'unknown training-catalog LoRA id %r (promote a training '
+        'checkpoint into the catalog first)' % (lora_id,))
+
+
 class TrainingService:
     def __init__(self, root, thermal=None, log=None, popen=subprocess.Popen, psutil_module='auto', models=None):
         self.root = Path(root); self.root.mkdir(parents=True, exist_ok=True)

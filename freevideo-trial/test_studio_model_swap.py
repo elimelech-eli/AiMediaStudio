@@ -15,16 +15,19 @@ from types import SimpleNamespace
 
 from studio_models import CATALOG, Models, registry, registry_entry
 from studio_model_swap import (FACEID_CLIP_COMPONENT,
-                               FACEID_LORA, FACEID_PROJECTION_NONE,
+                               FACEID_LORA, FACEID_LORA_ADAPTER,
+                               FACEID_PROJECTION_NONE,
                                FACEID_PROJECTION_PLAIN,
                                FACEID_PROJECTION_PLUS, FACEID_WEIGHT,
+                               TRAINED_LORA_ADAPTER,
                                ManagedAdapter, ModelResidency,
                                SdxlAdapter, SwapError,
-                               _align_clip_embeds_hook, build_prompt,
+                               _align_clip_embeds_hook,
+                               assert_kohya_lora_dialect, build_prompt,
                                clip_encoder_folder, faceid_clip_embeds,
                                faceid_embeds_entry,
                                faceid_plain_projection_spec,
-                               ip_adapter_target)
+                               ip_adapter_target, safetensors_keys)
 
 
 class FakeAdapter:
@@ -2377,6 +2380,491 @@ class SdxlQueueHopTests(unittest.TestCase):
         job = next(j for j in self.queue.doc['jobs']
                    if j['id'] == row['id'])
         self.assertEqual(job['status'], 'completed')
+
+
+def _write_lora_fixture(path, keys):
+    """A minimal safetensors file carrying exactly `keys`: JSON
+    header (8-byte little-endian length prefix) + zero payload.
+    Enough for the header-only dialect check; no tensor data is
+    ever read by the code under test."""
+    header = {}
+    offset = 0
+    for key in keys:
+        header[key] = {'dtype': 'F32', 'shape': [1],
+                       'data_offsets': [offset, offset + 4]}
+        offset += 4
+    head = json.dumps(header).encode('utf-8')
+    Path(path).write_bytes(len(head).to_bytes(8, 'little') + head
+                           + b'\x00' * offset)
+
+
+# The pinned ai-toolkit's SDXL save dialect (SPIKE.md Q2): kohya
+# keys, lora_unet_-prefixed for a UNet-only network save.
+KOHYA_FIXTURE_KEYS = [
+    'lora_unet_down_blocks_1_attentions_1_transformer_blocks_0_'
+    'attn1_to_q.lora_down.weight',
+    'lora_unet_down_blocks_1_attentions_1_transformer_blocks_0_'
+    'attn1_to_q.lora_up.weight',
+    'lora_unet_down_blocks_1_attentions_1_transformer_blocks_0_'
+    'attn1_to_q.alpha',
+    'lora_unet_up_blocks_0_attentions_1_transformer_blocks_0_'
+    'attn2_to_v.lora_down.weight']
+
+
+class _LoraPlainPipe(_VariantPipeBase):
+    """Recording pipe for the PR #77 tests: captures the LoRA
+    surface (load_lora_weights calls with their kwargs, and every
+    set_adapters call) the base stand-in discards."""
+
+    def __init__(self):
+        super().__init__()
+        self.lora_calls = []
+        self.adapters_set = []
+
+    def load_lora_weights(self, *args, **kwargs):
+        self.lora_calls.append((args, kwargs))
+
+    def set_adapters(self, *args, **kwargs):
+        self.adapters_set.append((args, kwargs))
+
+
+class _LoraControlNetPipe(_LoraPlainPipe):
+    pass
+
+
+class SdxlTrainedLoraBuildTests(unittest.TestCase):
+    """PR #77: the trained LoRA is a third build dimension --
+    (pipeline class, faceid, (lora id, scale) | None). A LoRA job
+    loads the queue-resolved file through load_lora_weights under
+    the name 'trained_lora' and states its weight via
+    set_adapters; the FaceID companion keeps its historical
+    UNNAMED load on every build without a trained LoRA, and is
+    named 'faceid' only on a stacked build, where both adapters
+    must be independently weighted (the bake-off's third arm:
+    trained LoRA + FaceID at ip_adapter_scale 0.8). Same boundary
+    discipline as SdxlNoRefFaceIdBuildTests: real load()/
+    generate(), recording pipes at the weight boundary."""
+
+    LORA_ID = 'nyxie-sdxl-500'
+    LORA_SHA = 'cd' * 32
+
+    def setUp(self):
+        import sys
+        from unittest import mock
+        self.mock = mock
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        tmp = Path(self.temp.name)
+        self.checkpoint = tmp / 'ckpt.safetensors'
+        self.checkpoint.write_bytes(b'x')
+        faceid = tmp / 'faceid'
+        faceid.mkdir()
+        (faceid / FACEID_WEIGHT).write_bytes(b'x')
+        (faceid / FACEID_LORA).write_bytes(b'x')
+        self.faceid = faceid
+        self.cn_dir = tmp / 'controlnet'
+        self.cn_dir.mkdir()
+        self.lora_dir = tmp / 'loras'
+        self.lora_dir.mkdir()
+        self.lora_file = self.lora_dir / 'nyxie-sdxl-500.safetensors'
+        _write_lora_fixture(self.lora_file, KOHYA_FIXTURE_KEYS)
+        fake_diffusers = SimpleNamespace(
+            StableDiffusionXLPipeline=_LoraPlainPipe,
+            StableDiffusionXLControlNetPipeline=_LoraControlNetPipe,
+            ControlNetModel=type(
+                'FakeControlNet', (),
+                {'from_pretrained': classmethod(
+                    lambda cls, p, **k: SimpleNamespace())}))
+        self.modules = {'torch': FakeTorch,
+                        'diffusers': fake_diffusers}
+
+    def load_adapter(self):
+        components = {'controlnet-openpose': str(self.cn_dir),
+                      'ip-adapter-faceid':
+                      str(self.faceid / FACEID_WEIGHT)}
+        entry = {'paths': [str(self.checkpoint)], 'loader': {},
+                 'components': components}
+        adapter = SdxlAdapter()
+        adapter._face_embedding = lambda ref: [0.02] * 512
+        import sys
+        with self.mock.patch.dict(sys.modules, self.modules):
+            adapter.load('image-sdxl-realvis', entry)
+        return adapter
+
+    def generate(self, adapter, prompt='a scene', **kwargs):
+        import sys
+        with self.mock.patch.dict(sys.modules, self.modules):
+            return adapter.generate(prompt, **kwargs)
+
+    def gen_lora(self, adapter, scale=0.7, **kwargs):
+        return self.generate(
+            adapter, lora_id=self.LORA_ID,
+            lora_path=str(self.lora_file),
+            lora_sha256=self.LORA_SHA, lora_scale=scale, **kwargs)
+
+    def test_initial_build_keeps_companion_unnamed(self):
+        # Side by side: load()'s historical build is untouched --
+        # companion loaded unnamed, set_adapters never called.
+        adapter = self.load_adapter()
+        self.assertIsInstance(adapter.pipe, _LoraControlNetPipe)
+        self.assertEqual(len(adapter.pipe.lora_calls), 1)
+        args, kwargs = adapter.pipe.lora_calls[0]
+        self.assertEqual(kwargs, {'weight_name': FACEID_LORA})
+        self.assertEqual(adapter.pipe.adapters_set, [])
+        self.assertIsNone(adapter._build_lora)
+
+    def test_lora_only_job_loads_named_at_scale(self):
+        adapter = self.load_adapter()
+        self.gen_lora(adapter, scale=0.7)
+        pipe = adapter.pipe
+        self.assertIsInstance(pipe, _LoraPlainPipe)
+        self.assertEqual(pipe.ip_calls, [])
+        self.assertEqual(
+            pipe.lora_calls,
+            [((str(self.lora_dir),),
+              {'weight_name': 'nyxie-sdxl-500.safetensors',
+               'adapter_name': TRAINED_LORA_ADAPTER})])
+        self.assertEqual(
+            pipe.adapters_set,
+            [(([TRAINED_LORA_ADAPTER],),
+              {'adapter_weights': [0.7]})])
+        self.assertEqual(adapter.variant_switches,
+                         ['plain+lora[nyxie-sdxl-500@0.7]'])
+        self.assertEqual(adapter._build_lora,
+                         ('nyxie-sdxl-500', 0.7))
+        self.assertEqual(adapter.lora_used,
+                         {'id': 'nyxie-sdxl-500', 'scale': 0.7})
+
+    def test_lora_job_and_plain_job_never_share_a_build(self):
+        adapter = self.load_adapter()
+        self.gen_lora(adapter, scale=0.7)
+        lora_pipe = adapter.pipe
+        # A following LoRA-less job switches OFF the LoRA build:
+        # it must not generate under the previous job's LoRA.
+        self.generate(adapter)
+        self.assertIsNot(adapter.pipe, lora_pipe)
+        self.assertIsInstance(adapter.pipe, _LoraPlainPipe)
+        self.assertEqual(adapter.pipe.lora_calls, [])
+        self.assertEqual(adapter.pipe.adapters_set, [])
+        self.assertIsNone(adapter._build_lora)
+        self.assertIsNone(adapter.lora_used)
+        # And a scale change alone is a build switch too.
+        self.gen_lora(adapter, scale=0.7)
+        self.gen_lora(adapter, scale=0.9)
+        self.assertEqual(
+            adapter.variant_switches,
+            ['plain+lora[nyxie-sdxl-500@0.7]', 'plain',
+             'plain+lora[nyxie-sdxl-500@0.7]',
+             'plain+lora[nyxie-sdxl-500@0.9]'])
+        self.assertEqual(adapter.lora_used,
+                         {'id': 'nyxie-sdxl-500', 'scale': 0.9})
+
+    def test_stack_arm_lora_plus_faceid_independent_scales(self):
+        # The bake-off's third arm at contract level: trained LoRA
+        # + FaceID, FaceID strength on ip_adapter_scale (0.8), the
+        # LoRA blend on set_adapters -- two dials, independent.
+        adapter = self.load_adapter()
+        self.gen_lora(adapter, scale=1.0, reference_image='ref.png',
+                      ip_adapter_scale=0.8)
+        pipe = adapter.pipe
+        self.assertIsInstance(pipe, _LoraPlainPipe)
+        self.assertEqual(adapter.variant_switches,
+                         ['plain+faceid+lora[nyxie-sdxl-500@1]'])
+        self.assertEqual(len(pipe.ip_calls), 1)
+        self.assertEqual(len(pipe.lora_calls), 2)
+        companion, trained = pipe.lora_calls
+        self.assertEqual(companion[1],
+                         {'weight_name': FACEID_LORA,
+                          'adapter_name': FACEID_LORA_ADAPTER})
+        self.assertEqual(trained[1],
+                         {'weight_name': 'nyxie-sdxl-500.safetensors',
+                          'adapter_name': TRAINED_LORA_ADAPTER})
+        self.assertEqual(
+            pipe.adapters_set,
+            [(([FACEID_LORA_ADAPTER, TRAINED_LORA_ADAPTER],),
+              {'adapter_weights': [1.0, 1.0]})])
+        self.assertEqual(pipe.scale, 0.8)
+        self.assertIn('ip_adapter_image_embeds', pipe.kwargs)
+        self.assertEqual(adapter.lora_used,
+                         {'id': 'nyxie-sdxl-500', 'scale': 1.0})
+
+    def test_companion_stays_unnamed_without_trained_lora(self):
+        # Byte-for-byte anchor for the pre-#77 reference path.
+        adapter = self.load_adapter()
+        self.generate(adapter, reference_image='ref.png')
+        pipe = adapter.pipe
+        self.assertEqual(len(pipe.lora_calls), 1)
+        self.assertEqual(pipe.lora_calls[0][1],
+                         {'weight_name': FACEID_LORA})
+        self.assertEqual(pipe.adapters_set, [])
+        self.assertIsNone(adapter.lora_used)
+
+    def test_pose_plus_lora_build(self):
+        adapter = self.load_adapter()
+        self.gen_lora(adapter, scale=0.7, pose_image='pose.png')
+        pipe = adapter.pipe
+        self.assertIsInstance(pipe, _LoraControlNetPipe)
+        self.assertEqual(pipe.kwargs['image'], 'pose.png')
+        self.assertEqual(adapter.variant_switches,
+                         ['controlnet+lora[nyxie-sdxl-500@0.7]'])
+        self.assertEqual(len(pipe.lora_calls), 1)
+        self.assertEqual(pipe.lora_calls[0][1]['adapter_name'],
+                         TRAINED_LORA_ADAPTER)
+
+    def test_partial_triple_and_orphan_scale_are_stated(self):
+        adapter = self.load_adapter()
+        with self.assertRaises(SwapError) as caught:
+            self.generate(adapter, lora_id='nyxie-sdxl-500')
+        self.assertIn('queue-resolved triple',
+                      str(caught.exception))
+        with self.assertRaises(SwapError) as caught:
+            self.generate(adapter, lora_id='nyxie-sdxl-500',
+                          lora_path=str(self.lora_file))
+        self.assertIn('queue-resolved triple',
+                      str(caught.exception))
+        with self.assertRaises(SwapError) as caught:
+            self.generate(adapter, lora_scale=0.5)
+        self.assertIn('without a LoRA', str(caught.exception))
+
+    def test_missing_lora_file_fails_the_build_named(self):
+        adapter = self.load_adapter()
+        with self.assertRaises(SwapError) as caught:
+            self.generate(
+                adapter, lora_id='nyxie-sdxl-500',
+                lora_path=str(Path(self.temp.name) / 'gone.safetensors'),
+                lora_sha256=self.LORA_SHA, lora_scale=1.0)
+        self.assertIn('trained LoRA file is missing',
+                      str(caught.exception))
+        self.assertIsNone(adapter._build_lora)
+
+    def test_wrong_dialect_fails_before_any_load(self):
+        bad = self.lora_dir / 'diffusers-dialect.safetensors'
+        _write_lora_fixture(bad, [
+            'unet.down_blocks.0.attentions.0.to_q.lora_A.weight',
+            'unet.down_blocks.0.attentions.0.to_q.lora_B.weight'])
+        adapter = self.load_adapter()
+        with self.assertRaises(SwapError) as caught:
+            self.generate(adapter, lora_id='nyxie-sdxl-500',
+                          lora_path=str(bad),
+                          lora_sha256=self.LORA_SHA, lora_scale=1.0)
+        self.assertIn('kohya', str(caught.exception))
+        self.assertIsNone(adapter._build_lora)
+
+
+class SdxlLoraDialectTests(unittest.TestCase):
+    """The kohya all-keys-prefixed detection assertion (PR #77,
+    test v): diffusers 0.40 converts a LoRA state dict iff EVERY
+    key carries a kohya prefix; the adapter asserts the same
+    dialect from the file header before loading. A toolkit
+    network-only save (UNet keys + alpha) satisfies it;
+    text-encoder keys (te1/te2) satisfy it; one foreign key
+    defeats it."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.dir = Path(self.temp.name)
+
+    def fixture(self, name, keys):
+        path = self.dir / name
+        _write_lora_fixture(path, keys)
+        return path
+
+    def test_toolkit_unet_only_save_satisfies_detection(self):
+        path = self.fixture('toolkit.safetensors', KOHYA_FIXTURE_KEYS)
+        self.assertEqual(assert_kohya_lora_dialect(path),
+                         KOHYA_FIXTURE_KEYS)
+
+    def test_text_encoder_keys_satisfy_detection(self):
+        keys = ['lora_te1_text_model_encoder_layers_0_self_attn_'
+                'k_proj.lora_down.weight',
+                'lora_te2_text_model_encoder_layers_0_self_attn_'
+                'q_proj.lora_up.weight',
+                'lora_te_text_model_encoder_layers_0_mlp_fc1.alpha']
+        path = self.fixture('with-te.safetensors', keys)
+        self.assertEqual(assert_kohya_lora_dialect(path), keys)
+
+    def test_one_foreign_key_defeats_detection(self):
+        path = self.fixture('mixed.safetensors',
+                            KOHYA_FIXTURE_KEYS
+                            + ['unet.something.lora_A.weight'])
+        with self.assertRaises(SwapError) as caught:
+            assert_kohya_lora_dialect(path)
+        self.assertIn('kohya', str(caught.exception))
+
+    def test_metadata_is_not_a_tensor_key(self):
+        path = self.dir / 'meta.safetensors'
+        header = {'__metadata__': {'format': 'pt'},
+                  KOHYA_FIXTURE_KEYS[0]: {
+                      'dtype': 'F32', 'shape': [1],
+                      'data_offsets': [0, 4]}}
+        head = json.dumps(header).encode('utf-8')
+        path.write_bytes(len(head).to_bytes(8, 'little') + head
+                         + b'\x00' * 4)
+        self.assertEqual(safetensors_keys(path),
+                         [KOHYA_FIXTURE_KEYS[0]])
+        self.assertEqual(assert_kohya_lora_dialect(path),
+                         [KOHYA_FIXTURE_KEYS[0]])
+
+    def test_empty_and_malformed_files_are_stated(self):
+        empty = self.fixture('empty.safetensors', [])
+        with self.assertRaises(SwapError) as caught:
+            assert_kohya_lora_dialect(empty)
+        self.assertIn('no tensor keys', str(caught.exception))
+        garbage = self.dir / 'garbage.safetensors'
+        garbage.write_bytes(b'not a safetensors file at all')
+        with self.assertRaises(SwapError):
+            assert_kohya_lora_dialect(garbage)
+
+
+class FakeLoraSdxlAdapter(FakeSdxlAdapter):
+    """FakeSdxlAdapter + the lora_used record the real adapter
+    stamps per job (PR #77): set from the generate kwargs exactly
+    as SdxlAdapter.generate sets it from the build in force."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lora_used = None
+
+    def generate(self, **kwargs):
+        if kwargs.get('lora_id'):
+            self.lora_used = {'id': kwargs['lora_id'],
+                              'scale': kwargs.get('lora_scale', 1.0)}
+        return super().generate(**kwargs)
+
+
+class SdxlLoraQueueHopTests(unittest.TestCase):
+    """PR #77 end to end through the real JobQueue: settings.lora
+    names a TRAINING-CATALOG id; the queue resolves it through
+    the same catalog promote() writes, verifies the SHA at
+    dispatch, and the resolved triple reaches the adapter. An
+    unknown id, a tampered file (SHA mismatch) or an out-of-range
+    scale fails the job clean with the reason BEFORE the adapter
+    ever generates. A LoRA-less job is byte-for-byte the pre-#77
+    hop."""
+
+    def setUp(self):
+        import studio
+        from workspace_store import WorkspaceStore
+        from studio_queue import JobQueue
+        import studio_training as tr
+        self.studio = studio
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = WorkspaceStore(Path(self.temp.name) / 'root')
+        self.w = self.store.create('SDXL LoRA hop test')['id']
+        folder = self.store.folder(self.w)
+        self.app = studio.Studio(folder)
+        self.adapter = FakeLoraSdxlAdapter()
+        hub = SimpleNamespace(
+            store=self.store, gate=threading.RLock(), reserved=False,
+            instances={}, busy=lambda **kw: False)
+        hub.studio = lambda w: self.app
+        self.queue = JobQueue(hub)
+        self.queue.available_gpu = lambda row: True
+        self.queue.residency = ModelResidency(
+            adapters={'sdxl-diffusers': self.adapter},
+            probe=lambda: 1 << 20)
+        self.folder = folder
+        # The catalog fixture, written the way PR #76's promote
+        # writes it: a real promote() of a training checkpoint
+        # into the very catalog root the queue resolves through.
+        source = (Path(self.store.root) / 'ckpt-src'
+                  / 'nyxieprime-sdxl_000000500.safetensors')
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b'trained-lora-bytes')
+        self.entry = tr.promote(self.queue.training.root,
+                                str(source), 'nyxie-sdxl-500')
+
+    def dispatch(self, settings):
+        row = self.queue.enqueue(self.w, 'image', settings)
+        self.queue.tick()
+        for _ in range(500):
+            if not self.app.image_current:
+                break
+            _time.sleep(0.01)
+        return row
+
+    def queue_row(self, row):
+        return next(j for j in self.queue.doc['jobs']
+                    if j['id'] == row['id'])
+
+    def saved_job(self, row):
+        return json.loads(
+            (self.folder / 'image-jobs' / row['id'] / 'job.json')
+            .read_text(encoding='utf-8'))
+
+    def test_lora_job_resolves_stamps_and_records(self):
+        row = self.dispatch(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=424242, lora='nyxie-sdxl-500',
+            lora_scale=0.8))
+        saved = self.saved_job(row)
+        self.assertEqual(saved['status'], 'completed',
+                         saved.get('message'))
+        self.assertEqual(len(self.adapter.calls), 1)
+        call = self.adapter.calls[0]
+        self.assertEqual(call['lora_id'], 'nyxie-sdxl-500')
+        self.assertEqual(call['lora_path'], self.entry['path'])
+        self.assertEqual(call['lora_sha256'], self.entry['sha256'])
+        self.assertEqual(call['lora_scale'], 0.8)
+        # The job record states the LoRA actually used.
+        self.assertEqual(saved['lora'],
+                         {'id': 'nyxie-sdxl-500', 'scale': 0.8})
+        self.assertEqual(saved['settings']['_lora_path'],
+                         self.entry['path'])
+        self.assertEqual(saved['settings']['lora_scale'], 0.8)
+
+    def test_unknown_lora_id_fails_clean_no_generation(self):
+        row = self.dispatch(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=424242, lora='no-such-lora'))
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('unknown training-catalog LoRA id',
+                      failed['message'])
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_sha_mismatch_fails_clean_no_generation(self):
+        Path(self.entry['path']).write_bytes(b'tampered bytes')
+        row = self.dispatch(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=424242, lora='nyxie-sdxl-500'))
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('SHA-256', failed['message'])
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_out_of_range_scale_fails_clean_no_generation(self):
+        row = self.dispatch(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=424242, lora='nyxie-sdxl-500',
+            lora_scale=3.5))
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('lora_scale', failed['message'])
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_no_lora_job_is_the_pre_77_hop(self):
+        row = self.dispatch(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=424242))
+        saved = self.saved_job(row)
+        self.assertEqual(saved['status'], 'completed',
+                         saved.get('message'))
+        self.assertEqual(len(self.adapter.calls), 1)
+        self.assertNotIn('lora_id', self.adapter.calls[0])
+        self.assertNotIn('lora', saved)
+        self.assertIsNone(saved['settings'].get('_lora_path'))
+
+    def test_direct_start_image_with_unresolved_lora_refused(self):
+        self.app.swap_residency = sdxl_residency(self.adapter)
+        with self.assertRaises(ValueError) as caught:
+            self.app.start_image(dict(
+                prompt='A portrait', model_id='image-sdxl-realvis',
+                images=[], lora='nyxie-sdxl-500'))
+        self.assertIn('not resolved', str(caught.exception))
+        self.assertEqual(self.adapter.calls, [])
 
 
 VITH_META = {'sha': '018e402774aeeddd60609b4ecdb7e298259dc729',

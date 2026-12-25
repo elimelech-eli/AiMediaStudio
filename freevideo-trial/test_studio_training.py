@@ -575,5 +575,54 @@ config:
         self.wait_drained(service)
 
 
+class ResolveCatalogLoraTests(unittest.TestCase):
+    """PR #77: generation resolves a trained LoRA through the
+    SAME catalog promote() writes -- by id, with the file's bytes
+    verified against the SHA promote() pinned. The fixture is a
+    real promote() of a training checkpoint, so resolver and
+    promoter can never drift onto different catalogs."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / 'lora-training'
+        source = (Path(self.temp.name) / 'job-x' / 'output'
+                  / 'nyxieprime-sdxl_000000500.safetensors')
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'trained-lora-bytes')
+        self.entry = tr.promote(self.root, str(source),
+                                'nyxie-sdxl-500')
+
+    def test_resolves_the_promoted_entry(self):
+        got = tr.resolve_catalog_lora(self.root, 'nyxie-sdxl-500')
+        self.assertEqual(got['id'], 'nyxie-sdxl-500')
+        self.assertEqual(got['path'], self.entry['path'])
+        self.assertEqual(got['sha256'], self.entry['sha256'])
+
+    def test_unknown_id_is_a_stated_refusal(self):
+        with self.assertRaises(ValueError) as caught:
+            tr.resolve_catalog_lora(self.root, 'no-such-lora')
+        self.assertIn('unknown training-catalog LoRA id',
+                      str(caught.exception))
+
+    def test_missing_file_is_a_stated_refusal(self):
+        Path(self.entry['path']).unlink()
+        with self.assertRaises(ValueError) as caught:
+            tr.resolve_catalog_lora(self.root, 'nyxie-sdxl-500')
+        self.assertIn('missing', str(caught.exception))
+
+    def test_sha_mismatch_is_a_stated_refusal(self):
+        Path(self.entry['path']).write_bytes(b'tampered bytes')
+        with self.assertRaises(ValueError) as caught:
+            tr.resolve_catalog_lora(self.root, 'nyxie-sdxl-500')
+        self.assertIn('SHA-256', str(caught.exception))
+
+    def test_empty_id_is_a_stated_refusal(self):
+        with self.assertRaises(ValueError):
+            tr.resolve_catalog_lora(self.root, '')
+        with self.assertRaises(ValueError):
+            tr.resolve_catalog_lora(self.root, None)
+
+
 if __name__ == '__main__':
     unittest.main()
