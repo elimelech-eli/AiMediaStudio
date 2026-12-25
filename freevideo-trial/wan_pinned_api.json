@@ -52,6 +52,17 @@
   "adapter_call_kwargs": ["prompt", "negative_prompt", "height", "width", "num_frames", "num_inference_steps", "guidance_scale", "image", "generator"],
   "adapter_call_note": "Every kwarg WanAdapter.generate_segment can pass (image and generator conditional). All are in WanImageToVideoPipeline's recorded surface; all but image are in WanPipeline's. The class/frame mismatch is therefore the ONLY nonconforming combination, and generate_segment now refuses it by name in both directions before the call."
  },
+ "frame_channel_contract": {
+  "purpose": "The channel agreement between a first frame's mode, the Wan VAE's patchify, and the TI2V checkpoint's own configs (PR #87). The vendored VideoProcessor never converts a frame to RGB, so the frame's own channels ARE the video condition's channels; prepare_latents patchifies them by patch_size^2 before the VAE encoder's conv_in, whose in_channels the checkpoint's vae/config.json declares for patchified RGB. WanAdapter.generate_segment therefore normalizes every non-RGB PIL frame to RGB at the adapter seam, and test_studio_model_swap.WanFrameChannelContractTests holds this record, the adapter's forwarded frame, and (where the stack is importable) the real processor's default against each other.",
+  "recorded": "2026-12-25",
+  "recorded_by": "PR #87 build (Maya) -- the #86 acceptance retry (job 5aab6af0, 2026-12-25) routed, loaded, testified and survived prompt cleaning, then died in the VAE encode: the keeper frame 86737291adb147b3ae46744ebf17daa5.png is an RGBA PNG (832x1216, alpha 237-255), forwarded unchanged; its 4 channels patchified to 16 against a conv_in built for 12.",
+  "derivation": "vae/config.json and transformer/config.json values read from the installed TI2V-5B folder on Eli's PC by the PR #87 diagnosis (2026-12-25): vae in_channels=12, z_dim=48, base_dim=160, latents_mean length 48; transformer in_channels=48 -- internally consistent end to end (z_dim == transformer in_channels == len(latents_mean); in_channels == 3 x patch_size^2). The processor facts are from the vendored diffusers tree on the PC: video_processor.py carries no __init__ override (line 25) and image_processor.py's do_convert_rgb defaults False (line 116, gate at line 690), so no conversion ever happens between the adapter's kwargs and prepare_latents.",
+  "checkpoint": "Wan-AI/Wan2.2-TI2V-5B-Diffusers @ b8fff7315c768468a5333511427288870b2e9635",
+  "vae_config": {"in_channels": 12, "z_dim": 48, "base_dim": 160, "latents_mean_len": 48, "patch_size": 2},
+  "transformer_config": {"in_channels": 48},
+  "frame_channels": {"RGB": 3, "RGBA": 4},
+  "video_processor": {"do_convert_rgb_default": false}
+ },
  "modules": {
   "torch": {
    "kind": "module",
