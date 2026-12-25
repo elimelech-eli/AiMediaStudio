@@ -600,6 +600,12 @@ class Studio:
             # its engine value without the LoRA at all, so a named
             # LoRA simply never drove the generation).
             if options.get('lora') and not options.get('_lora_path'):raise ValueError("Qwen LoRA '%s' is not resolved; LoRA jobs must run through the queue so the training-catalog id is resolved and SHA-verified at dispatch first."%options.get('lora'))
+            # Per-job Base DiT (PR #82): naming 'image-dit-base'
+            # without the queue's dispatch stamp is refused by
+            # name, never silently served by the Turbo runner --
+            # the queue verifies the Base pack file is installed
+            # and stamps '_dit_mode' from the model_id alone.
+            if model_id=='image-dit-base' and not options.get('_dit_mode'):raise ValueError("Base DiT model 'image-dit-base' is not resolved; per-job DiT jobs must run through the queue so the base DiT install is verified and the mode is stamped at dispatch first.")
             if not self.image_info()['ready']:raise ValueError('Image model is still downloading or needs repair.')
             from freevideo_engine.image_gen.service import Service
             if self.image_service is None:
@@ -625,6 +631,19 @@ class Studio:
                 scale=1.0 if scale is None else float(scale)
                 value.update(lora=options['lora'],lora_scale=scale,_lora_path=options['_lora_path'],_lora_sha256=options.get('_lora_sha256'))
                 value['_trained_lora']=dict(id=options['lora'],path=options['_lora_path'],sha256=options.get('_lora_sha256'),strength=scale)
+            if options.get('_dit_mode'):
+                # Per-job Base DiT (PR #82): the engine request's
+                # DiT mode is minted HERE, from the queue's dispatch
+                # stamp alone -- a 'dit' key in the job payload is
+                # never read, so the payload cannot choose a DiT.
+                # Both keys persist in the row settings (below), so
+                # a checkpoint resume rebuilds the same request and
+                # re-selects the same DiT. Jobs without the stamp
+                # send no 'dit' at all: the engine keeps resolving
+                # the global toggle (env > dit-choice.json > turbo)
+                # exactly as before this PR.
+                if options['_dit_mode'] not in ('base','turbo'):raise ValueError('Unknown per-job DiT mode %r; the queue stamps base or turbo.'%options['_dit_mode'])
+                value['dit']=options['_dit_mode'];value['_dit_mode']=options['_dit_mode']
             identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=image_jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
             action=previous.get('action') or _queued_action(image_jobs_root(),options.get('_queued_id'))
@@ -658,7 +677,13 @@ class Studio:
                     source=(uploads_root()/state['file']).resolve()
                     if not source.is_relative_to(uploads_root().resolve()):raise ValueError('Invalid result path')
                     name=uuid.uuid4().hex+'.png';shutil.copyfile(source,uploads_root()/name)
-                    row.update(status='completed',image=name);break
+                    row.update(status='completed',image=name)
+                    # The DiT mode the runner actually loaded (PR
+                    # #82), reported by the worker itself: the
+                    # finished record states the mode that ran, not
+                    # merely the mode that was asked for.
+                    if state.get('dit_mode'):row['dit_mode']=state['dit_mode']
+                    break
                 if state['phase'] in ('failed','cancelled'):
                     row.update(status=state['phase'],message=state.get('error','Image cancelled'))
                     if state.get('error_detail'):row['error_detail']=state['error_detail']
