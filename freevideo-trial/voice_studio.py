@@ -9,6 +9,15 @@ def write(path,value):
     from studio_files import atomic_json
     return atomic_json(path,value)
 
+def read(path):
+    # The reader's side of the shared-file contract (PR #89):
+    # voice job.json files are written through write()/atomic_json
+    # above and by the queue's write_job, and read here -- the
+    # monitor loop polls one every 0.5s while a job runs -- under
+    # the writer's exact bounded sharing tolerance (studio_files).
+    from studio_files import read_json
+    return read_json(path)
+
 def join_audio(paths,target,gap_ms=250):
     if type(gap_ms) is not int or not 0<=gap_ms<=5000:raise ValueError('Pause must be between 0 and 5,000 milliseconds')
     parameters=None
@@ -33,7 +42,7 @@ class VoiceStudio:
         self.local_profiles=self.root/'profiles';self.local_profiles.mkdir(parents=True,exist_ok=True)
         self.current=None;self.process=None;self.lock=threading.RLock();self.other_busy=busy;self.release=release
         for path in self.jobs.glob('*/job.json'):
-            row=json.loads(path.read_text(encoding='utf-8'))
+            row=read(path)
             if row['status']=='running':row.update(status='interrupted',message='Studio stopped before speech finished.');write(path,row)
     def valid_profile(self,folder,include_trashed=False):
         try:
@@ -85,7 +94,7 @@ class VoiceStudio:
             result=[]
             for path in sorted(folder.glob('*/'+filename),key=lambda p:p.stat().st_mtime,reverse=True)[:100]:
                 try:
-                    row=json.loads(path.read_text(encoding='utf-8'))
+                    row=read(path)
                     if not isinstance(row,dict):continue
                     if row.get('hidden') or (filename=='job.json' and row.get('status')=='completed' and not (path.parent/'audio.wav').is_file()):continue
                     if filename=='profile.json':
@@ -96,7 +105,7 @@ class VoiceStudio:
             return result
         return dict(active=self.current,jobs=rows(self.jobs,'job.json'),profiles=rows(self.local_profiles,'profile.json'),retained_profiles=[row['id'] for folder in self.local_profiles.iterdir() if folder.is_dir() and (row:=self.valid_profile(folder)) and row.get('library_hidden')])
     def completed(self,identifier,chain=False):
-        row=json.loads(self.file('jobs',identifier,'job.json').read_text(encoding='utf-8'))
+        row=read(self.file('jobs',identifier,'job.json'))
         if row['status']!='completed':raise ValueError('Choose a completed audio clip')
         return row,self.file('jobs',identifier,'combined.wav' if chain and row.get('combined') else 'audio.wav')
     def join(self,value):
@@ -127,7 +136,7 @@ class VoiceStudio:
             with self.lock:self.current=None
     def save_profile(self,identifier,name,scope='workspace'):
         if not isinstance(name,str) or not 1<=len(name.strip())<=80:raise ValueError('Enter a voice name of up to 80 characters')
-        row=json.loads(self.file('jobs',identifier,'job.json').read_text(encoding='utf-8'))
+        row=read(self.file('jobs',identifier,'job.json'))
         if row['status']!='completed' or row['settings']['action']!='design':raise ValueError('Select a completed voice-design sample')
         if scope!='workspace':raise ValueError('Save voices in the current project; shared voice saving is no longer supported')
         source=self.file('jobs',identifier,'audio.wav');key=uuid.uuid4().hex;folder=self.local_profiles/key;folder.mkdir()
@@ -139,7 +148,7 @@ class VoiceStudio:
             if self.current or self.other_busy():raise ValueError('Wait for the current media job to finish first')
             resuming=value.get('_resume',False);previous={}
             if resuming:
-                previous=json.loads((self.jobs/value['_queued_id']/'job.json').read_text(encoding='utf-8'));value=dict(previous['settings'],_queued_id=value['_queued_id'],_resume=True)
+                previous=read(self.jobs/value['_queued_id']/'job.json');value=dict(previous['settings'],_queued_id=value['_queued_id'],_resume=True)
             action=value.get('action');text=value.get('text');description=value.get('description','')
             if action not in ('design','read'):raise ValueError('Choose voice design or read script')
             if not isinstance(text,str) or not text.strip() or len(text)>(600 if action=='design' else 12000):raise ValueError('Sample limit: 600 characters. Script limit: 12,000 characters.')
@@ -179,7 +188,7 @@ class VoiceStudio:
             # flow joins its action end to end.
             action_guid=previous.get('action')
             if not action_guid:
-                try:action_guid=json.loads((folder/'job.json').read_text(encoding='utf-8')).get('action')
+                try:action_guid=read(folder/'job.json').get('action')
                 except (OSError,ValueError):action_guid=None
             settings=dict(action=action,text=text.strip(),description=description if action=='design' else profile['description'] if profile else '',profile=profile['id'] if profile else None,context_snapshot=value.get('context_snapshot'),model_spec=value.get('model_spec'),workspace_id=value.get('workspace_id'),seed=seed,continue_from=parent,gap_ms=gap,sound_plan=plan,sound_model_spec=value.get('sound_model_spec'),character_snapshot=value.get('character_snapshot'))
             write(folder/'request.json',dict(**settings,profile_data=profile,profile_root=str(self.file('profiles',profile['id'],'profile.json').parent.parent) if profile else str(self.profiles)))
@@ -213,12 +222,12 @@ class VoiceStudio:
                 except (OSError,ValueError):pass
                 row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started'])
                 with self.lock:
-                    if json.loads((folder/'job.json').read_text()).get('cancelled'):row['cancelled']=True
+                    if read(folder/'job.json').get('cancelled'):row['cancelled']=True
                     if (folder/'checkpoint/pause.request').exists():row.update(status='pausing',phase='Pausing after current speech section or sound effect')
                     write(folder/'job.json',row)
                 time.sleep(.5)
             code=process.returncode
-            if json.loads((folder/'job.json').read_text()).get('cancelled'):row.update(status='cancelled')
+            if read(folder/'job.json').get('cancelled'):row.update(status='cancelled')
             elif (folder/'checkpoint/pause.request').is_file() and __import__('freevideo_engine.studio_checkpoint',fromlist=['ready']).ready(folder/'checkpoint',fresh=True):
                 row.update(status='paused',phase='Paused · GPU released',message='Completed speech sections and sound effects saved')
             elif code==0 and (folder/'audio.wav').is_file():row.update(status='completed',phase='Audio ready',**json.loads((folder/'result.json').read_text()))
@@ -238,6 +247,6 @@ class VoiceStudio:
     def cancel(self):
         with self.lock:
             if not self.current or not self.process:return
-            path=self.jobs/self.current/'job.json';row=json.loads(path.read_text());row['cancelled']=True;write(path,row)
+            path=self.jobs/self.current/'job.json';row=read(path);row['cancelled']=True;write(path,row)
             # The finisher reads cancellation from disk after the owned process exits.
             subprocess.run(['taskkill.exe','/PID',str(self.process.pid),'/T','/F'],capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW)

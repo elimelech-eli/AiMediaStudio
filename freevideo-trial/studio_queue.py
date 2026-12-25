@@ -5,28 +5,16 @@ from studio_thermal import Governor
 
 PATHS={'video':'jobs','image':'image-jobs','voice':'voices/jobs','training':'lora-training'}
 TERMINAL={'paused','completed','failed','cancelled','canceled','interrupted'}
-def _read_job_file(path):
- """Read a job file the queue does not own the pen for. A job's
- worker thread rewrites its job.json through studio_files'
- atomic_json (temp file + os.replace) for the job's whole life,
- and that writer already retries PermissionError a bounded number
- of times: on Windows a sharing denial is a NORMAL condition of
- this file's lifecycle, not an error -- an open reader blocks the
- replace, and a reader arriving mid-replace can be denied in
- turn. The queue's poll/thermal reads of the same file carried
- no such tolerance, so one transient denial raised out of tick()
- and the settle it was performing never happened that pass
- (CI, PR #88: test_studio_base_dit's fastest job bursts its
- start/finish replaces inside the poll window and the read lost
- 3 runs out of 3). Same contract, both sides: bounded retry on
- PermissionError with atomic_json's own backoff; a denial that
- outlives the bound still raises -- the queue loop logs it and
- the next tick reads again at poll cadence."""
- for attempt in range(12):
-  try:return json.loads(path.read_text(encoding='utf-8'))
-  except PermissionError:
-   if attempt==11:raise
-   time.sleep(min(.025*2**attempt,.25))
+from studio_files import read_json as _read_job_file
+# _read_job_file is the queue's name for the shared reader
+# (studio_files.read_json): a job's worker thread rewrites its
+# job.json through atomic_json for the job's whole life, and the
+# queue's reads of the same worker-owned file carry the writer's
+# exact bounded tolerance -- one transient denial used to raise
+# out of tick() and the settle it was performing never happened
+# that pass (CI, PR #88, 3 runs out of 3). The contract, its
+# history and the settle-stays-on-the-file decision live in
+# studio_files' module docstring (PR #89).
 def _wan_video_target(settings):
  """The catalog id a VIDEO job's settings name for the Wan route, or
  None (PR #84). A video job naming a wan-diffusers catalog model is
@@ -56,7 +44,7 @@ class JobQueue:
   self.doc=json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {'revision':0,'jobs':[]}
   for row in self.doc['jobs']:
    if row['status'] in ('running','cancelling','pausing'):
-    file=self.file(row);actual=json.loads(file.read_text(encoding='utf-8')) if file.exists() else {}
+    file=self.file(row);actual=_read_job_file(file) if file.exists() else {}
     row.update(status=actual.get('status') if actual.get('status') in TERMINAL else 'interrupted',message=actual.get('message','') if actual.get('status') in TERMINAL else 'Studio stopped during this job. Retry starts a new generation.')
     if row['status']=='interrupted':self.write_job(row)
   known={j['id'] for j in self.doc['jobs']}
@@ -65,7 +53,7 @@ class JobQueue:
   for project in hub.store.listing():
    for engine,sub in PATHS.items():
     for file in (hub.store.folder(project['id'])/sub).glob('*/job.json'):
-     try:actual=json.loads(file.read_text(encoding='utf-8'))
+     try:actual=_read_job_file(file)
      except (OSError,ValueError):continue
      if actual.get('status')=='queued' and actual['id'] not in known and actual.get('settings',{}).get('_queued_id')==actual['id']:
       row=dict(id=actual['id'],workspace=project['id'],project=project['name'],engine=engine,status='interrupted',submitted=actual.get('started',time.time()),settings=actual['settings'],message='Submission was interrupted before queue commit. Retry to generate.')
@@ -110,6 +98,46 @@ class JobQueue:
    from studio_diagnostics import LOG
    LOG.record('info','queue','Queue row settled directly by the finish path (%s)' % status,workspace=row['workspace'],job=job_id,details=message or None)
    return True
+ def _drain_finished_image(self,row,actual):
+  """Drain a finished image job's record from its producer
+  (PR #89, the PR #85 CI KeyError: 'lora' root cause). An image
+  finish thread stamps its terminal record -- status, the
+  executed-DiT mode, the trained-LoRA stamp -- on an in-memory
+  row and makes ONE durable write of it. When that write loses
+  atomic_json's bounded retry to a sharing-denial storm, the
+  finish catches the OSError, flags persistence_error on the
+  in-memory row and dies: the file keeps the pre-finish
+  'running' record, the stamps exist only in the discarded
+  dict, and this poll would mirror 'running' forever (the
+  base-dit suite's dispatch loop outwaited its whole deadline
+  and asserted stamps on the stamp-less record). The Studio
+  retains the producer's exact row in image_states, so when
+  the producer is provably done (image_current cleared -- its
+  last act) and its retained row is terminal while the file's
+  is not, the queue writes the retained record to the file
+  itself and settles from it. A denial of the drain's own
+  write defers to the next tick at poll cadence, logged --
+  the drain is a standing duty of the settle authority, not
+  a one-shot retry. In the normal case the file is already
+  terminal and this never runs."""
+  if row['engine']!='image':return actual
+  studio_getter=getattr(self.hub,'studio',None)
+  if not callable(studio_getter):return actual
+  st=studio_getter(row['workspace'])
+  if getattr(st,'image_current',None):return actual
+  memory=(getattr(st,'image_states',None) or {}).get(row['id'])
+  if not memory or memory.get('status') not in TERMINAL:return actual
+  drained=dict(memory)
+  try:atomic(self.file(row),drained)
+  except PermissionError as exc:
+   from studio_diagnostics import LOG,action_scope
+   with action_scope(row.get('action')):
+    LOG.record('warning','queue','Image finish drain deferred by a sharing denial (%s); the next tick retries it' % exc,workspace=row['workspace'],job=row['id'])
+   return actual
+  from studio_diagnostics import LOG,action_scope
+  with action_scope(row.get('action')):
+   LOG.record('warning','queue','Image finish record drained from the Studio memory row (its own terminal write did not land)',workspace=row['workspace'],job=row['id'])
+  return drained
  def enqueue(self,w,engine,value):
   if engine not in PATHS:raise ValueError('Unsupported queued engine')
   doc=self.hub.store.get(w)
@@ -148,7 +176,7 @@ class JobQueue:
    row=dict(id=id,action=ensure_action(),workspace=w,project=doc['name'],engine=engine,status='queued',submitted=time.time(),settings=settings)
    self.doc['jobs'].append(row);self.hub.store.pins.add(w);self.write_job(row);self.save()
    LOG.record('info','queue','Job queued (%s)' % engine,workspace=w,job=id)
-   return json.loads(self.file(row).read_text(encoding='utf-8'))
+   return _read_job_file(self.file(row))
  def state(self):
   with self.lock:
    return dict(checkpoint_support=True,paused=self.doc.get('paused',False),revision=self.doc['revision'],thermal=self.thermal.state(),jobs=[{k:v for k,v in j.items() if k!='settings'}|{'name':str(j['settings'].get('text') or j['settings'].get('prompt'))[:100],'model':(j['settings'].get('model_spec') or {}).get('name')} for j in self.doc['jobs']])
@@ -487,6 +515,8 @@ class JobQueue:
    running=next((j for j in self.doc['jobs'] if j['status'] in ('running','cancelling','pausing')),None)
    if running:
     actual=_read_job_file(self.file(running))
+    if actual['status'] not in TERMINAL:
+     actual=self._drain_finished_image(running,actual)
     if actual['status'] in TERMINAL:
      running.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0))
      if actual.get('training'):running['training']=actual['training']

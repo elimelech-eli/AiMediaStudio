@@ -620,7 +620,8 @@ def _recorded_arch(checkpoint):
     except OSError:
         pass
     try:
-        row = json.loads((job_folder / 'job.json').read_text(encoding='utf-8'))
+        from studio_files import read_json
+        row = read_json(job_folder / 'job.json')
         arch = (row.get('settings') or {}).get('arch') \
             or ((row.get('training') or {}).get('params') or {}).get('arch')
         if arch: return arch

@@ -1,6 +1,7 @@
 """Project characters, immutable job snapshots and adapter-aware identity guidance."""
 import copy,json,re,time
 from workspace_store import key,identifier
+from studio_files import read_json
 
 def definitions(doc):return doc.get('characters',{})
 def asset_ids(character):
@@ -182,7 +183,7 @@ def parent_snapshot(hub,w,engine,value):
   from workspace_store import contained
   source_id=value['character_source_job']
   if not isinstance(source_id,str) or not re.fullmatch(r'[0-9a-f]{32}|[0-9]{8}-[0-9]{6}-[0-9a-f]{8}',source_id):raise ValueError('Invalid source image job')
-  folder=hub.store.folder(w);source=json.loads(contained(folder,folder/'image-jobs'/source_id/'job.json').read_text(encoding='utf-8'))
+  folder=hub.store.folder(w);source=read_json(contained(folder,folder/'image-jobs'/source_id/'job.json'))
   if source.get('status')!='completed':raise ValueError('Source image is not completed')
   parent=source.get('settings',{}).get('character_snapshot')
  if value.get('continue_from') and engine in ('video','voice'):
@@ -190,7 +191,7 @@ def parent_snapshot(hub,w,engine,value):
   from pathlib import Path
   id=value['continue_from']
   if not isinstance(id,str) or not re.fullmatch(r'[0-9a-f]{32}|[0-9]{8}-[0-9]{6}-[0-9a-f]{8}',id):raise ValueError('Invalid continuation job')
-  folder=hub.store.folder(w);sub='jobs' if engine=='video' else 'voices/jobs';file=contained(folder,folder/sub/id/'job.json');parent=json.loads(file.read_text(encoding='utf-8'))['settings'].get('character_snapshot')
+  folder=hub.store.folder(w);sub='jobs' if engine=='video' else 'voices/jobs';file=contained(folder,folder/sub/id/'job.json');parent=read_json(file)['settings'].get('character_snapshot')
  return parent
 
 def enrich(hub,w,engine,result,value):
