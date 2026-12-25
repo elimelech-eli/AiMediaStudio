@@ -28,6 +28,28 @@ const SOURCES={
   ['transformers','tokenizers','diffusers'],
 };
 const SPEC=/(transformers|tokenizers|diffusers)==([^\s"',;\]]+)/g;
+// Dependency-closure pins (PR #86): the vendored diffusers is
+// installed WITHOUT its dependency closure, so any package its
+// code calls behind an optional-import guard must be pinned by
+// hand, in every file the closure pins live in -- the gguf
+// precedent (PR #48: diffusers' GGUF reader, masked ImportError,
+// live OSError) and now ftfy. The vendored Wan I2V pipeline calls
+// ftfy.fix_text UNGUARDED in basic_clean (pipeline_wan_i2v.py:97)
+// while its import is conditional (is_ftfy_available), so a
+// unified env without ftfy died at generation time with
+// "NameError: name 'ftfy' is not defined" (job 2d974020,
+// 2026-12-25) -- after routing, residency and the record had all
+// testified correctly. diffusers declares ftfy with NO version
+// constraint (setup.py _deps: bare "ftfy"; the published metadata
+// carries it only under the test/dev extras), so the pin takes
+// ftfy's current stable release, 6.3.1 (PyPI, 2024-10-26).
+const CLOSURE={gguf:'0.19.0',ftfy:'6.3.1'};
+const CLOSURE_SOURCES=[
+ 'FreeVideo/pyproject.toml',
+ 'FreeVideo/constraints/unified.txt',
+ 'FreeVideo/constraints/windows-unified.txt',
+ 'FreeVideo/constraints/windows-portable.txt'];
+const CLOSURE_SPEC=/(gguf|ftfy)==([^\s"',;\]]+)/g;
 function specs(text){
  const found={};
  for(const match of text.matchAll(SPEC))
@@ -50,6 +72,21 @@ test('generation-stack provisioning pins are exact and stable',()=>{
   for(const name of required)
    assert.ok(found[name]&&found[name].length,
     relative+': no '+name+' pin found; expected '+name+'=='+PINNED[name]);
+ }
+});
+test('vendored-stack dependency closure pins are exact (gguf, ftfy)',()=>{
+ for(const relative of CLOSURE_SOURCES){
+  const file=path.join(__dirname,relative);
+  assert.ok(fs.existsSync(file),'missing provisioning source: '+relative);
+  const found={};
+  for(const match of fs.readFileSync(file,'utf8').matchAll(CLOSURE_SPEC))
+   (found[match[1]]??=[]).push(match[2]);
+  for(const [name,version] of Object.entries(CLOSURE))
+   assert.deepEqual(found[name],[version],
+    relative+': expected exactly one closure pin '+name+'=='+version+
+    ' (the vendored diffusers ships without its dependency closure;'+
+    ' an unpinned closure package is a generation-time NameError,'+
+    ' not an install error), found: '+JSON.stringify(found[name]));
  }
 });
 test('vendored diffusers source stays commit-pinned',()=>{

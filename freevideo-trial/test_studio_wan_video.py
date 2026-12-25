@@ -83,6 +83,24 @@ real Studio; the only stand-ins are the hub's workspace-context
 capture (returns the submission, as the parity suite's does)
 and a recording fake adapter at the residency seam -- the
 house's established stand-in level for generation hops.
+
+PR #86 addendum (the settle hardening): a thread-side Wan
+failure used to reach the queue row ONLY through tick's
+1-second job-file poll -- a silent mirror on the thread
+dispatch, the thermal governor and the GPU gate share. (The
+incident job's row in fact settled 0.2s after its failure; the
+~20-minute 'running' Nyxie relayed came from a downstream
+surface, and refuting it took forensics precisely because the
+settle logged nothing.) The Wan finish thread now settles the
+row DIRECTLY on failure via JobQueue.settle_terminal, and
+every settle -- direct or polled -- emits a diagnostics line
+under the job's action GUID. The poll stays as backstop and
+remains the only settle for successes (it performs their
+media carry): WanSettleTests pins all three behaviors. The
+image finish paths share the thread-side pattern but are NOT
+wired here: their terminal set is wider (paused/cancelled
+states the thermal/pause machinery consumes), so the copy is
+not consequence-identical -- a named follow-up, not a rider.
 """
 import http.client
 import importlib.util
@@ -130,6 +148,8 @@ if _pil_absent():
     sys.modules.setdefault('PIL.ImageOps', _pil.ImageOps)
 
 import studio
+import studio_diagnostics
+from studio_diagnostics import Diagnostics
 from studio_queue import JobQueue, _wan_video_target
 from workspace_store import WorkspaceStore
 
@@ -154,6 +174,16 @@ class RecordingWanAdapter:
         target = Path(folder) / 'video.mp4'
         target.write_bytes(b'fake-wan-segment')
         return str(target)
+
+
+class FailingWanAdapter(RecordingWanAdapter):
+    """The residency seam's failing stand-in: generate_segment
+    dies the way a real adapter failure reaches finish_wan_video
+    (an exception, whose text is the record's message)."""
+
+    def generate_segment(self, **kwargs):
+        self.calls.append(kwargs)
+        raise RuntimeError('boom: the fake adapter died')
 
 
 class FakeResidency:
@@ -597,6 +627,121 @@ class WanEngineMismatchTests(WanVideoCase):
         self.assertIn("not 'image' jobs", message)
         self.assertEqual(self.residency.ensured, [])
         self.assertEqual(self.adapter.calls, [])
+
+
+class WanSettleTests(WanVideoCase):
+    """PR #86: the direct settle. A Wan finish failure settles
+    the queue row from the finish thread -- no tick required --
+    with the error text and a diagnostics line under the job's
+    action GUID; a success does NOT direct-settle (the poll
+    remains its settle, media carry included) and its polled
+    settle now leaves the same kind of line."""
+
+    def setUp(self):
+        super().setUp()
+        # The settle lines are emitted through call-time imports
+        # of studio_diagnostics.LOG (settle_terminal and tick's
+        # running branch both import it inside the function), so
+        # a patched Diagnostics in a temp folder captures exactly
+        # the lines under test.
+        self.fake_log = Diagnostics(self.root / 'diag-logs')
+        self.log_patch = mock.patch.object(
+            studio_diagnostics, 'LOG', self.fake_log)
+        self.log_patch.start()
+        self.addCleanup(self.log_patch.stop)
+
+    def queue_row(self, job_id):
+        return next(j for j in self.queue.doc['jobs']
+                    if j['id'] == job_id)
+
+    def wait_queue_row(self, job_id, status, timeout=10):
+        deadline = time.time() + timeout
+        row = self.queue_row(job_id)
+        while time.time() < deadline:
+            row = self.queue_row(job_id)
+            if row['status'] == status:
+                return row
+            time.sleep(0.05)
+        self.fail('queue row %s never became %s; last: %r'
+                  % (job_id, status, row))
+
+    def settle_lines(self, fragment):
+        return [e for e in self.fake_log.events()
+                if e.get('component') == 'queue'
+                and fragment in e.get('message', '')]
+
+    def test_wan_failure_settles_the_row_without_a_tick(self):
+        self.queue.residency = FakeResidency(FailingWanAdapter())
+        submitted = self.queue.enqueue(
+            self.workspace, 'video',
+            {'prompt': 'she turns to camera and smiles',
+             'model_id': WAN_ID, 'images': ['frame.png'],
+             'seed': 424242})
+        self.queue.tick()  # the dispatch tick alone
+        # No further tick runs in this test: any settle from here
+        # is the finish thread's direct settle, not the poll.
+        row = self.wait_queue_row(submitted['id'], 'failed')
+        self.assertEqual(row['message'],
+                         'boom: the fake adapter died')
+        self.assertIn('finished', row)
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'failed')
+        self.assertEqual(filed['message'],
+                         'boom: the fake adapter died')
+        lines = self.settle_lines('settled directly')
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]['job'], submitted['id'])
+        self.assertEqual(lines[0]['action'], row['action'])
+        self.assertTrue(row['action'])
+
+    def test_wan_success_keeps_the_poll_settle(self):
+        submitted = self.queue.enqueue(
+            self.workspace, 'video',
+            {'prompt': 'she turns to camera and smiles',
+             'model_id': WAN_ID, 'images': ['frame.png'],
+             'seed': 424242})
+        self.queue.tick()
+        filed = self.wait_job(submitted['id'])
+        self.assertEqual(filed['status'], 'completed')
+        # The finish thread wrote job.json and did NOT settle:
+        # the row is still in flight until the poll mirrors it.
+        self.assertEqual(self.queue_row(submitted['id'])['status'],
+                         'running')
+        self.assertEqual(self.settle_lines('settled directly'), [])
+        self.queue.tick()
+        row = self.queue_row(submitted['id'])
+        self.assertEqual(row['status'], 'completed')
+        lines = self.settle_lines('settled from the job file')
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]['job'], submitted['id'])
+        self.assertEqual(lines[0]['action'], row['action'])
+
+    def test_settle_terminal_only_settles_rows_in_flight(self):
+        submitted = self.queue.enqueue(
+            self.workspace, 'video',
+            {'prompt': 'a clip', 'model_id': WAN_ID,
+             'images': ['frame.png'], 'seed': 424242})
+        # A queued row is not in flight: refused, untouched.
+        self.assertFalse(self.queue.settle_terminal(
+            submitted['id'], 'failed', 'too early'))
+        self.assertEqual(self.queue_row(submitted['id'])['status'],
+                         'queued')
+        # An unknown id is refused the same way.
+        self.assertFalse(self.queue.settle_terminal(
+            'no-such-job', 'failed', 'x'))
+        # In flight it settles exactly once; a duplicate call
+        # finds a terminal row and refuses.
+        row = self.queue_row(submitted['id'])
+        row['status'] = 'running'
+        self.assertTrue(self.queue.settle_terminal(
+            submitted['id'], 'failed', 'direct', 3))
+        self.assertEqual(row['status'], 'failed')
+        self.assertEqual(row['message'], 'direct')
+        self.assertEqual(row['elapsed'], 3)
+        self.assertIn('finished', row)
+        self.assertFalse(self.queue.settle_terminal(
+            submitted['id'], 'failed', 'again'))
+        self.assertEqual(row['message'], 'direct')
 
 
 class WanLegacyGoldenTests(WanVideoCase):

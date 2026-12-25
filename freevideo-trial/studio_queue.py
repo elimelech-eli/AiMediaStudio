@@ -57,6 +57,37 @@ class JobQueue:
  def write_job(self,row):
   file=self.file(row);file.parent.mkdir(parents=True,exist_ok=True)
   atomic(file,dict(id=row['id'],action=row.get('action'),status=row['status'],started=row.get('started',row['submitted']),phase=row.get('phase') or ('Failed before generation started' if row['status']=='failed' else row.get('message') or 'Pending in global queue'),message=row.get('message',''),settings=row['settings']))
+ def settle_terminal(self,job_id,status,message,elapsed=None):
+  """Direct settle (PR #86): a finish thread that has written
+  its terminal job.json settles the queue row ITSELF, instead of
+  leaving the row to tick's job-file poll alone. The poll is a
+  1-second mirror on the queue thread -- the same thread
+  dispatch, the thermal governor and the GPU gate share -- and
+  it logged nothing, so when a downstream surface showed a
+  settled job as still 'running' for ~20 minutes (job
+  2d974020, 2026-12-25), refuting the report took forensics;
+  the backend's own timestamps later proved the row had in
+  fact settled 0.2s after the failure. This is hardening, not
+  a lag fix: a thread-side failure now settles at its source,
+  in the finish thread, the moment its record is written, and
+  the settle emits a diagnostics line (the job's action GUID
+  rides the finish thread's context, per PR #79) so the settle
+  itself is evidence. The poll stays as the backstop for every
+  other path -- and the only settle for successes, whose
+  media carry it performs -- side by side; neither replaces
+  the other. Returns True when this call settled the row; an
+  unknown row, or one no longer in flight, was already settled
+  (by the poll, a cancel, or a duplicate call) and is left
+  untouched."""
+  with self.lock:
+   row=next((j for j in self.doc['jobs'] if j['id']==job_id),None)
+   if row is None or row['status'] not in ('running','cancelling','pausing'):return False
+   row.update(status=status,finished=time.time(),message=message,phase='')
+   if elapsed is not None:row['elapsed']=elapsed
+   self.save()
+   from studio_diagnostics import LOG
+   LOG.record('info','queue','Queue row settled directly by the finish path (%s)' % status,workspace=row['workspace'],job=job_id,details=message or None)
+   return True
  def enqueue(self,w,engine,value):
   if engine not in PATHS:raise ValueError('Unsupported queued engine')
   doc=self.hub.store.get(w)
@@ -450,6 +481,15 @@ class JobQueue:
       if media:running['media']=media
      if self.thermal_job==running['id'] and actual['status']=='paused':running.update(phase=self._cooling_phase(thermal),message='Checkpoint saved; GPU released while cooling')
      self.save()
+     # The polled settle speaks (PR #86): this mirror used to be
+     # the ONLY settle for thread-side finishes and it logged
+     # nothing, so a stale downstream read of a settled job
+     # could not be refuted from the log. Every settle -- this
+     # one and the finish paths' direct settle -- now leaves a
+     # line under the job's action GUID.
+     from studio_diagnostics import LOG,action_scope
+     with action_scope(running.get('action')):
+      LOG.record('info','queue','Queue row settled from the job file (%s)' % actual['status'],workspace=running['workspace'],job=running['id'],details=actual.get('message') or None)
     else:
      stage,progress=actual.get('phase'),actual.get('progress')
      if running['engine']=='video' and not stage:
@@ -501,6 +541,12 @@ class JobQueue:
       # Non-Wan video rows are untouched: their start path never
       # reads swap_residency, byte-identical to before.
       st.swap_residency=self.residency
+      # Direct settle (PR #86): the Wan finish thread settles its
+      # own queue row on failure via this handle (see
+      # settle_terminal), instead of leaving the row to the poll
+      # alone. Set fresh on every Wan dispatch, exactly like
+      # swap_residency; only the Wan finish path reads it.
+      st.queue_settler=self
      self.hub.reserved=True;row.update(status='running',started=time.time());row.pop('message',None);self.save()
      if row['engine']=='training':self.training.start(row,dict(row['settings']),self.file(row))
      else:{'video':st.start,'image':st.start_image,'voice':st.voice.start}[row['engine']](dict(row['settings']))
