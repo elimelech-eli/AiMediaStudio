@@ -21,7 +21,9 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import ntpath
 import os
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -901,16 +903,48 @@ class CiLocalPostureTests(unittest.TestCase):
             self.assertEqual(
                 ci_local.wrapper_filename(name, platform='posix'),
                 name)
-        body = ci_local.wrapper_text(
-            Path('C:/posture/Scripts/python.exe'), platform='nt')
+        # Expectations for a SIMULATED platform are built with that
+        # platform's own path library, never the host's: the first
+        # version of this test passed Path('C:/posture/...') and
+        # asserted the forward-slash rendering, which is what the
+        # POSIX host's Path produces -- on the real Windows runner
+        # the same literal becomes C:\posture\... and the assertion
+        # died in both CI legs (PR #79, runs 51765334697 /
+        # 51765379994) while ci-local stayed green. The posix branch
+        # below carried the same disease in mirror image, masked
+        # only because the 'nt' assertion failed first.
+        nt_exe = ntpath.join('C:\\', 'posture', 'Scripts',
+                             'python.exe')
+        body = ci_local.wrapper_text(nt_exe, platform='nt')
         self.assertTrue(body.startswith('@echo off'), body)
-        self.assertIn('C:/posture/Scripts/python.exe', body)
+        self.assertIn(nt_exe, body)
         self.assertIn('%*', body)
         self.assertNotIn('#!/bin/sh', body)
-        posix = ci_local.wrapper_text(Path('/posture/bin/python'),
-                                      platform='posix')
+        posix_exe = posixpath.join('/posture', 'bin', 'python')
+        posix = ci_local.wrapper_text(posix_exe, platform='posix')
         self.assertTrue(posix.startswith('#!/bin/sh'), posix)
-        self.assertIn('exec "/posture/bin/python" "$@"', posix)
+        self.assertIn('exec "%s" "$@"' % posix_exe, posix)
+
+    def test_posture_wrapper_assertion_rejects_wrong_separator(self):
+        # Negative control for the test above: its assertions must
+        # FAIL against a body built with the wrong separator for
+        # the simulated platform -- otherwise they prove nothing
+        # about which interpreter the wrapper names. Built entirely
+        # through ntpath/posixpath, so the control holds on any
+        # host, including the Windows runner.
+        ci_local = _load_ci_local()
+        nt_exe = ntpath.join('C:\\', 'posture', 'Scripts',
+                             'python.exe')
+        wrong_nt_body = ci_local.wrapper_text(
+            posixpath.join('C:/posture', 'Scripts', 'python.exe'),
+            platform='nt')
+        self.assertNotIn(nt_exe, wrong_nt_body)
+        posix_exe = posixpath.join('/posture', 'bin', 'python')
+        wrong_posix_body = ci_local.wrapper_text(
+            ntpath.join('\\posture', 'bin', 'python'),
+            platform='posix')
+        self.assertNotIn('exec "%s" "$@"' % posix_exe,
+                         wrong_posix_body)
 
 
 if __name__ == '__main__':
