@@ -7,6 +7,51 @@
   "diffusers": "0.40.0",
   "transformers": "5.16.1"
  },
+ "call_surface": {
+  "purpose": "Recorded __call__ surface of the two Wan pipeline classes WanAdapter can load, plus the TI2V checkpoint's own declaration (PR #85). PR #72's import surface proved the adapter's imports EXIST; it never proved the loaded class is the right one for the checkpoint or that generate_segment's kwargs match its signature. The test suite pins generate_segment's full call against these parameter lists (via fake pipelines carrying the exact recorded signatures), so a wrong class or a drifted parameter fails in CI, not on a live job.",
+  "recorded": "2026-12-25",
+  "recorded_by": "PR #85 build (Maya) — the first live TI2V job through the PR #84 branch (e86fd04098e24382a40bd6b7c441327e, 2026-12-25) routed and testified correctly, then died in 3 seconds: WanPipeline.__call__() got an unexpected keyword argument 'image'. PR #59 had followed the checkpoint's model_index.json _class_name (WanPipeline); in the pinned stack that class's __call__ has no frame parameter at all.",
+  "derivation": "Parameter lists copied in order from the pinned diffusers v0.40.0 sources: src/diffusers/pipelines/wan/pipeline_wan.py (WanPipeline.__call__ at line 714; __init__ line 238, expand_timesteps flag at line 256 commented 'Wan2.2 ti2v') and src/diffusers/pipelines/wan/pipeline_wan_i2v.py (WanImageToVideoPipeline.__init__ line 308, __call__ line 951, check_inputs line 620, prepare_latents line 738). Model declaration read from the installed folder's model_index.json on Eli's PC (D:\\AiStudio\\data\\media-workspaces\\models\\video-wan22-ti2v-5b\\model_index.json, 2026-12-25) and cross-checked against the HF API record for the pinned revision (config.diffusers._class_name = WanPipeline).",
+  "model_declaration": {
+   "repo": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+   "revision": "b8fff7315c768468a5333511427288870b2e9635",
+   "model_index_class_name": "WanPipeline",
+   "expand_timesteps": true,
+   "boundary_ratio": null,
+   "components": {
+    "scheduler": "diffusers.UniPCMultistepScheduler",
+    "text_encoder": "transformers.UMT5EncoderModel",
+    "tokenizer": "transformers.T5TokenizerFast",
+    "transformer": "diffusers.WanTransformer3DModel",
+    "transformer_2": null,
+    "vae": "diffusers.AutoencoderKLWan"
+   },
+   "note": "_class_name names WanPipeline — the trap PR #59 followed. The checkpoint's image-to-video surface in the pinned stack is WanImageToVideoPipeline run with expand_timesteps=true (the flag its own model_index.json declares), constructed from the same components with image_encoder=None and image_processor=None: the folder ships neither, both are optional components of the class, and the TI2V transformer's config.image_dim is None, so the class consumes no CLIP image embeds for this checkpoint (its __call__ only encodes image_embeds when transformer.config.image_dim is not None, pipeline_wan_i2v.py line 1309)."
+  },
+  "classes": {
+   "WanPipeline": {
+    "module": "diffusers",
+    "source": "huggingface/diffusers @ v0.40.0, src/diffusers/pipelines/wan/pipeline_wan.py",
+    "role": "text-to-video; the class a Wan folder WITHOUT the expand_timesteps TI2V flag loads as (the adapter's pre-#85 behavior for every folder)",
+    "call_params": ["prompt", "negative_prompt", "height", "width", "num_frames", "num_inference_steps", "guidance_scale", "guidance_scale_2", "num_videos_per_prompt", "generator", "latents", "prompt_embeds", "negative_prompt_embeds", "output_type", "return_dict", "attention_kwargs", "callback_on_step_end", "callback_on_step_end_tensor_inputs", "max_sequence_length"],
+    "frame_parameter": null,
+    "frame_note": "No image/first-frame parameter exists in this signature — forwarding one is the verbatim e86fd040 TypeError."
+   },
+   "WanImageToVideoPipeline": {
+    "module": "diffusers",
+    "source": "huggingface/diffusers @ v0.40.0, src/diffusers/pipelines/wan/pipeline_wan_i2v.py",
+    "role": "image-to-video; the class a Wan folder declaring expand_timesteps=true (the Wan2.2 TI2V checkpoints) loads as",
+    "call_params": ["image", "prompt", "negative_prompt", "height", "width", "num_frames", "num_inference_steps", "guidance_scale", "guidance_scale_2", "num_videos_per_prompt", "generator", "latents", "prompt_embeds", "negative_prompt_embeds", "image_embeds", "last_image", "output_type", "return_dict", "attention_kwargs", "callback_on_step_end", "callback_on_step_end_tensor_inputs", "max_sequence_length"],
+    "frame_parameter": {
+     "name": "image",
+     "required": true,
+     "type": "PipelineImageInput — a PIL.Image.Image (or list of images, or torch.Tensor). The pipeline preprocesses it itself (video_processor.preprocess(image, height=height, width=width) at __call__ line 1337, then VAE-encodes it as the first-frame condition in prepare_latents); the adapter forwards the PIL image it is handed unchanged. check_inputs (line 656) raises ValueError when both image and image_embeds are None, so this class cannot run text-only."
+    }
+   }
+  },
+  "adapter_call_kwargs": ["prompt", "negative_prompt", "height", "width", "num_frames", "num_inference_steps", "guidance_scale", "image", "generator"],
+  "adapter_call_note": "Every kwarg WanAdapter.generate_segment can pass (image and generator conditional). All are in WanImageToVideoPipeline's recorded surface; all but image are in WanPipeline's. The class/frame mismatch is therefore the ONLY nonconforming combination, and generate_segment now refuses it by name in both directions before the call."
+ },
  "modules": {
   "torch": {
    "kind": "module",
