@@ -203,7 +203,26 @@ def build_yaml(params, dataset_path, output_path):
 
 
 def _build_yaml_qwen(params, dataset_path, output_path):
-    """The proven Qwen-Image recipe; mirrors nyxie-ai-toolkit.yaml."""
+    """The proven Qwen-Image recipe; mirrors nyxie-ai-toolkit.yaml.
+
+    Sampling is DISABLED in every run this template writes,
+    production and smoke alike (train.disable_sampling -- the
+    pinned toolkit's native switch, config_modules.py:567).
+    Diagnosis (2026-12-25, job 24860df0): the toolkit generates
+    sample batches on the training-resident model -- a baseline
+    batch before the loop, a batch at every sample_every boundary,
+    and a final batch after the last save that ignores
+    sample_every -- and on a fully committed 8GB card those batches
+    crawl through offload/paging (~78 min/sample at a boundary vs
+    ~10 min on a fresh card), reading exactly like a wedged run.
+    The switch suppresses all three batches at once. Samples are
+    not a deliverable -- checkpoints are -- and no report reads
+    them: the smoke verdict is steps/time/temp/OOM plus the
+    checkpoint the run wrote, and a 20-step LoRA's samples carry
+    no identity signal anyway (2026-12-22 A/B/C test). One
+    sampling posture for every Studio run also keeps the smoke
+    exercising the recipe production actually runs.
+    """
     trigger = params['trigger']; buckets = ', '.join(str(b) for b in params['buckets'])
     # Warm start (continue-from a LoRA file): the toolkit's network
     # config takes pretrained_lora_path and initializes the network
@@ -244,6 +263,7 @@ config:
       train:
         batch_size: {params['batch']}
         steps: {params['steps']}
+        disable_sampling: true
         gradient_accumulation: 1
         train_unet: true
         train_text_encoder: false
@@ -297,7 +317,13 @@ def _build_yaml_sdxl(params, dataset_path, output_path):
     via network.pretrained_lora_path. Saves land in the same
     <name>_<step> + bare-final forms the checkpoint collection
     already parses, under the '-sdxl' config name so Qwen and SDXL
-    checkpoints never collide.
+    checkpoints never collide. Sampling is disabled exactly as in
+    the Qwen template (train.disable_sampling, same toolkit switch)
+    -- the crawl the 2026-12-25 diagnosis measured is profile-
+    independent: same toolkit sample path, same 8GB card. For this
+    profile it matters even more in the smoke, whose stepping is
+    seconds-scale: an enabled sample batch would dominate the
+    gate's wall time while answering nothing the verdict asks.
     """
     trigger = params['trigger']; buckets = ', '.join(str(b) for b in params['buckets'])
     pretrained = ''
@@ -333,6 +359,7 @@ config:
       train:
         batch_size: {params['batch']}
         steps: {params['steps']}
+        disable_sampling: true
         gradient_accumulation: 1
         train_unet: true
         train_text_encoder: false
