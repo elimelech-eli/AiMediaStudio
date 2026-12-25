@@ -57,6 +57,34 @@ class QueueTests(unittest.TestCase):
    with self.assertRaises(PermissionError):self.queue.tick()
   self.assertEqual(len(attempts),12)
   self.assertEqual(row['status'],'running')
+ def test_tick_drains_a_finished_image_record_whose_write_was_lost(self):
+  # PR #89 (Item 2): the image finish thread stamps its
+  # terminal record in memory and makes ONE durable write.
+  # When that write is lost (its bounded retry outlived by a
+  # sharing-denial storm), the file keeps the pre-finish
+  # 'running' record and the stamps exist only in the Studio's
+  # retained row. The queue -- the settle authority -- drains
+  # the producer's record into the file once the producer is
+  # provably done (image_current cleared, its last act) and
+  # settles from it. While the producer is still in flight, no
+  # drain: the file's 'running' record stands.
+  submitted=self.submit('image');self.queue.tick()
+  row=lambda:next(j for j in self.queue.doc['jobs'] if j['id']==submitted['id'])
+  self.assertEqual(row()['status'],'running')
+  file=self.queue.file(row())
+  atomic(file,{'id':submitted['id'],'status':'running','settings':{'prompt':'x'}})
+  st=self.hub.studio(self.w)
+  st.image_states={submitted['id']:{'id':submitted['id'],'status':'completed','settings':{'prompt':'x'},'dit_mode':'base','lora':{'id':'nyxie-qwen-500','scale':0.9},'media':{'kind':'image'}}}
+  st.image_current=submitted['id']  # producer still in flight
+  self.queue.tick()
+  self.assertEqual(row()['status'],'running')
+  self.assertEqual(json.loads(file.read_text(encoding='utf-8'))['status'],'running')
+  st.image_current=None  # producer done; its terminal write lost
+  self.queue.tick()
+  self.assertEqual(row()['status'],'completed')
+  saved=json.loads(file.read_text(encoding='utf-8'))
+  self.assertEqual(saved['lora'],{'id':'nyxie-qwen-500','scale':0.9})
+  self.assertEqual(saved['dit_mode'],'base')
  def test_reorder_uses_revision_and_full_pending_set(self):
   a=self.submit();b=self.submit('image');rev=self.queue.doc['revision'];self.queue.action(dict(action='reorder',ids=[b['id'],a['id']],revision=rev));self.queue.tick();self.assertEqual(self.launched[0][0],'image')
   with self.assertRaisesRegex(ValueError,'Queue changed'):self.queue.action(dict(action='reorder',ids=[],revision=rev))

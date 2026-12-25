@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent
 # Resolution only: no data is moved or copied here. Workspace-scoped
 # roots below (ContextVar) are unchanged and still override DATA.
 from studio_config import resolve_paths
+from studio_files import read_json
 PATHS = resolve_paths(app_hint=ROOT.parent)
 PROJECT = PATHS.app_root
 DATA = PATHS.studio_data_root
@@ -188,7 +189,7 @@ def completed_job(identifier):
     if not folder.is_relative_to(jobs_root().resolve()):
         raise ValueError('Invalid source video')
     try:
-        row=json.loads((folder/'job.json').read_text(encoding='utf-8'))
+        row=read_json(folder/'job.json')
     except (OSError,ValueError):
         raise ValueError('Source video not found')
     if row.get('status')!='completed' or row.get('hidden') or not (folder/'video.mp4').is_file():
@@ -273,7 +274,7 @@ def _queued_action(root, queued_id):
     # before dispatch; a queued start adopts it so the studio-side
     # job record and its worker env carry the same id.
     if not queued_id:return None
-    try:return json.loads((root/queued_id/'job.json').read_text(encoding='utf-8')).get('action')
+    try:return read_json(root/queued_id/'job.json').get('action')
     except (OSError,ValueError):return None
 
 def asset(value, kind):
@@ -478,11 +479,12 @@ class Studio:
         self.swap_residency=None  # queue-owned ModelResidency, set by JobQueue.tick per image dispatch (Pluggable Models last hop)
         self.queue_settler=None  # queue-owned JobQueue, set by JobQueue.tick per Wan video dispatch (PR #86 direct settle)
         self.image_states={}
+        self._job_threads=set()  # tracked background job threads (PR #89): see _start_job_thread/drain_job_threads
         from voice_studio import VoiceStudio
         self.voice=VoiceStudio(voice_data_root(),profiles=self.shared_profiles,busy=lambda:bool(self.current or self.image_current),release=lambda:self.image_service.stop_for_generation() if self.image_service else None)
         for path in jobs_root().glob('*/job.json'):
             try:
-                row=json.loads(path.read_text(encoding='utf-8'))
+                row=read_json(path)
                 if row['status'] in ('running','cancelling','pausing'):
                     row.update(status='interrupted', message='Launcher stopped before this job finished.')
                     write_json(path,row)
@@ -490,7 +492,7 @@ class Studio:
                 pass
         for path in image_jobs_root().glob('*/job.json'):
             try:
-                row=json.loads(path.read_text(encoding='utf-8'))
+                row=read_json(path)
                 if row['status']=='running':
                     row.update(status='interrupted',message='Studio stopped before this image finished.')
                     write_json(path,row)
@@ -500,7 +502,7 @@ class Studio:
         rows=[]
         for path in sorted(image_jobs_root().glob('*/job.json'),reverse=True)[:50]:
             try:
-                row=json.loads(path.read_text(encoding='utf-8'))
+                row=read_json(path)
                 if not row.get('hidden'):rows.append(self.image_states.get(row['id'],row) if self.image_states.get(row['id'],{}).get('persistence_error') else row)
             except (OSError,ValueError):pass
         return rows
@@ -511,6 +513,52 @@ class Studio:
             folder,_=completed_job(identifier)
             name=uuid.uuid4().hex+'.png';last_frame(folder/'video.mp4',uploads_root()/name)
             return dict(image=name)
+
+    def _start_job_thread(self,action,fn,*args):
+        # Tracked spawn (PR #89): every background thread that
+        # writes a job record (the finish paths and their audit
+        # tails) is registered here, so a consumer can DRAIN the
+        # producers -- join them deterministically -- instead of
+        # inferring completion from flags while a writer is still
+        # live (the PR #78 reader-drain lesson; test teardowns in
+        # PR #89 join these before removing the job folders, where
+        # an undrained audit thread writing into a deleting tree
+        # was the dit-record suite's WinError 145). The thread
+        # removes itself from the registry as its last act.
+        def run():
+            try:_thread_in_action(action,fn,*args)
+            finally:
+                with self.lock:self._thread_registry().discard(thread)
+        thread=threading.Thread(target=run,daemon=True)
+        with self.lock:self._thread_registry().add(thread)
+        thread.start()
+        return thread
+
+    def _thread_registry(self):
+        # The tracked-thread set, created on first use: suites
+        # construct partial Studios via __new__ with only the
+        # attributes their path needs, so the registry cannot
+        # rely on __init__ having run. Callers hold self.lock.
+        registry=getattr(self,'_job_threads',None)
+        if registry is None:
+            registry=self._job_threads=set()
+        return registry
+
+    def drain_job_threads(self,timeout=None):
+        # Join every tracked job thread. An audit thread is
+        # registered by the finish thread that spawns it, possibly
+        # while a drain is already joining, so the scan repeats
+        # until the registry holds no live thread. Returns True
+        # when no tracked thread remains alive. Never call this
+        # from a job thread (it would join itself).
+        deadline=None if timeout is None else time.time()+timeout
+        while True:
+            with self.lock:alive=[t for t in self._thread_registry() if t.is_alive()]
+            if not alive:return True
+            for thread in alive:
+                thread.join(timeout=None if deadline is None else max(0.0,deadline-time.time()))
+            if deadline is not None and time.time()>=deadline:
+                with self.lock:return not any(t.is_alive() for t in self._thread_registry())
 
     def attach(self,options):
         with self.lock:
@@ -537,7 +585,7 @@ class Studio:
             from studio_diagnostics import ensure_action
             row=dict(id=identifier,action=ensure_action(),status='running',started=time.time(),settings=settings,phase='Joining clips locally')
             write_json(folder/'job.json',row);self.current=identifier
-            threading.Thread(target=_thread_in_action,args=(row['action'],self.finish_attach,folder,row,paths),daemon=True).start()
+            self._start_job_thread(row['action'],self.finish_attach,folder,row,paths)
             return row
 
     def finish_attach(self,folder,row,paths):
@@ -576,7 +624,7 @@ class Studio:
         with self.lock:
             if self.current or self.image_current or self.voice.current:raise ValueError('Wait for the current image or video to finish first.')
             resuming=options.get('_resume',False)
-            previous=json.loads((image_jobs_root()/options['_queued_id']/'job.json').read_text(encoding='utf-8')) if resuming else {}
+            previous=read_json(image_jobs_root()/options['_queued_id']/'job.json') if resuming else {}
             if resuming:options=dict(previous['settings'],_queued_id=options['_queued_id'],_resume=True)
             references=options.get('images',[])
             if not isinstance(references,list) or len(references)>4:raise ValueError('Choose up to four reference images, in order A–D.')
@@ -658,7 +706,7 @@ class Studio:
                 row.update(status='failed',message=str(exc));write_json(folder/'job.json',row);raise
             self.image_current=identifier;self.image_states[identifier]=row
             LOG.record('info','image','Image generation started',options.get('workspace_id'),identifier)
-            threading.Thread(target=_thread_in_action,args=(action,self.finish_image,folder,row,started['job']),daemon=True).start()
+            self._start_job_thread(action,self.finish_image,folder,row,started['job'])
             return row
 
     def finish_image(self,folder,row,key):
@@ -743,7 +791,7 @@ class Studio:
                 # fail this job; the thread merges row['audit'] into
                 # job.json when the auditor lands (AUD activity rows
                 # from PR #53 show the run in the queue meanwhile).
-                threading.Thread(target=_thread_in_action,args=(row.get('action'),self.finish_auto_audit,folder,row,uploads_root()/row['image']),daemon=True).start()
+                self._start_job_thread(row.get('action'),self.finish_auto_audit,folder,row,uploads_root()/row['image'])
             try:write_json(folder/'job.json',row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
@@ -778,7 +826,7 @@ class Studio:
         write_json(folder/'job.json',row)
         self.image_current=identifier;self.image_states[identifier]=row
         LOG.record('info','image','SDXL image generation started (%s)'%model_id,options.get('workspace_id'),identifier)
-        threading.Thread(target=_thread_in_action,args=(action,self.finish_sdxl_image,folder,row,adapter,value),daemon=True).start()
+        self._start_job_thread(action,self.finish_sdxl_image,folder,row,adapter,value)
         return row
 
     def finish_sdxl_image(self,folder,row,adapter,value):
@@ -833,7 +881,7 @@ class Studio:
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
                 from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))
-                threading.Thread(target=_thread_in_action,args=(row.get('action'),self.finish_auto_audit,folder,row,uploads_root()/row['image']),daemon=True).start()
+                self._start_job_thread(row.get('action'),self.finish_auto_audit,folder,row,uploads_root()/row['image'])
             row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']);row.pop('phase',None)
             try:write_json(folder/'job.json',row)
             except OSError as exc:
@@ -853,7 +901,7 @@ class Studio:
             audited=dict(row);audit_completed_image(audited,image,folder=folder,root=WORKSPACES/'auditor')
             if 'audit' not in audited:return
             row['audit']=audited['audit']
-            try:current=json.loads((folder/'job.json').read_text(encoding='utf-8'))
+            try:current=read_json(folder/'job.json')
             except (OSError,ValueError):current=row
             current['audit']=audited['audit'];write_json(folder/'job.json',current)
         except Exception:pass
@@ -865,7 +913,7 @@ class Studio:
         rows=[]
         for path in sorted(jobs_root().glob('*/job.json'),reverse=True)[:50]:
             try:
-                row=json.loads(path.read_text(encoding='utf-8'))
+                row=read_json(path)
                 if row['status'] in ('running','cancelling','pausing'):
                     row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started'])
                     if not row.get('phase'):row['phase'],row['progress']=phase(path.parent)
@@ -956,7 +1004,7 @@ class Studio:
         (folder/'prompt.txt').write_text(prompt,encoding='utf-8')
         self.current=identifier
         LOG.record('info','video','Wan video generation started (%s)'%model_id,options.get('workspace_id'),identifier)
-        threading.Thread(target=_thread_in_action,args=(action,self.finish_wan_video,folder,row,adapter,value,frame_path),daemon=True).start()
+        self._start_job_thread(action,self.finish_wan_video,folder,row,adapter,value,frame_path)
         return row
 
     def _settle_queue_failure(self,row,status='failed'):
@@ -1073,7 +1121,7 @@ class Studio:
             folder=jobs_root()/identifier
             resuming=options.get('_resume',False);previous={}
             if resuming:
-                previous=json.loads((folder/'job.json').read_text(encoding='utf-8'));settings=previous['settings']
+                previous=read_json(folder/'job.json');settings=previous['settings']
                 command=[str(ROOT/'runtime/envs/unified/Scripts/python.exe'),'-B','-u',str(ROOT/'studio_video_resume.py'),str(folder/'checkpoint')]
             else:command,settings=prepare(options,folder)
             checkpoint=folder/'checkpoint';checkpoint.mkdir(exist_ok=True);(checkpoint/'pause.request').unlink(missing_ok=True)
@@ -1095,13 +1143,13 @@ class Studio:
             finally:
                 if 'out' in locals(): out.close()
                 if 'err' in locals(): err.close()
-            threading.Thread(target=_thread_in_action,args=(action,self.finish,folder,row,self.process),daemon=True).start()
+            self._start_job_thread(action,self.finish,folder,row,self.process)
             return row
 
     def finish(self,folder,row,process):
         code=process.wait()
         with self.lock:
-            previous=json.loads((folder/'job.json').read_text(encoding='utf-8'))
+            previous=read_json(folder/'job.json')
             cancelled=previous['status']=='cancelling'
             from freevideo_engine.studio_checkpoint import ready
             paused=not cancelled and (folder/'checkpoint/pause.request').exists() and ready(folder/'checkpoint',fresh=True) and not (code==0 and (folder/'video.mp4').is_file())
@@ -1147,7 +1195,7 @@ class Studio:
                 # already exited, a missing record, a residency
                 # that does not hold the named model).
                 folder=jobs_root()/self.current
-                try:row=json.loads((folder/'job.json').read_text(encoding='utf-8'))
+                try:row=read_json(folder/'job.json')
                 except (OSError,ValueError):return
                 model_id=(row.get('settings') or {}).get('model_id')
                 residency=getattr(self,'swap_residency',None)
@@ -1158,7 +1206,7 @@ class Studio:
                 write_json(folder/'job.json',row)
                 return
             folder=jobs_root()/self.current
-            row=json.loads((folder/'job.json').read_text(encoding='utf-8'))
+            row=read_json(folder/'job.json')
             # Only the process created by this server and its descendants are targeted.
             result=subprocess.run(['taskkill.exe','/PID',str(self.process.pid),'/T','/F'],capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW)
             if result.returncode and self.process.poll() is None:
@@ -1359,7 +1407,7 @@ class Handler(BaseHTTPRequestHandler):
             root={'image':image_jobs_root(),'video':jobs_root(),'voice':self.studio.voice.jobs,'training':Path(self.studio.directory)/'lora-training'}.get(kind)
             if root is None:raise ValueError('Invalid job kind')
             cached=getattr(self.studio,'image_states',{}).get(id) if kind=='image' else None
-            return self.json(cached if cached and cached.get('persistence_error') else json.loads((root/id/'job.json').read_text(encoding='utf-8')))
+            return self.json(cached if cached and cached.get('persistence_error') else read_json(root/id/'job.json'))
         if path=='/api/characters':return self.json({'characters':list(self.server.hub.store.get(self.studio.workspace_id).get('characters',{}).values())})
         if path=='/api/tree':
             hub=self.server.hub
@@ -1795,7 +1843,7 @@ class Handler(BaseHTTPRequestHandler):
                 job_id=value.get('id')
                 if not isinstance(job_id,str) or not re.fullmatch(r'[0-9a-f]{32}|[0-9]{8}-[0-9]{6}-[0-9a-f]{8}',job_id):raise ValueError('Invalid job ID')
                 file=hub.store.folder(self.studio.workspace_id)/sub/job_id/'job.json'
-                row=json.loads(file.read_text(encoding='utf-8'))
+                row=read_json(file)
                 if row.get('status') in ('running','cancelling','pausing','paused','queued'):raise ValueError('Cancel the active or paused job before hiding it')
                 row['hidden']=True;atomic(file,row);return self.json({'ok':True})
             if hub and path=='/api/chats/action':return self.json(hub.conversations.action(self.studio.workspace_id,value))
@@ -1859,12 +1907,12 @@ class Handler(BaseHTTPRequestHandler):
                 matches=[a for a in hub.store.assets(w) if a['metadata'].get('job')==value.get('id') and a['metadata'].get('engine')==engine]
                 if not matches:
                     base=jobs_root() if engine=='video' else self.studio.voice.jobs
-                    record=json.loads((base/value['id']/'job.json').read_text(encoding='utf-8'));id=record.get('settings',{}).get('imported_asset')
+                    record=read_json(base/value['id']/'job.json');id=record.get('settings',{}).get('imported_asset')
                     if id:matches=[hub.store.asset(w,id)[0]]
                 if not matches:raise ValueError('No active outputs found for this job')
                 for item in matches:hub.mutate_asset(w,{'action':'trash','id':item['id']})
                 jobfile=(jobs_root() if engine=='video' else self.studio.voice.jobs)/value['id']/'job.json'
-                row=json.loads(jobfile.read_text(encoding='utf-8'));row['hidden']=True;write_json(jobfile,row)
+                row=read_json(jobfile);row['hidden']=True;write_json(jobfile,row)
                 return self.json({'ok':True,'trashed':True,'trashed_count':len(matches)})
             if path=='/api/delete':
                 with self.studio.lock:

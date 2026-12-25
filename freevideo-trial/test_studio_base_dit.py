@@ -78,7 +78,7 @@ import studio  # noqa: E402
 import studio_training as tr  # noqa: E402
 from studio_models import CATALOG, registry_entry  # noqa: E402
 from studio_model_swap import ModelResidency  # noqa: E402
-from studio_queue import JobQueue  # noqa: E402
+from studio_queue import JobQueue, TERMINAL  # noqa: E402
 from workspace_store import WorkspaceStore  # noqa: E402
 
 
@@ -487,6 +487,21 @@ def _job_source(base, arch=None, name='ckpt_000000500.safetensors',
     return source
 
 
+def _drain_studio(app):
+    # PR #89 (Item 3) teardown discipline, same as the dit-record
+    # suites: join the Studio's background writers (finish +
+    # auto-audit threads) BEFORE the TemporaryDirectory is
+    # removed -- registered after temp.cleanup, so LIFO runs the
+    # drain first. Caught in this suite's own verification runs:
+    # test_resume_reattaches_the_base_dit errored in cleanup with
+    # Errno 39 (Directory not empty), the POSIX form of the
+    # dit-record suites' WinError 145, while an audit writer was
+    # still live in the tree.
+    if not app.drain_job_threads(timeout=120):
+        raise AssertionError(
+            'Studio job threads still alive at teardown')
+
+
 class QueueDitTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -495,6 +510,7 @@ class QueueDitTests(unittest.TestCase):
         self.w = self.store.create('Base DiT hop test')['id']
         self.folder = self.store.folder(self.w)
         self.app = studio.Studio(self.folder)
+        self.addCleanup(_drain_studio, self.app)
         self.models = FakeModels(installed=True)
         hub = types.SimpleNamespace(
             store=self.store, gate=threading.RLock(), reserved=False,
@@ -518,7 +534,18 @@ class QueueDitTests(unittest.TestCase):
                 # dispatching, so a second dispatch in one test
                 # needs the loop to tick again.
                 self.queue.tick()
-                if self.queue_row(row)['status'] == 'failed':
+                # The queue row's terminal settle is the drain
+                # point (PR #89): the row settles only from a
+                # terminal record the queue itself consumed --
+                # the finish thread's landed write, or the
+                # record tick drained from the producer's
+                # retained row when that write was lost -- so a
+                # test that observes the settle and then reads
+                # the saved record reads the producer's stamps
+                # by construction, never by winning a poll race
+                # against the finish thread (the PR #85 CI
+                # KeyError: 'lora' was exactly that race).
+                if self.queue_row(row)['status'] in TERMINAL:
                     break
                 if not self.app.image_current:
                     try:
@@ -663,6 +690,94 @@ class QueueDitTests(unittest.TestCase):
         self.assertEqual(saved['lora'],
                          {'id': 'nyxie-qwen-500', 'scale': 0.9})
         self.assertEqual(saved['dit_mode'], 'base')
+
+    def test_terminal_record_survives_a_lost_finish_write(self):
+        """PR #89 (Item 2), the PR #85 CI failure reproduced
+        deterministically: the finish thread stamps its terminal
+        record in memory and makes ONE durable write; here that
+        write's every os.replace is denied (a sharing-denial
+        storm outliving atomic_json's 12-attempt budget, counted
+        in replace attempts -- not wall time), so the finish
+        flags persistence_error and dies with the file still
+        holding the pre-finish 'running' record. Before the fix
+        nothing ever rewrote the record: the queue mirrored
+        'running' forever and this suite's reader, having
+        outwaited its deadline, asserted the LoRA stamp on the
+        stamp-less record (KeyError: 'lora'). The queue now
+        drains the producer's retained record (Studio.
+        image_states) into the file and settles from it."""
+        root = self.queue.training.root
+        source = _job_source(Path(self.store.root) / 'job-s',
+                             arch='qwen_image_2',
+                             name='nyxieprime-qwen_000000500.safetensors',
+                             body=b'qwen-lora-bytes')
+        entry = tr.promote(root, str(source), 'nyxie-qwen-500')
+        real_replace = os.replace
+        denials = {'count': 0}
+
+        def denying_replace(src, dst):
+            # Deny exactly the finish write's budget: the first
+            # 12 replaces whose payload is this job's terminal
+            # record. Every other replace (the queued/running
+            # records, the drain's own write) goes through.
+            if denials['count'] < 12 and \
+                    Path(dst).name == 'job.json' and \
+                    'image-jobs' in str(dst):
+                try:
+                    payload = Path(src).read_bytes()
+                except OSError:
+                    payload = b''
+                if b'"status": "completed"' in payload:
+                    denials['count'] += 1
+                    raise PermissionError(
+                        13, 'Permission denied (injected storm)')
+            return real_replace(src, dst)
+
+        settings = dict(prompt='A portrait',
+                        model_id='image-dit-base',
+                        lora='nyxie-qwen-500', lora_scale=0.9,
+                        seed=5)
+        with mock.patch.object(os, 'replace', denying_replace):
+            with mock.patch.dict(sys.modules,
+                                 _engine_stub_modules()):
+                row = self.queue.enqueue(self.w, 'image', settings)
+                self.queue.tick()  # dispatch
+                # The harness's fake service pre-writes a
+                # completed record at dispatch; the production
+                # runner's progress records leave the file at
+                # 'running' until the finish thread's one
+                # terminal write -- restore that production
+                # shape. The finish thread's write is denied by
+                # the storm whenever it fires, and no settle tick
+                # runs until the loop below, so the drain is the
+                # only path to terminal from here.
+                job_file = self.queue.file(self.queue_row(row))
+                running = json.loads(
+                    job_file.read_text(encoding='utf-8'))
+                running['status'] = 'running'
+                for stamp in ('lora', 'dit_mode', 'media',
+                              'elapsed'):
+                    running.pop(stamp, None)
+                job_file.write_text(json.dumps(running),
+                                    encoding='utf-8')
+                deadline = _time.time() + 15
+                while _time.time() < deadline:
+                    self.queue.tick()
+                    if self.queue_row(row)['status'] in TERMINAL:
+                        break
+                    _time.sleep(0.01)
+        # The storm really bit: the finish write burned its
+        # whole 12-attempt budget and lost.
+        self.assertEqual(denials['count'], 12)
+        self.assertEqual(self.queue_row(row)['status'],
+                         'completed')
+        saved = self.saved_job(row)
+        self.assertEqual(saved['status'], 'completed')
+        self.assertEqual(saved['lora'],
+                         {'id': 'nyxie-qwen-500', 'scale': 0.9})
+        self.assertEqual(saved['dit_mode'], 'base')
+        self.assertEqual(entry['path'], saved['settings']
+                         ['_lora_path'])
 
     def test_stamp_leaves_a_foreign_model_spec_name_alone(self):
         row = {'engine': 'image',

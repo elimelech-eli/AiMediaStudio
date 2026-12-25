@@ -772,6 +772,68 @@ class SteppingWanPipe:
         return SimpleNamespace(frames=[['frame-0']])
 
 
+class GatedWanPipe:
+    """PR #89 (Item 5): the step cadence under the TEST's
+    control. The pipe parks at every step boundary on a
+    test-owned gate: it announces the boundary it is parked at
+    (by step index, under a condition), then blocks until the
+    test releases that step. A cancel issued while the pipe is
+    parked is issued at a KNOWN boundary, and the adapter's
+    callback must raise at that same boundary when the step is
+    released. The pre-#89 cancel test shaped its window as
+    step counts and wall-clock margins (60 steps x 50ms,
+    cancel a few steps in, the rest of the run as margin) and
+    flaked under load twice on record: under enough load the
+    margin is not a mechanism. Here the gate is the mechanism;
+    the step count only bounds how far the generation COULD
+    run, never when the cancel lands. Parking is observed by
+    index, not by a bare event, so the test can never run
+    ahead of the pipe: wait_parked(n) returns only once steps
+    0..n-1 have completed and the pipe sits at boundary n."""
+
+    def __init__(self, steps=10):
+        self.steps = steps
+        self.completed = 0
+        self.started = threading.Event()
+        self._cond = threading.Condition()
+        self._parked_at = -1  # step index parked at; -1 = moving
+        self._released = -1   # highest step index released
+
+    def __call__(self, **kwargs):
+        callback = kwargs.get('callback_on_step_end')
+        self.started.set()
+        for index in range(self.steps):
+            with self._cond:
+                self._parked_at = index
+                self._cond.notify_all()
+                while self._released < index:
+                    self._cond.wait()
+                self._parked_at = -1
+            if callback is not None:
+                callback(self, index, None, {'latents': None})
+            self.completed += 1
+        return SimpleNamespace(frames=[['frame-0']])
+
+    def wait_parked(self, index, timeout=10):
+        """Block until the pipe is parked at step `index`'s
+        boundary (steps before it have completed)."""
+        deadline = time.time() + timeout
+        with self._cond:
+            while self._parked_at != index:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise AssertionError(
+                        'pipe never parked at step %d' % index)
+                self._cond.wait(remaining)
+
+    def release_through(self, index):
+        """Release the pipe's step `index` (and any before it
+        not yet released)."""
+        with self._cond:
+            self._released = max(self._released, index)
+            self._cond.notify_all()
+
+
 class SteppingWanAdapter(WanAdapter):
     """The REAL WanAdapter -- generate_segment, the step
     callback, the abort event, the progress hook are all the
@@ -802,7 +864,8 @@ class WanCancelTests(WanVideoCase):
     drive the REAL queue cancel branch into the REAL
     Studio.cancel and the REAL adapter: the only stand-ins
     are the residency seam (FakeResidency) and the pipe's
-    step cadence (SteppingWanPipe)."""
+    step cadence (SteppingWanPipe for progress, the
+    test-gated GatedWanPipe for cancel, PR #89)."""
 
     def setUp(self):
         super().setUp()
@@ -881,26 +944,34 @@ class WanCancelTests(WanVideoCase):
             self.queue.residency.adapter.progress)
 
     def test_queue_cancel_reaches_the_wan_generation(self):
-        # A long, slow generation (60 steps x 50ms): the
-        # cancel below lands a few steps in, with the whole
-        # rest of the run as margin.
-        pipe = SteppingWanPipe(steps=60, delay=0.05)
+        # PR #89 (Item 5): gated, not timed. The test walks the
+        # generation to a known step boundary, issues the
+        # cancel while the pipe is parked there, then releases
+        # the step: the adapter's callback raises at exactly
+        # that boundary, and exactly the released steps have
+        # completed -- no wall-clock window anywhere.
+        pipe = GatedWanPipe(steps=10)
         submitted = self.submit(pipe)
         self.assertTrue(pipe.started.wait(10))
-        deadline = time.time() + 10
-        while pipe.completed < 2 and time.time() < deadline:
-            time.sleep(0.01)
-        self.assertGreaterEqual(pipe.completed, 2)
+        for index in range(3):
+            pipe.wait_parked(index)
+            pipe.release_through(index)
+        # Parked at the fourth boundary: exactly 3 steps done,
+        # and the generation can advance no further until the
+        # test releases it.
+        pipe.wait_parked(3)
+        self.assertEqual(pipe.completed, 3)
         # The real cancel branch: queue action -> Studio.
         # cancel() -> the resident adapter's abort event.
         self.queue.action({'id': submitted['id'],
                            'action': 'cancel'})
+        pipe.release_through(3)
         row = self.wait_job(submitted['id'])
         self.assertEqual(row['status'], 'cancelled')
         self.assertIn('step boundary', row['message'])
-        # The generation unwound at a step boundary, nowhere
-        # near the full 60 steps.
-        self.assertLess(pipe.completed, 60)
+        # The generation unwound at the boundary the cancel was
+        # issued at: still exactly 3 completed steps.
+        self.assertEqual(pipe.completed, 3)
         # And the queue row settled 'cancelled' from the
         # finish thread: no further tick has run in this test.
         qrow = self.wait_queue_status(submitted['id'],
