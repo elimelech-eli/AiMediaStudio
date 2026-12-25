@@ -13,8 +13,24 @@ import uuid
 from . import assets, rules
 
 
+STDERR_TAIL_CHARS = 16 * 1024
+
+
 class Worker:
-    """One pipe owner across idle imports and the subsequent rewrite."""
+    """One pipe owner across idle imports and the subsequent rewrite.
+
+    The stderr drain never stops (a worker writing more than a pipe
+    buffer of diagnostics must never block on it), and it keeps two
+    things: the native-failure FLAGS below (character count +
+    out_of_memory / cuda_error / fatal_python_error booleans, the
+    long-standing classification) and, since PR #79, a bounded TAIL
+    of the actual text (STDERR_TAIL_CHARS, front-trimmed at a line
+    boundary, the END never cut -- the image worker's PR #75
+    pattern). Flags alone made every native failure a guessing game:
+    the Service puts the tail on the failed job's record
+    (worker_stderr_tail), so the record carries what the worker
+    actually said. The success path never reads it.
+    """
     def __init__(self, process):
         self.process = process
         self.started = time.monotonic()
@@ -26,6 +42,8 @@ class Worker:
         self.pid = None
         self.cuda_initialized = None
         self.native = dict(stderr_characters=0, out_of_memory=False, cuda_error=False, fatal_python_error=False)
+        self._stderr_lock = threading.Lock()
+        self._stderr_tail = ''
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.error_reader = threading.Thread(target=self.read_errors, daemon=True)
         self.reader.start()
@@ -59,6 +77,23 @@ class Worker:
                                 ('fatal_python_error', 'fatal python error')]:
                 self.native[key] |= phrase in content
             tail = content[-32:]
+            with self._stderr_lock:
+                kept = self._stderr_tail + chunk
+                if len(kept) > STDERR_TAIL_CHARS:
+                    kept = kept[-STDERR_TAIL_CHARS:]
+                    # Never start mid-line when a line boundary exists
+                    # inside the budget: cut through the first newline.
+                    # A single line longer than the budget keeps its
+                    # last STDERR_TAIL_CHARS characters -- the budget
+                    # holds either way, and the END is never trimmed.
+                    newline = kept.find('\n')
+                    if newline >= 0:
+                        kept = kept[newline + 1:]
+                self._stderr_tail = kept
+
+    def stderr_tail(self):
+        with self._stderr_lock:
+            return self._stderr_tail
 
     def close(self):
         self.reader.join(timeout=5)
@@ -205,6 +240,13 @@ class Service:
         # No inherited lease, handle, session or prestart mode in an idle worker.
         for name in ('FREEVIDEO_RUNTIME_LOCK_FD', processes.HANDLE_ENV, resident_process.ENV, PRESTART_ENV):
             env.pop(name, None)
+        # Action correlation (PR #79): the Studio's video worker
+        # received the action GUID in ITS environment; forward it so
+        # this worker's process (and anything it logs) belongs to
+        # the same greppable flow.
+        guid = os.environ.get('STUDIO_ACTION_GUID')
+        if guid:
+            env['STUDIO_ACTION_GUID'] = guid
         return env
 
     @staticmethod
@@ -402,9 +444,14 @@ class Service:
             # Allowlisted metadata only, never original/rewritten text or input paths.
             report = {key: item for key, item in self.state.items()
                       if key in ('phase', 'error', 'exception', 'error_details', 'timings', 'diagnostics',
-                                 'resources', 'cleanup', 'worker_returncode')}
+                                 'resources', 'cleanup', 'worker_returncode', 'worker_stderr_tail')}
             spec = assets.catalog()
             report.update(schema='freevideo.prompt-vlm', schema_version=2, action=action,
+                          # The Studio action GUID (PR #79 correlation),
+                          # distinct from this report's own `action`
+                          # (the VLM operation): the id that joins this
+                          # run to the Studio action that spawned it.
+                          studio_action=os.environ.get('STUDIO_ACTION_GUID'),
                           created_epoch=time.time(), report_id=uuid.uuid4().hex,
                           elapsed_seconds=time.monotonic() - started, model=spec['repo'],
                           model_revision=spec['revision'])
@@ -604,6 +651,20 @@ class Service:
                                             model_retained=bool(surviving), kv_retained=bool(surviving),
                                             release_basis='Process exit; sampled descendant identities',
                                             verified=not surviving)))
+            # The failure's evidence (PR #79): on any outcome short
+            # of a clean completion -- a failed result row, a worker
+            # exit, an exception in flight through this finally --
+            # the job record carries the worker's stderr tail, not
+            # just the native flags. session.close() above joined
+            # the drain threads with a BOUNDED timeout (Worker
+            # .close joins each for 5s and does not verify they
+            # died), so the tail is settled unless a reader
+            # outlived the bound -- in that rare case the tail may
+            # miss the worker's final chunks, and the native flags
+            # in the resources record remain the fallback evidence.
+            tail = session.stderr_tail()
+            if tail and result.get('phase') != 'complete':
+                self.progress(dict(worker_stderr_tail=tail))
             self.process = None
             if surviving:
                 raise RuntimeError('worker_cleanup_failed')

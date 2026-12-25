@@ -1821,6 +1821,78 @@ class WanAdapter:
         return str(target)
 
 
+def pinned_api_problems(module_path=None, fixture_path=None):
+    """The PR #72 pinned-API surface check, as a startup self-test
+    (audit 4.3, folded into PR #79): walk WanAdapter's ACTUAL imports
+    (AST over this module's real source) against the recorded pinned
+    surface in wan_pinned_api.json and return the problems found --
+    empty means every adapter import resolves in the pinned
+    libraries' real exports and none imports a name verified absent
+    (the UMT5-from-diffusers defect). The test suite walks the same
+    surface at test time; running it once at backend start turns a
+    mid-job SwapError into a boot-time diagnosis in the log. Cheap
+    and import-free: nothing here imports torch/diffusers."""
+    import ast as _ast
+    module_path = Path(module_path) if module_path else Path(__file__)
+    fixture_path = Path(fixture_path) if fixture_path else \
+        module_path.parent / 'wan_pinned_api.json'
+    try:
+        surface = json.loads(fixture_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        return ['pinned API fixture unreadable: %s: %s'
+                % (fixture_path, exc)]
+    try:
+        tree = _ast.parse(module_path.read_text(encoding='utf-8'))
+    except (OSError, SyntaxError) as exc:
+        return ['adapter module unreadable: %s: %s' % (module_path, exc)]
+    pairs = set()
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.ClassDef) and node.name == 'WanAdapter':
+            for sub in _ast.walk(node):
+                if isinstance(sub, _ast.ImportFrom) and sub.module:
+                    for alias in sub.names:
+                        pairs.add((sub.module, alias.name))
+                elif isinstance(sub, _ast.Import):
+                    for alias in sub.names:
+                        pairs.add((alias.name.split('.')[0], None))
+    if not pairs:
+        return ['WanAdapter imports not found in %s -- the surface '
+                'walk is vacuous' % module_path]
+    modules = surface.get('modules') or {}
+    stdlib = set((surface.get('stdlib') or {}).get('modules') or [])
+    absent = surface.get('absent') or {}
+    problems = []
+    for module, name in sorted(pairs):
+        if module in stdlib:
+            continue  # stdlib: recorded, not a stack surface
+        if module not in modules:
+            problems.append(
+                'WanAdapter imports from unrecorded module %r -- '
+                'verify it against the pinned source and record it '
+                'in wan_pinned_api.json before trusting it' % (module,))
+            continue
+        if name is None:
+            continue  # bare module import; declared in the fixture
+        if name in (absent.get(module) or []):
+            problems.append(
+                'WanAdapter imports %s from %s, where the pinned '
+                'surface verifiably does NOT carry it (the PR #72 '
+                'defect)' % (name, module))
+            continue
+        exports = modules[module].get('exports')
+        if exports is None:
+            problems.append(
+                'module %r is recorded without an export surface; '
+                'record one in wan_pinned_api.json' % (module,))
+        elif name not in exports:
+            problems.append(
+                'WanAdapter imports %s from %s, which is not in the '
+                'recorded pinned surface for that module -- verify '
+                'against the pinned source and record it, or fix '
+                'the import' % (name, module))
+    return problems
+
+
 def default_adapters():
     managed = ManagedAdapter()
     return {'sdxl-diffusers': SdxlAdapter(),

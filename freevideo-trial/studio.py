@@ -260,6 +260,22 @@ def write_json(path, value):
     from studio_files import atomic_json
     return atomic_json(path,value)
 
+def _thread_in_action(guid, fn, *args):
+    # Worker/finish threads do not inherit the caller's contextvars;
+    # re-enter the job's action scope explicitly so the thread's log
+    # lines join the action's flow (PR #79 correlation).
+    from studio_diagnostics import action_scope
+    with action_scope(guid):
+        return fn(*args)
+
+def _queued_action(root, queued_id):
+    # The queue wrote job.json (with the action GUID) at enqueue,
+    # before dispatch; a queued start adopts it so the studio-side
+    # job record and its worker env carry the same id.
+    if not queued_id:return None
+    try:return json.loads((root/queued_id/'job.json').read_text(encoding='utf-8')).get('action')
+    except (OSError,ValueError):return None
+
 def asset(value, kind):
     if not value:
         return None
@@ -417,6 +433,32 @@ def _library_state():
     except Exception as exc:
         return {'enabled':False,'error':str(exc)}
 
+def _venv_python(venv):
+    return Path(venv)/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
+
+def _deep_health(hub):
+    # Roots for studio_health.deep_health (PR #79): the live model
+    # registry, the data volume, and the provisioned venvs whose
+    # torch flavor decides whether voice/training/generation can run
+    # at all. Assembly is guarded like _library_state -- a health
+    # question must never break the handler that answers it.
+    try:
+        from studio_health import deep_health
+        models=getattr(hub,'models',None) if hub else None
+        training_root=None
+        queue=getattr(hub,'queue',None) if hub else None
+        if queue is not None and getattr(queue,'training',None) is not None:
+            training_root=Path(queue.training.root)
+        venvs={'unified':_venv_python(ROOT/'runtime/envs/unified'),
+               'voice':_venv_python(PROJECT/'media-runtime'/'voice'/'.venv')}
+        if training_root is not None:venvs['training']=_venv_python(training_root/'venv')
+        return deep_health(dict(models=models,
+                                data_root=models.root if models is not None else DATA,
+                                venvs=venvs))
+    except Exception as exc:
+        return {'ok':False,'checks':{},'failed':['assembly'],
+                'error':'%s: %s' % (type(exc).__name__,exc)}
+
 class Studio:
     def __init__(self,directory=None,shared_profiles=None):
         self.directory=directory;self.shared_profiles=shared_profiles
@@ -490,9 +532,10 @@ class Studio:
             settings=dict(settings or {})
             settings.pop('imported_asset',None)
             settings.update(prompt='Manually joined video',quality='joined',seconds=0,resolution=[0,0],size=settings.get('size','source'),seed=settings.get('seed',0),joined_from=clips,continue_from=None)
-            row=dict(id=identifier,status='running',started=time.time(),settings=settings,phase='Joining clips locally')
+            from studio_diagnostics import ensure_action
+            row=dict(id=identifier,action=ensure_action(),status='running',started=time.time(),settings=settings,phase='Joining clips locally')
             write_json(folder/'job.json',row);self.current=identifier
-            threading.Thread(target=self.finish_attach,args=(folder,row,paths),daemon=True).start()
+            threading.Thread(target=_thread_in_action,args=(row['action'],self.finish_attach,folder,row,paths),daemon=True).start()
             return row
 
     def finish_attach(self,folder,row,paths):
@@ -559,7 +602,8 @@ class Studio:
             value=dict(refine=refine,prompt=options.get('prompt'),width=options.get('width',768),height=options.get('height',768),images=references,seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647))
             identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=image_jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
-            row=dict(id=identifier,status='running',checkpoint_capable=True,elapsed_base=previous.get('elapsed',0) if resuming else 0,started=time.time(),settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot')))
+            action=previous.get('action') or _queued_action(image_jobs_root(),options.get('_queued_id'))
+            row=dict(id=identifier,action=action,status='running',checkpoint_capable=True,elapsed_base=previous.get('elapsed',0) if resuming else 0,started=time.time(),settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot')))
             # Establish writable durable metadata before launching any GPU work.
             write_json(folder/'job.json',row)
             checkpoint=folder/'checkpoint';checkpoint.mkdir(exist_ok=True);(checkpoint/'pause.request').unlink(missing_ok=True)
@@ -568,7 +612,7 @@ class Studio:
                 row.update(status='failed',message=str(exc));write_json(folder/'job.json',row);raise
             self.image_current=identifier;self.image_states[identifier]=row
             LOG.record('info','image','Image generation started',options.get('workspace_id'),identifier)
-            threading.Thread(target=self.finish_image,args=(folder,row,started['job']),daemon=True).start()
+            threading.Thread(target=_thread_in_action,args=(action,self.finish_image,folder,row,started['job']),daemon=True).start()
             return row
 
     def finish_image(self,folder,row,key):
@@ -623,7 +667,7 @@ class Studio:
                 # fail this job; the thread merges row['audit'] into
                 # job.json when the auditor lands (AUD activity rows
                 # from PR #53 show the run in the queue meanwhile).
-                threading.Thread(target=self.finish_auto_audit,args=(folder,row,uploads_root()/row['image']),daemon=True).start()
+                threading.Thread(target=_thread_in_action,args=(row.get('action'),self.finish_auto_audit,folder,row,uploads_root()/row['image']),daemon=True).start()
             try:write_json(folder/'job.json',row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
@@ -652,12 +696,13 @@ class Studio:
         # resume mid-sampling the way the Qwen worker can (SDXL jobs
         # are short). The queue's pause/thermal paths read this flag
         # and refuse rather than fake a checkpoint.
-        row=dict(id=identifier,status='running',checkpoint_capable=False,elapsed_base=0,started=time.time(),settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot')))
+        action=_queued_action(image_jobs_root(),options.get('_queued_id'))
+        row=dict(id=identifier,action=action,status='running',checkpoint_capable=False,elapsed_base=0,started=time.time(),settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot')))
         # Establish writable durable metadata before launching any GPU work.
         write_json(folder/'job.json',row)
         self.image_current=identifier;self.image_states[identifier]=row
         LOG.record('info','image','SDXL image generation started (%s)'%model_id,options.get('workspace_id'),identifier)
-        threading.Thread(target=self.finish_sdxl_image,args=(folder,row,adapter,value),daemon=True).start()
+        threading.Thread(target=_thread_in_action,args=(action,self.finish_sdxl_image,folder,row,adapter,value),daemon=True).start()
         return row
 
     def finish_sdxl_image(self,folder,row,adapter,value):
@@ -712,7 +757,7 @@ class Studio:
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
                 from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))
-                threading.Thread(target=self.finish_auto_audit,args=(folder,row,uploads_root()/row['image']),daemon=True).start()
+                threading.Thread(target=_thread_in_action,args=(row.get('action'),self.finish_auto_audit,folder,row,uploads_root()/row['image']),daemon=True).start()
             row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']);row.pop('phase',None)
             try:write_json(folder/'job.json',row)
             except OSError as exc:
@@ -768,13 +813,16 @@ class Studio:
                 command=[str(ROOT/'runtime/envs/unified/Scripts/python.exe'),'-B','-u',str(ROOT/'studio_video_resume.py'),str(folder/'checkpoint')]
             else:command,settings=prepare(options,folder)
             checkpoint=folder/'checkpoint';checkpoint.mkdir(exist_ok=True);(checkpoint/'pause.request').unlink(missing_ok=True)
-            row=dict(id=identifier,status='running',checkpoint_capable=True,elapsed_base=previous.get('elapsed',0),started=time.time(),settings=settings)
+            action=previous.get('action') or _queued_action(jobs_root(),options.get('_queued_id'))
+            row=dict(id=identifier,action=action,status='running',checkpoint_capable=True,elapsed_base=previous.get('elapsed',0),started=time.time(),settings=settings)
             write_json(folder/'job.json',row)
             self.current=identifier
+            worker_env=dict(os.environ,STUDIO_CHECKPOINT_DIR=str(checkpoint))
+            if action:worker_env['STUDIO_ACTION_GUID']=action
             try:
                 out=(folder/'render.log').open('a' if resuming else 'w',encoding='utf-8')
                 err=(folder/'error.log').open('w',encoding='utf-8')
-                self.process=subprocess.Popen(command,cwd=ROOT,stdout=out,stderr=err,env=dict(os.environ,STUDIO_CHECKPOINT_DIR=str(checkpoint)),creationflags=subprocess.CREATE_NO_WINDOW)
+                self.process=subprocess.Popen(command,cwd=ROOT,stdout=out,stderr=err,env=worker_env,creationflags=subprocess.CREATE_NO_WINDOW)
             except Exception as exc:
                 row.update(status='failed',message=str(exc))
                 write_json(folder/'job.json',row)
@@ -783,7 +831,7 @@ class Studio:
             finally:
                 if 'out' in locals(): out.close()
                 if 'err' in locals(): err.close()
-            threading.Thread(target=self.finish,args=(folder,row,self.process),daemon=True).start()
+            threading.Thread(target=_thread_in_action,args=(action,self.finish,folder,row,self.process),daemon=True).start()
             return row
 
     def finish(self,folder,row,process):
@@ -1104,6 +1152,15 @@ class Handler(BaseHTTPRequestHandler):
             # Lightweight liveness for the Electron launcher: no state
             # aggregation, cannot fail on fresh-install gaps.
             return self.json({'ok':True,'version':53})
+        if path=='/api/health/deep':
+            # Deep health (PR #79, audit 4.1): is the Studio whole --
+            # pinned stack, venv torch flavors, catalog truth, the
+            # download worker, disk. LOCAL-ONLY by construction: the
+            # path is deliberately absent from REMOTE_GET_PATHS, so
+            # the remote gate refuses it like /api/folder (PR #71's
+            # parity tests pin the refusal). /api/health's liveness
+            # contract above is untouched.
+            return self.json(_deep_health(getattr(self.server,'hub',None)))
         if path=='/api/state':
             hub=getattr(self.server,'hub',None)
             extra=hub.workspace_state(self.headers.get('X-Studio-Workspace') or self.studio.workspace_id) if hub else {}
@@ -1213,12 +1270,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get('Transfer-Encoding'):
                 return self.reject_request(400,'Chunked request bodies are not supported remotely; send Content-Length')
             self._remote_authorized=True
-        try:
+        def dispatch():
             hub=getattr(self.server,'hub',None)
             if hub:
                 with hub.admission(urlparse(self.path).path,self.studio.workspace_id):
                     with workspace_scope(self.studio.directory):return self.workspace_POST()
             with workspace_scope(self.studio.directory):return self.workspace_POST()
+        try:
+            # Engine-submit requests are action origins (PR #79):
+            # one GUID per request, adopted by the queue enqueue it
+            # fans out to, so the request's lines, the job record
+            # and the workers all carry the same id.
+            if urlparse(self.path).path in ENGINE_SUBMIT_PATHS:
+                from studio_diagnostics import action_scope,new_action
+                with action_scope(new_action()):return dispatch()
+            return dispatch()
         except (ValueError,OSError) as exc:return self.json({'error':str(exc)},400)
         except Exception:return self.json({'error':'Unexpected application error. Open Settings → Activity & logs.'},500)
     def workspace_POST(self):
@@ -1581,7 +1647,22 @@ if __name__=='__main__':
         _library_info=init_default()
         if _library_info:print(f"Studio Library: {_library_info['db']} ({_library_info['assets']} assets)",flush=True)
     except Exception as _library_exc:
-        LOG.record('error','library',f'Studio Library init failed: {_library_exc}')
+        LOG.record_error('library',f'Studio Library init failed: {_library_exc}',_library_exc)
+    # Pinned-API startup self-test (PR #79, audit 4.3): the PR #72
+    # surface check, run once at boot. A wrong-library import in an
+    # adapter becomes a boot-time diagnosis in the log instead of a
+    # mid-job SwapError at 2 AM. Guarded: the check must never stop
+    # the Studio starting.
+    try:
+        from studio_model_swap import pinned_api_problems
+        _api_problems=pinned_api_problems()
+        if _api_problems:
+            LOG.record('error','startup','Pinned API surface check failed: '+'; '.join(_api_problems))
+            print('PINNED API SURFACE CHECK FAILED: '+'; '.join(_api_problems),file=sys.stderr,flush=True)
+        else:
+            LOG.record('info','startup','Pinned API surface check passed (adapter imports match the recorded pinned surface)')
+    except Exception as _api_exc:
+        LOG.record_error('startup','Pinned API surface check could not run',_api_exc)
     server.hub.queue.start()
     if REMOTE_CONFIG_ERROR:
         # Misconfiguration: fail closed for remote only, local Studio runs.
@@ -1594,7 +1675,7 @@ if __name__=='__main__':
         except OSError as exc:
             # e.g. Tailscale down at startup: remote off, local Studio runs.
             print(f'REMOTE ACCESS DISABLED (bind failed on {REMOTE_BIND}:{PORT}, is Tailscale up?): {exc}',file=sys.stderr,flush=True)
-            LOG.record('error','remote-auth',f'Remote listener bind failed on {REMOTE_BIND}:{PORT}: {exc}')
+            LOG.record_error('remote-auth',f'Remote listener bind failed on {REMOTE_BIND}:{PORT}: {exc}',exc)
             if REMOTE_STRICT:raise
         else:
             remote.remote=True

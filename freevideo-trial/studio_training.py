@@ -728,10 +728,21 @@ class TrainingService:
         python = Path(status['venv']) / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
         command = [str(python), str(Path(status['toolkit']) / 'run.py'), str(config)]
         log_file = open(folder / 'trainer.log', 'ab')
+        # Action correlation (PR #79): the queue row's GUID, adopted
+        # from the dispatch context when the row lacks one. It rides
+        # the job record and the trainer subprocess's environment,
+        # and the reader/watcher threads re-enter its scope -- a
+        # training run's lines stay one greppable flow.
+        from studio_diagnostics import current_action
+        action = row.get('action') or current_action()
+        spawn_kw = {}
+        if action:
+            spawn_kw['env'] = dict(os.environ, STUDIO_ACTION_GUID=action)
         proc = self.popen(command, cwd=status['toolkit'], stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, bufsize=1)
-        job = dict(row=dict(id=row['id'], status='running', started=time.time(), settings=settings,
+                          stderr=subprocess.STDOUT, text=True, bufsize=1, **spawn_kw)
+        job = dict(row=dict(id=row['id'], action=action, status='running', started=time.time(), settings=settings,
                             phase='Training', message='', progress=0),
+                   action=action,
                    proc=proc, params=params, folder=folder, output=output, job_file=job_file,
                    step=params.get('resume_start_step', 0),
                    total=params['steps'], started=time.time(), peak_temp=temp,
@@ -753,6 +764,11 @@ class TrainingService:
         atomic(job['job_file'], row)
 
     def _reader(self, job, log_file):
+        from studio_diagnostics import action_scope
+        with action_scope(job.get('action')):
+            self._read(job, log_file)
+
+    def _read(self, job, log_file):
         try:
             for line in job['proc'].stdout:
                 log_file.write(line.encode('utf-8', 'replace')); log_file.flush()
@@ -760,7 +776,13 @@ class TrainingService:
                 if parsed:
                     job['step'], job['total'] = parsed
                     job['step_marks'].append((time.time(), parsed[0])); self._write(job)
-        except Exception: pass
+        except Exception as exc:
+            # A dead reader loses the run's remaining progress AND its
+            # log tail; silently passing made that loss invisible
+            # (PR #79 logging rule: a swallowed failure is a defect).
+            self.log('error', 'training',
+                     'Trainer output reader failed: %s: %s' % (type(exc).__name__, exc),
+                     job=job['row']['id'])
         finally: log_file.close()
 
     def _tree(self, job):
@@ -789,16 +811,20 @@ class TrainingService:
         return bool(job)
 
     def _watcher(self, job):
-        proc = job['proc']
-        while proc.poll() is None:
-            state = self.thermal.refresh() if self.thermal else None
-            if state:
-                if state.get('temp_c') is not None:
-                    job['peak_temp'] = max(job['peak_temp'] or 0, state['temp_c'])
-                if state.get('cooling') and not job['suspended']: self._suspend(job, True)
-                elif not state.get('cooling') and job['suspended']: self._suspend(job, False)
-            time.sleep(2)
-        self._finish(job)
+        # Own thread: re-enter the run's action scope so the finish
+        # record's lines carry the submission's GUID.
+        from studio_diagnostics import action_scope
+        with action_scope(job.get('action')):
+            proc = job['proc']
+            while proc.poll() is None:
+                state = self.thermal.refresh() if self.thermal else None
+                if state:
+                    if state.get('temp_c') is not None:
+                        job['peak_temp'] = max(job['peak_temp'] or 0, state['temp_c'])
+                    if state.get('cooling') and not job['suspended']: self._suspend(job, True)
+                    elif not state.get('cooling') and job['suspended']: self._suspend(job, False)
+                time.sleep(2)
+            self._finish(job)
 
     def _finish(self, job):
         # Settle before reporting: the watcher saw the process exit,
@@ -828,7 +854,16 @@ class TrainingService:
         row = job['row']
         if job['cancelled']: row.update(status='cancelled', message='Training cancelled')
         elif code == 0: row.update(status='completed', message='Training complete')
-        else: row.update(status='failed', message=('GPU out of memory' if 'out of memory' in log_text.lower() else f'Trainer exited with code {code}'))
+        else:
+            row.update(status='failed', message=('GPU out of memory' if 'out of memory' in log_text.lower() else f'Trainer exited with code {code}'))
+            # The failure record carries the evidence (PR #79): the
+            # trainer log's tail, end-preserved -- 'exited with code
+            # N' alone sent the reader digging through trainer.log
+            # hoping for a miracle. The same tail rides the log event.
+            tail = log_text[-4096:]
+            if tail: row['error_detail'] = tail
+            self.log('error', 'training', row['message'], job=row['id'],
+                     details=tail or None)
         if job['params']['smoke']:
             # Reconcile the log-parsed step against the checkpoint the
             # run actually wrote: its embedded training_info step is

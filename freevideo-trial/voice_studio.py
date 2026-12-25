@@ -169,17 +169,37 @@ class VoiceStudio:
             needed=max((value.get('model_spec') or {}).get('gpu_mib') or (4300 if action=='design' else 2800),(value.get('sound_model_spec') or {}).get('gpu_mib',0) or 0)
             if util>30 or total-used<needed:raise ValueError('GPU is busy. Unload other GPU models before creating speech.')
             key=value.get('_queued_id') or uuid.uuid4().hex;folder=self.jobs/key;folder.mkdir(exist_ok=True)
+            # Action correlation (PR #79): a queued voice job's
+            # job.json already carries the submission's GUID (the
+            # queue wrote it at enqueue, beside the job id); a
+            # resumed job's previous row carries it too. Preserve it
+            # on this row instead of overwriting the record with a
+            # nameless one, pass it to the worker's env, and
+            # re-enter it on the finish thread below -- the voice
+            # flow joins its action end to end.
+            action_guid=previous.get('action')
+            if not action_guid:
+                try:action_guid=json.loads((folder/'job.json').read_text(encoding='utf-8')).get('action')
+                except (OSError,ValueError):action_guid=None
             settings=dict(action=action,text=text.strip(),description=description if action=='design' else profile['description'] if profile else '',profile=profile['id'] if profile else None,context_snapshot=value.get('context_snapshot'),model_spec=value.get('model_spec'),workspace_id=value.get('workspace_id'),seed=seed,continue_from=parent,gap_ms=gap,sound_plan=plan,sound_model_spec=value.get('sound_model_spec'),character_snapshot=value.get('character_snapshot'))
             write(folder/'request.json',dict(**settings,profile_data=profile,profile_root=str(self.file('profiles',profile['id'],'profile.json').parent.parent) if profile else str(self.profiles)))
             checkpoint=folder/'checkpoint';checkpoint.mkdir(exist_ok=True);(checkpoint/'pause.request').unlink(missing_ok=True)
-            row=dict(id=key,status='running',checkpoint_capable=True,elapsed_base=previous.get('elapsed',0),phase='Loading local voice model',started=time.time(),settings=settings);write(folder/'job.json',row)
+            row=dict(id=key,action=action_guid,status='running',checkpoint_capable=True,elapsed_base=previous.get('elapsed',0),phase='Loading local voice model',started=time.time(),settings=settings);write(folder/'job.json',row)
             env=dict(os.environ,HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',DO_NOT_TRACK='1',PYTHONUTF8='1',PYTHONIOENCODING='utf-8',PYTHONPATH=str(ENGINE))
+            if action_guid:env['STUDIO_ACTION_GUID']=action_guid
             for name,sub in {'TEMP':'tmp','TMP':'tmp','TORCH_HOME':'cache/torch','HF_HOME':'cache/huggingface','XDG_CACHE_HOME':'cache','PYTHONPYCACHEPREFIX':'cache/pycache','CUDA_CACHE_PATH':'cache/cuda'}.items():env[name]=str(ENGINE/sub)
             out=(folder/'worker.log').open('w');err=(folder/'error.log').open('w')
             try:self.process=subprocess.Popen([str(ENGINE/'.venv/Scripts/python.exe'),'-B','-u',str(ROOT/'voice_job.py'),str(folder)],env=env,cwd=ENGINE,stdout=out,stderr=err,creationflags=subprocess.CREATE_NO_WINDOW)
             except Exception as exc:row.update(status='failed',message=str(exc));write(folder/'job.json',row);raise
             finally:out.close();err.close()
-            self.current=key;threading.Thread(target=self.finish,args=(folder,row,self.process),daemon=True).start();return row
+            self.current=key
+            def finish_scoped():
+                # Threads do not inherit contextvars: re-enter the
+                # job's action scope so the finisher's records join
+                # the same flow the start wrote under.
+                from studio_diagnostics import action_scope
+                with action_scope(action_guid):self.finish(folder,row,self.process)
+            threading.Thread(target=finish_scoped,daemon=True).start();return row
     def finish(self,folder,row,process):
         try:
             deadline=time.time()+3600

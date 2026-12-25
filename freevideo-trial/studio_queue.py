@@ -12,7 +12,7 @@ class JobQueue:
   self.thermal=Governor(hub.store.root/'thermal.json',log=lambda level,component,message:LOG.record(level,component,message))
   self.thermal_job=None;self.thermal_since=None;self.thermal_pause_failed=None
   from studio_training import TrainingService
-  self.training=TrainingService(hub.store.root/'lora-training',thermal=self.thermal,log=lambda level,component,message,**kw:LOG.record(level,component,message,workspace=kw.get('workspace'),job=kw.get('job')),models=getattr(hub,'models',None))
+  self.training=TrainingService(hub.store.root/'lora-training',thermal=self.thermal,log=lambda level,component,message,**kw:LOG.record(level,component,message,workspace=kw.get('workspace'),job=kw.get('job'),details=kw.get('details')),models=getattr(hub,'models',None))
   try:hub.training=self.training
   except Exception:pass
   self.residency=None  # studio_model_swap.ModelResidency, built lazily on the first model_id job
@@ -41,7 +41,7 @@ class JobQueue:
  def pending(self):return [j for j in self.doc['jobs'] if j['status']=='queued']
  def write_job(self,row):
   file=self.file(row);file.parent.mkdir(parents=True,exist_ok=True)
-  atomic(file,dict(id=row['id'],status=row['status'],started=row.get('started',row['submitted']),phase=row.get('phase') or ('Failed before generation started' if row['status']=='failed' else row.get('message') or 'Pending in global queue'),message=row.get('message',''),settings=row['settings']))
+  atomic(file,dict(id=row['id'],action=row.get('action'),status=row['status'],started=row.get('started',row['submitted']),phase=row.get('phase') or ('Failed before generation started' if row['status']=='failed' else row.get('message') or 'Pending in global queue'),message=row.get('message',''),settings=row['settings']))
  def enqueue(self,w,engine,value):
   if engine not in PATHS:raise ValueError('Unsupported queued engine')
   doc=self.hub.store.get(w)
@@ -56,8 +56,16 @@ class JobQueue:
   if not isinstance(prompt,str) or not prompt.strip():raise ValueError('Enter a prompt or script')
   with self.hub.gate,self.lock,self.hub.store.lock:
    id=uuid.uuid4().hex;settings=json.loads(json.dumps(value));settings.pop('_resume',None);settings['_queued_id']=id
-   row=dict(id=id,workspace=w,project=doc['name'],engine=engine,status='queued',submitted=time.time(),settings=settings)
-   self.doc['jobs'].append(row);self.hub.store.pins.add(w);self.write_job(row);self.save();return json.loads(self.file(row).read_text(encoding='utf-8'))
+   # Action origin (PR #79): one GUID per submission, adopted from
+   # the submitting request's context when it minted one (the
+   # engine-submit routes do), else minted here. The row and
+   # job.json carry it beside the job id; dispatch, the workers and
+   # every log line of this action cross-reference both.
+   from studio_diagnostics import LOG,ensure_action
+   row=dict(id=id,action=ensure_action(),workspace=w,project=doc['name'],engine=engine,status='queued',submitted=time.time(),settings=settings)
+   self.doc['jobs'].append(row);self.hub.store.pins.add(w);self.write_job(row);self.save()
+   LOG.record('info','queue','Job queued (%s)' % engine,workspace=w,job=id)
+   return json.loads(self.file(row).read_text(encoding='utf-8'))
  def state(self):
   with self.lock:
    return dict(checkpoint_support=True,paused=self.doc.get('paused',False),revision=self.doc['revision'],thermal=self.thermal.state(),jobs=[{k:v for k,v in j.items() if k!='settings'}|{'name':str(j['settings'].get('text') or j['settings'].get('prompt'))[:100],'model':(j['settings'].get('model_spec') or {}).get('name')} for j in self.doc['jobs']])
@@ -154,6 +162,8 @@ class JobQueue:
    if lora_error:return lora_error
   try:self.residency.ensure(model_id,resolved)
   except SwapError as exc:return 'Model swap failed: %s' % exc
+  from studio_diagnostics import LOG
+  LOG.record('info','queue','Model resident for job: %s' % model_id,workspace=row['workspace'],job=row['id'])
   return None
  def _resolve_job_lora(self,row):
   """Resolve an SDXL job's settings.lora (PR #77): a training-
@@ -227,8 +237,9 @@ class JobQueue:
  def _thermal_resume(self,row):
   from freevideo_engine.studio_checkpoint import ready
   if not ready(self.file(row).parent/'checkpoint'):
-   from studio_diagnostics import LOG
-   LOG.record('error','thermal','Thermal cooldown finished but checkpoint is missing; job left paused for manual review',workspace=row['workspace'],job=row['id'])
+   from studio_diagnostics import LOG,action_scope
+   with action_scope(row.get('action')):
+    LOG.record('error','thermal','Thermal cooldown finished but checkpoint is missing; job left paused for manual review',workspace=row['workspace'],job=row['id'])
    self.thermal_job=None;self.thermal_since=None;return
   cooled=round(time.time()-self.thermal_since) if self.thermal_since else 0
   row.update(status='queued',phase='Resuming after GPU cooldown',message=f'GPU cooled; resuming saved progress after {cooled}s',elapsed_base=row.get('elapsed',0)+cooled)
@@ -268,13 +279,15 @@ class JobQueue:
    try:
     self.action(dict(action='pause',id=running['id']))
     self.thermal_job=running['id'];self.thermal_since=time.time()
-    from studio_diagnostics import LOG
-    LOG.record('warning','thermal',"GPU at %.0f C; checkpoint-pausing job to cool to %s C"%(thermal["temp_c"],thermal["resume_c"]),workspace=running['workspace'],job=running['id'])
+    from studio_diagnostics import LOG,action_scope
+    with action_scope(running.get('action')):
+     LOG.record('warning','thermal',"GPU at %.0f C; checkpoint-pausing job to cool to %s C"%(thermal["temp_c"],thermal["resume_c"]),workspace=running['workspace'],job=running['id'])
    except Exception as exc:
     # Legacy/non-checkpoint worker: never kill the job for heat; log once.
     self.thermal_pause_failed=running['id']
-    from studio_diagnostics import LOG
-    LOG.record('warning','thermal',f"GPU hot but job cannot checkpoint-pause ({exc}); letting it finish",workspace=running['workspace'],job=running['id'])
+    from studio_diagnostics import LOG,action_scope,exc_details
+    with action_scope(running.get('action')):
+     LOG.record('warning','thermal',f"GPU hot but job cannot checkpoint-pause ({exc}); letting it finish",workspace=running['workspace'],job=running['id'],details=exc_details(exc))
   return False
  def tick(self):
   with self.hub.gate,self.lock:
@@ -316,29 +329,36 @@ class JobQueue:
     if row.get('message')!=phase:row.update(phase=phase,message=phase);self.save()
     return
    if row['workspace'] in self.hub.store.operation_pins:return
+   from studio_diagnostics import action_scope
    try:
-    st=self.hub.studio(row['workspace'])
-    for instance in list(self.hub.instances.values()):
-     if instance.image_service:instance.image_service.stop_for_generation()
-    st.chat.stop()
-    evict_error=self._evict_blocking_resident(row)
-    if evict_error:raise ValueError(evict_error)
-    if not self.available_gpu(row):row['message']='Waiting for GPU resources';return
-    swap_error=self._ensure_model(row)
-    if swap_error:raise ValueError(swap_error)
-    if row['engine']=='image':
-     # Last-hop wiring (Pluggable Models): start_image's SDXL branch
-     # generates through THIS residency -- the same instance
-     # _ensure_model just verified -- never a second load. Set fresh
-     # on every image dispatch (None for non-model jobs).
-     st.swap_residency=self.residency
-    self.hub.reserved=True;row.update(status='running',started=time.time());row.pop('message',None);self.save()
-    if row['engine']=='training':self.training.start(row,dict(row['settings']),self.file(row))
-    else:{'video':st.start,'image':st.start_image,'voice':st.voice.start}[row['engine']](dict(row['settings']))
+    # The whole dispatch -- swap, engine start, worker hand-off --
+    # runs under the job's action GUID (contextvars do not follow
+    # the queue thread's later ticks on their own), so every line
+    # it produces joins the submission's flow.
+    with action_scope(row.get('action')):
+     st=self.hub.studio(row['workspace'])
+     for instance in list(self.hub.instances.values()):
+      if instance.image_service:instance.image_service.stop_for_generation()
+     st.chat.stop()
+     evict_error=self._evict_blocking_resident(row)
+     if evict_error:raise ValueError(evict_error)
+     if not self.available_gpu(row):row['message']='Waiting for GPU resources';return
+     swap_error=self._ensure_model(row)
+     if swap_error:raise ValueError(swap_error)
+     if row['engine']=='image':
+      # Last-hop wiring (Pluggable Models): start_image's SDXL branch
+      # generates through THIS residency -- the same instance
+      # _ensure_model just verified -- never a second load. Set fresh
+      # on every image dispatch (None for non-model jobs).
+      st.swap_residency=self.residency
+     self.hub.reserved=True;row.update(status='running',started=time.time());row.pop('message',None);self.save()
+     if row['engine']=='training':self.training.start(row,dict(row['settings']),self.file(row))
+     else:{'video':st.start,'image':st.start_image,'voice':st.voice.start}[row['engine']](dict(row['settings']))
    except Exception as exc:
     row.update(status='failed',finished=time.time(),message=str(exc));self.write_job(row);self.save()
     from studio_diagnostics import LOG
-    LOG.record('error','queue',str(exc),workspace=row['workspace'],job=row['id'])
+    with action_scope(row.get('action')):
+     LOG.record_error('queue',str(exc),exc,workspace=row['workspace'],job=row['id'])
    finally:self.hub.reserved=False
  def start(self):
   def run():
@@ -346,5 +366,5 @@ class JobQueue:
     try:self.tick()
     except Exception as exc:
      from studio_diagnostics import LOG
-     LOG.record('error','queue',str(exc))
+     LOG.record_error('queue',str(exc),exc)
   threading.Thread(target=run,daemon=True,name='studio-queue').start()
