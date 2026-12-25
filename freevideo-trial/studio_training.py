@@ -9,6 +9,11 @@ temperature sensor is unreadable (fail-closed, unlike generation).
 Training with breaks: a full run may continue from a prior job (true
 resume inside that job's output folder) or warm-start from a promoted
 catalog LoRA (network pretrained_lora_path); see _resolve_resume.
+The wrapper is engine-shaped, so architectures enter as PROFILES --
+a build_yaml template plus per-arch defaults -- never as a second
+training machine: the Qwen-Image profile is the incumbent, and the
+SDXL profile (PR #76) trains from the installed RealVisXL single
+file through the same queue, governor, smoke gate and catalog.
 Hardware stays marginal on an 8GB card: the 20-step smoke test is the
 go/no-go gate for a full run, in the UI copy and in the job report.
 """
@@ -40,6 +45,18 @@ DEFAULTS = dict(trigger='nyxieprime', rank=32, lr=1e-4, batch=1, steps=1500,
                 save_every=250, sample_every=250, buckets=[512, 768],
                 model='Comfy-Org/Qwen-Image-2.1', arch='qwen_image_2',
                 sample_seed=1667432369)
+# Trainer arch profiles (PR #76): per-arch defaults for the two
+# caller-facing recipe choices that differ by architecture -- the
+# base model and the resolution buckets. The Qwen profile's model is
+# the HF repo id the toolkit fetches itself; the SDXL profile's
+# model names a Studio catalog checkpoint id, which
+# TrainingService.start resolves to the installed single file (the
+# pinned toolkit's legacy SDXL loader calls from_single_file when
+# name_or_path is an existing file -- see _resolve_sdxl_model).
+PROFILES = {
+    'qwen_image_2': dict(model='Comfy-Org/Qwen-Image-2.1', buckets=[512, 768]),
+    'sdxl': dict(model='image-sdxl-realvis', buckets=[512, 768]),
+}
 # AI-Toolkit pinned by commit (verified on GitHub 2026-12-21); the stamp
 # records the downloaded archive's SHA256 so later runs verify against it.
 TOOLKIT = dict(repo='ostris/ai-toolkit', commit='8aec1735c5db768e4f186093c6391dd565238c50',
@@ -70,6 +87,24 @@ def validate_params(value, smoke=False):
     if not isinstance(trigger, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', trigger or ''):
         raise ValueError('Trigger word must be letters/digits/underscore, starting with a letter')
     params['trigger'] = trigger
+    # Arch profile selector (PR #76): the one new caller-facing
+    # choice; everything else about a run stays shared across
+    # profiles. An unknown arch is a stated refusal, never a silent
+    # fall back to the incumbent profile.
+    arch = value.get('arch', params['arch'])
+    if arch not in PROFILES:
+        raise ValueError('arch must be one of: ' + ', '.join(sorted(PROFILES)))
+    params['arch'] = arch
+    profile = PROFILES[arch]
+    model = value.get('model', profile['model'])
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError('model must name the base checkpoint for the chosen arch')
+    params['model'] = model.strip()
+    buckets = value.get('buckets', profile['buckets'])
+    if not isinstance(buckets, (list, tuple)) or not 1 <= len(buckets) <= 4 \
+            or any(isinstance(b, bool) or not isinstance(b, int) or not 256 <= b <= 2048 for b in buckets):
+        raise ValueError('buckets must be a list of 1 to 4 resolutions, each between 256 and 2048')
+    params['buckets'] = [int(b) for b in buckets]
     def number(key, low, high, integer=False):
         raw = value.get(key, params[key])
         if isinstance(raw, bool) or not isinstance(raw, (int, float)): raise ValueError(f'{key} must be a number')
@@ -120,7 +155,19 @@ def list_datasets(root):
 
 
 def build_yaml(params, dataset_path, output_path):
-    """The AI-Toolkit recipe as data; mirrors nyxie-ai-toolkit.yaml."""
+    """The AI-Toolkit recipe as data, one template per trainer arch.
+
+    The Qwen template is the incumbent profile and its output is
+    byte-locked by a golden regression test: a new arch enters as
+    its own template, never by editing the proven text.
+    """
+    if params.get('arch') == 'sdxl':
+        return _build_yaml_sdxl(params, dataset_path, output_path)
+    return _build_yaml_qwen(params, dataset_path, output_path)
+
+
+def _build_yaml_qwen(params, dataset_path, output_path):
+    """The proven Qwen-Image recipe; mirrors nyxie-ai-toolkit.yaml."""
     trigger = params['trigger']; buckets = ', '.join(str(b) for b in params['buckets'])
     # Warm start (continue-from a LoRA file): the toolkit's network
     # config takes pretrained_lora_path and initializes the network
@@ -191,6 +238,89 @@ config:
         seed: {params['sample_seed']}
         walk_seed: false
         guidance_scale: 3
+        sample_steps: 25
+"""
+
+
+def _build_yaml_sdxl(params, dataset_path, output_path):
+    """The SDXL profile (PR #76): the house recipe retargeted at the
+    pinned toolkit's legacy SDXL trainer (arch: sdxl).
+
+    Every difference from the Qwen template is the arch's own, from
+    the pinned toolkit source (2026-12-25 spike, SPIKE.md): the base
+    is the installed RealVisXL single file, which the legacy model
+    loads via from_single_file because name_or_path is an existing
+    file; SDXL is epsilon-prediction, so noise_scheduler and the
+    sampler take the pinned ddpm defaults (config_modules.py:383,84)
+    instead of the Qwen profile's flowmatch/shift overrides; and the
+    Qwen-only model keys (quantize/qtype convrot8, quantize_te,
+    model_kwargs rgba) are absent -- the legacy SDXL model does not
+    consume them. The shared recipe rides along unchanged: low_vram,
+    adamw8bit, cached latents + cached text embeddings, gradient
+    checkpointing, UNet-only (train_text_encoder: false), warm start
+    via network.pretrained_lora_path. Saves land in the same
+    <name>_<step> + bare-final forms the checkpoint collection
+    already parses, under the '-sdxl' config name so Qwen and SDXL
+    checkpoints never collide.
+    """
+    trigger = params['trigger']; buckets = ', '.join(str(b) for b in params['buckets'])
+    pretrained = ''
+    if params.get('resume_mode') == 'pretrained':
+        pretrained = f"\n        pretrained_lora_path: {params['resume_path']}"
+    prompts = [f'{trigger}, nude, hands behind back, neon streamer room, photorealistic',
+               f'{trigger}, tight red dress, hands behind back, photorealistic',
+               'a woman in a red dress, photorealistic']
+    prompt_lines = '\n'.join(f'          - "{p}"' for p in prompts)
+    return f"""job: extension
+config:
+  name: {trigger}-sdxl
+  process:
+    - type: sd_trainer
+      training_folder: {output_path}
+      device: cuda:0
+      trigger_word: {trigger}
+      network:
+        type: lora
+        linear: {params['rank']}
+        linear_alpha: {params['rank']}{pretrained}
+      save:
+        dtype: float16
+        save_every: {params['save_every']}
+        max_step_saves_to_keep: 8
+      datasets:
+        - folder_path: {dataset_path}
+          caption_ext: txt
+          caption_dropout_rate: 0.05
+          shuffle_tokens: false
+          cache_latents_to_disk: true
+          resolution: [{buckets}]
+      train:
+        batch_size: {params['batch']}
+        steps: {params['steps']}
+        gradient_accumulation: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        noise_scheduler: ddpm
+        optimizer: adamw8bit
+        lr: {params['lr']}
+        ema_config: {{use_ema: false}}
+        dtype: bf16
+        cache_text_embeddings: true
+      model:
+        name_or_path: {params['model']}
+        arch: sdxl
+        low_vram: true
+      sample:
+        sampler: ddpm
+        sample_every: {params['sample_every']}
+        width: 832
+        height: 1216
+        prompts:
+{prompt_lines}
+        seed: {params['sample_seed']}
+        walk_seed: false
+        guidance_scale: 7
         sample_steps: 25
 """
 
@@ -373,10 +503,14 @@ def promote(root, checkpoint, name=None):
 
 
 class TrainingService:
-    def __init__(self, root, thermal=None, log=None, popen=subprocess.Popen, psutil_module='auto'):
+    def __init__(self, root, thermal=None, log=None, popen=subprocess.Popen, psutil_module='auto', models=None):
         self.root = Path(root); self.root.mkdir(parents=True, exist_ok=True)
         self.thermal = thermal; self.log = log or (lambda *a, **k: None)
         self.popen = popen
+        # The Studio model registry (studio_models.Models), used only
+        # to resolve the SDXL profile's catalog-id base model to its
+        # installed file at start; the Qwen profile never touches it.
+        self.models = models
         if psutil_module == 'auto':
             try: import psutil; psutil_module = psutil
             except ImportError: psutil_module = None
@@ -426,6 +560,31 @@ class TrainingService:
         raise ValueError(f'Cannot continue from {resume_from!r}: not a Studio training job id, '
                          'a catalog LoRA, or a checkpoint inside the Studio data tree')
 
+    def _resolve_sdxl_model(self, model):
+        """Resolve the SDXL profile's base model to a checkpoint file.
+
+        The pinned toolkit's legacy SDXL loader calls
+        StableDiffusionXLPipeline.from_single_file when
+        model.name_or_path is an existing file (and from_pretrained
+        otherwise), so the recipe must carry the installed RealVisXL
+        file itself -- never a catalog id or an HF repo name. An
+        explicit checkpoint file passes as-is; a catalog id resolves
+        through the Studio model registry, strict like generation
+        (a row that is not installed, or whose file is gone, raises
+        there naming the model). Anything else is refused here,
+        before any config is written.
+        """
+        if Path(model).is_file(): return str(Path(model))
+        if self.models is None:
+            raise ValueError(f'SDXL base model {model!r} names a catalog checkpoint but the training '
+                             'service has no model registry to resolve it against')
+        from studio_models import CATALOG
+        entry = CATALOG.get(model)
+        if entry is None or entry.get('adapter') != 'sdxl-diffusers' or entry.get('component') != 'checkpoint':
+            raise ValueError(f'SDXL training base must be an SDXL checkpoint (a catalog id such as '
+                             f"'image-sdxl-realvis', or a checkpoint file path), not {model!r}")
+        return self.models.resolved_entry(model)['paths'][0]
+
     def start(self, row, settings, job_file):
         params = validate_params(settings, smoke=bool(settings.get('smoke')))
         dataset = inspect_dataset(self.root, params['dataset'])
@@ -459,6 +618,12 @@ class TrainingService:
                 params['resume_start_step'] = start_step
             else:
                 params['resume_path'] = str(target)
+        if params['arch'] == 'sdxl':
+            # The SDXL profile's model names a catalog checkpoint;
+            # the recipe needs the installed file itself (see
+            # _resolve_sdxl_model). The job params record the
+            # resolved path, so the job row shows what trained.
+            params['model'] = self._resolve_sdxl_model(params['model'])
         config = folder / 'config.yaml'
         config.write_text(build_yaml(params, dataset['path'], str(output)), encoding='utf-8')
         python = Path(status['venv']) / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')

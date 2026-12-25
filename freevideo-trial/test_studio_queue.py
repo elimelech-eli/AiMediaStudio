@@ -52,6 +52,21 @@ class QueueTests(unittest.TestCase):
   with self.assertRaisesRegex(ValueError,'cannot checkpoint-pause'):
    self.queue.action(dict(action='pause',id=row['id']))
 
+ def test_training_engine_sdxl_profile_enqueues_and_dispatches(self):
+  # PR #76: an SDXL training job rides the exact plumbing the Qwen
+  # profile uses -- validate_params at enqueue (arch selector +
+  # profile defaults ride the settings), then tick dispatches to
+  # TrainingService.start unchanged.
+  calls=[]
+  self.queue.training=SimpleNamespace(start=lambda row,settings,file:calls.append(('start',row['id'],settings,file)),
+   cancel=lambda id:calls.append(('cancel',id)))
+  row=self.queue.enqueue(self.w,'training',dict(dataset='nyxie',trigger='nyxieprime',arch='sdxl',steps=500,save_every=250))
+  self.assertEqual(row['settings']['arch'],'sdxl');self.assertEqual(row['settings']['model'],'image-sdxl-realvis')
+  self.assertEqual(row['settings']['model_spec']['name'],'AI-Toolkit · SDXL LoRA')
+  self.queue.tick();self.assertEqual(calls[0][0],'start');self.assertEqual(calls[0][2]['arch'],'sdxl')
+  with self.assertRaisesRegex(ValueError,'arch must be one of'):
+   self.queue.enqueue(self.w,'training',dict(dataset='nyxie',arch='flux'))
+
  def test_gpu_admission_accepts_null_model_memory(self):
   from unittest.mock import patch
   with patch('studio_queue.subprocess.run',return_value=SimpleNamespace(stdout='12000, 2000, 0')):
