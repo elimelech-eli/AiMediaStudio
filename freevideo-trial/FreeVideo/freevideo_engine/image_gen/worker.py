@@ -104,10 +104,10 @@ def _refine_phase(pack_dir, value, stack, progress, cancel):
             pass
 
 
-def load_runner(pack_dir, device, *, progress=None):
+def load_runner(pack_dir, device, *, progress=None, dit_mode=None):
     # Importing this module in ComfyUI or in CPU protocol tests never loads torch.
     from .image_runner import ImageRunner
-    return ImageRunner(pack_dir, device=device, progress=progress)
+    return ImageRunner(pack_dir, device=device, progress=progress, dit_mode=dit_mode)
 
 
 def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=None, factory=None):
@@ -123,6 +123,49 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
 
     inbox = Inbox(stream, send)
     runner = None
+    # The explicit per-job DiT mode the warm runner was built with
+    # (PR #82): None when it was built by the global resolution.
+    # A runner's DiT is fixed at construction, so a request whose
+    # mode differs from the warm runner's never rides it -- the
+    # runner is closed and rebuilt for the requested mode (see
+    # _runner_for below).
+    runner_explicit = None
+
+    def build_runner(requested):
+        # A default (mode-less) request builds exactly as before
+        # this PR: the factory's own global resolution decides.
+        if requested is None:
+            return factory(pack_dir, device, progress=progress)
+        return factory(pack_dir, device, progress=progress,
+                       dit_mode=requested)
+
+    def runner_for(requested):
+        nonlocal runner, runner_explicit
+        if runner is not None:
+            built = getattr(runner, 'dit_mode', None)
+            stale = False
+            if requested is not None:
+                # Explicit request: the warm runner serves it only
+                # if it was built for this mode, or its global
+                # build resolved to this very mode.
+                stale = (runner_explicit != requested
+                         and built != requested)
+            elif runner_explicit is not None:
+                # Default request after an explicit build: the warm
+                # runner serves it only if its mode is still what
+                # the global resolution would build now.
+                from .dit_choice import dit_mode as global_dit_mode
+                stale = built != global_dit_mode(pack_dir)
+            if stale:
+                with redirect_stdout(sys.stderr):
+                    runner.close()
+                runner = None
+                runner_explicit = None
+        if runner is None:
+            runner = build_runner(requested)
+            runner_explicit = requested
+        return runner
+
     try:
         while not inbox.closed.is_set():
             try:
@@ -149,8 +192,7 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                         outcome = dict(phase='result', path=value['path'],
                                        plan=value.get('plan'))
                     else:
-                        if runner is None:
-                            runner = factory(pack_dir, device, progress=progress)
+                        runner = runner_for(value.get('dit'))
                         references = []
                         for path in value.get('images', []):
                             image = stack.enter_context(Image.open(path))
@@ -188,12 +230,17 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                         # the runner; stats() on the closed runner raised
                         # and every refined job failed after generating.
                         plan = runner.stats().get('plan')
+                        # The mode this runner actually loaded (PR
+                        # #82), captured before the refine handoff
+                        # closes it: the result row states the mode
+                        # that ran, not the mode that was asked for.
+                        used_mode = getattr(runner, 'dit_mode', None)
                         refine = value.get('refine')
                         if refine:
                             if inbox.cancel.is_set():
                                 raise InterruptedError('cancelled')
                             # Free Qwen VRAM before Chroma loads (8GB card).
-                            runner.close(); runner = None
+                            runner.close(); runner = None; runner_explicit = None
                             # Hand the refine to a FRESH worker process
                             # and exit: close() + gc verifiably freed the
                             # weights, but the process heap kept ~13 GiB
@@ -209,7 +256,8 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                             base_path = value['path'] + '.base.png'
                             with Path(base_path).open('xb') as target:
                                 image.save(target, format='PNG')
-                            outcome = dict(phase='handoff', path=base_path, plan=plan)
+                            outcome = dict(phase='handoff', path=base_path, plan=plan,
+                                           dit_mode=used_mode)
                             inbox.closed.set()
                         else:
                             if inbox.cancel.is_set():
@@ -218,7 +266,8 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                             # Exclusive creation never replaces an existing user file.
                             with Path(value['path']).open('xb') as target:
                                 image.save(target, format='PNG')
-                            outcome = dict(phase='result', path=value['path'], plan=plan)
+                            outcome = dict(phase='result', path=value['path'], plan=plan,
+                                           dit_mode=used_mode)
                 result = dict(outcome, seconds=time.monotonic() - started)
             except SystemExit as error:
                 if error.code!=77:raise

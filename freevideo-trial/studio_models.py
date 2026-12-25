@@ -18,6 +18,21 @@ CATALOG={
  'voice-base-17':dict(engine='voice-read',name='Qwen3-TTS Base · 1.7B',repo='Qwen/Qwen3-TTS-12Hz-1.7B-Base',license='Apache 2.0',gpu_mib=4300),
  'voice-design-17':dict(engine='voice-design',name='Qwen3-TTS VoiceDesign · 1.7B',repo='Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign',license='Apache 2.0',gpu_mib=4300),
  'image-qwen':dict(engine='image',name='Qwen Image 2.1 Turbo · FreeVideo pack',license='See installed pack notices',managed=True),
+ # Per-job Base DiT (PR #82): the pack's base (non-Turbo) Qwen DiT is
+ # a MODE of the Qwen route, not a separate engine -- its file is the
+ # image pack's optional 'dit' component (id 'image-dit-base' in
+ # image_models.json groups.optional, downloaded via Settings ->
+ # Images). This row exists so a job can NAME the mode through the
+ # normal route (settings.model_id='image-dit-base'): CATALOG.get
+ # succeeds, residency is the ManagedAdapter bookkeeping the
+ # 'image-qwen' row gets (the engine Service loads the pack itself),
+ # and the queue stamps the per-job DiT mode from this id alone.
+ # Install state lives in image_optional() (the pack component), not
+ # in an installed record here; plan() refuses it as managed, exactly
+ # like 'image-qwen'. Turbo stays the default everywhere: the global
+ # toggle (image_dit/set_image_dit), the STUDIO_IMAGE_DIT env
+ # override and every model-less job are untouched.
+ 'image-dit-base':dict(engine='image',name='Qwen Image 2.1 Base · FreeVideo pack',license='See installed pack notices',managed=True),
  'video-h3':dict(engine='video',name='VDN-H3 · installed FreeVideo profile',license='See installed engine/model notices',managed=True),
  # HyperFlow H3 Flash (Video Rebirth, 2026-11-04): catalogued for tracking
  # only. The build is a GGUF for ComfyUI-style loaders; the Studio video

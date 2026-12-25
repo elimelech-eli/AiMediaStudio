@@ -259,6 +259,17 @@ class Service:
             resolved_trained = dict(id=trained.get('id'),
                                     strength=float(trained_strength),
                                     path=trained_path)
+        # Per-job DiT mode (PR #82): the Studio mints 'dit' from its
+        # queue's dispatch stamp when a job names model_id
+        # 'image-dit-base'; the value is validated here to the same
+        # two modes dit_choice resolves, and carried on its own key
+        # so the worker can build (or rebuild) its runner for
+        # exactly this mode. Absent means the job follows the global
+        # resolution (env > pack toggle > turbo) and the key stays
+        # absent -- the pre-#82 request shape, byte for byte.
+        dit = value.get('dit')
+        if dit is not None and dit not in ('turbo', 'base'):
+            raise ValueError('invalid_dit')
         # The worker's Chroma stage keys off this field; rebuilding the
         # request without it silently dropped every refine (the job then
         # delivered the un-refined base image as if refined). Validate with
@@ -269,10 +280,13 @@ class Service:
         if output.is_symlink() or output.resolve().parent != directory:
             raise ValueError('invalid_media')
         output.mkdir(exist_ok=True)
-        return dict(prompt=prompt, width=dimensions[0] // 32 * 32, height=dimensions[1] // 32 * 32,
-                    seed=seed, images=paths, loras=resolved, refine=refine,
-                    trained_lora=resolved_trained,
-                    path=str(output / (uuid.uuid4().hex + '.png')))
+        request = dict(prompt=prompt, width=dimensions[0] // 32 * 32, height=dimensions[1] // 32 * 32,
+                       seed=seed, images=paths, loras=resolved, refine=refine,
+                       trained_lora=resolved_trained,
+                       path=str(output / (uuid.uuid4().hex + '.png')))
+        if dit is not None:
+            request['dit'] = dit
+        return request
 
     def start(self, action, value, *, checkpoint_directory=None):
         if action not in ('generate', 'compose'):
@@ -623,6 +637,7 @@ class Service:
                               height=value['height'], seed=value.get('seed'),
                               path=value['path'], base_path=str(base),
                               refine=value.get('refine'), plan=row.get('plan'),
+                              dit_mode=row.get('dit_mode'),
                               prior_seconds=float(seconds))
                 return self.infer(recycle(session), phase2, action='refine')
             elif phase in ('result', 'error'):
@@ -666,6 +681,13 @@ class Service:
                         seconds = seconds + prior
                     result = dict(phase='complete', file='freevideo-image/' + path.name,
                                   seconds=seconds, plan=row.get('plan'))
+                    # The DiT mode the runner actually loaded (PR
+                    # #82), reported by the worker on its result row
+                    # (or carried across the refine handoff), so the
+                    # finished record states the mode that ran.
+                    mode = row.get('dit_mode') or value.get('dit_mode') or value.get('dit')
+                    if mode:
+                        result['dit_mode'] = mode
                 with self.mutex:
                     self.state = result
                     self._busy = False

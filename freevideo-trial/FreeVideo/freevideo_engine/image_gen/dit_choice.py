@@ -29,8 +29,23 @@ def _base_row():
     return None
 
 
-def dit_mode(pack_dir):
-    """Env var wins; else Settings toggle persisted in pack; else turbo."""
+def dit_mode(pack_dir, mode=None):
+    """Resolve the DiT mode for one job.
+
+    Precedence (PR #82): an explicit per-job mode wins over
+    everything; else the STUDIO_IMAGE_DIT env var; else the
+    Settings toggle persisted in the pack; else 'turbo'. The
+    explicit mode is how the Studio's queue asks for the base DiT
+    for a single job (model_id 'image-dit-base') without touching
+    the global toggle -- the toggle stays a default, not a destiny.
+    """
+    if mode is not None:
+        mode = str(mode).strip().lower()
+        if mode not in ('turbo', 'base'):
+            raise ValueError(
+                f"DiT mode {mode!r} is not valid; use 'turbo' (default) or 'base' "
+                '(Settings → Images, or STUDIO_IMAGE_DIT)')
+        return mode
     env = os.environ.get('STUDIO_IMAGE_DIT', '').strip().lower()
     if env:
         return env
@@ -41,10 +56,10 @@ def dit_mode(pack_dir):
         return 'turbo'
 
 
-def dit_path(pack_dir):
+def dit_path(pack_dir, mode=None):
     """Resolve DiT file for this job -> (path, mode), or raise with fix."""
     pack_dir = Path(pack_dir)
-    mode = dit_mode(pack_dir)
+    mode = dit_mode(pack_dir, mode)
     if mode == 'turbo':
         nested = pack_dir / TURBO_DIT
         return (nested if nested.exists() else pack_dir / Path(TURBO_DIT).name), mode

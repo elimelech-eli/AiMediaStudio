@@ -127,6 +127,12 @@ class JobQueue:
   Jobs without model_id keep the pre-PR1 behavior exactly."""
   model_id=row['settings'].get('model_id')
   if not model_id:
+   # Per-job Base DiT (PR #82): the '_dit_mode' stamp is minted
+   # ONLY from settings.model_id 'image-dit-base', in the branch
+   # below. A model-less image job is a default (Turbo-resolution)
+   # job, so a payload-carried stamp never survives dispatch --
+   # the same forge posture as the queue-resolved LoRA pair.
+   if row.get('engine')=='image':row['settings'].pop('_dit_mode',None)
    # Qwen-route trained LoRA (PR #81): a model-less image job is
    # a Qwen job, and a settings.lora it names resolves HERE, at
    # dispatch, through the same training catalog -- before
@@ -178,6 +184,18 @@ class JobQueue:
    # by name before the swap spends a load on the job.
    lora_error=self._resolve_job_lora(row,'qwen')
    if lora_error:return lora_error
+  if model_id=='image-dit-base':
+   # Per-job Base DiT (PR #82): verify the Base pack file is
+   # installed and stamp the mode, BEFORE residency.ensure spends
+   # the swap -- a Base job on a pack without the file fails clean
+   # here, by name, instead of dying at runner construction. The
+   # stamp is the ONLY source start_image mints the engine's 'dit'
+   # value from; any payload-carried '_dit_mode' is overwritten
+   # here (or removed, for every other model_id, just below).
+   dit_error=self._stamp_job_dit(row,models)
+   if dit_error:return dit_error
+  elif row.get('engine')=='image':
+   row['settings'].pop('_dit_mode',None)
   try:self.residency.ensure(model_id,resolved)
   except SwapError as exc:return 'Model swap failed: %s' % exc
   from studio_diagnostics import LOG
@@ -226,6 +244,38 @@ class JobQueue:
   try:resolved=resolve_catalog_lora(self.training.root,lora_id,arch='sdxl' if route=='sdxl' else 'qwen_image_2')
   except ValueError as exc:return '%s LoRA failed: %s' % (label,exc)
   settings['_lora_path']=resolved['path'];settings['_lora_sha256']=resolved['sha256'];settings['lora_scale']=float(scale)
+  return None
+ def _stamp_job_dit(self,row,models):
+  """Per-job Base DiT selection (PR #82): a job naming model_id
+  'image-dit-base' generates on the Qwen route with the pack's
+  base (non-Turbo) DiT -- the 25-step schedule the LoRAs were
+  trained on -- instead of the global toggle's mode. The Base
+  file is an image-pack optional component; its install state
+  (presence + declared size, exactly the check Settings shows)
+  is verified HERE, at dispatch: not installed fails the job
+  clean with the remedy, before any generation. The SHA is
+  verified by the engine's dit_path at job start, as it is for
+  the global toggle today. On success the mode is stamped into
+  the row settings as '_dit_mode' -- server-side bookkeeping in
+  the _lora_path convention: start_image mints the engine value
+  from this stamp alone, so a payload can never choose a DiT by
+  smuggling the key. The job's model_spec name is restated to
+  the Base name so the finished record says which DiT actually
+  ran. Returns None on success, else the stated failure reason.
+  """
+  settings=row['settings']
+  if row.get('engine')!='image':
+   return "Base DiT failed: model_id 'image-dit-base' applies to image jobs, not %r jobs" % (row.get('engine'),)
+  if models is not None:
+   try:optional=models.image_optional()
+   except Exception as exc:return 'Base DiT failed: could not verify the base DiT install state: %s' % exc
+   entry=next((r for r in optional if r.get('id')=='image-dit-base'),None)
+   if entry is None or not entry.get('installed'):
+    return "Base DiT failed: the base DiT is not installed in the image pack; download 'image-dit-base' in Settings -> Images, or generate on the Turbo DiT (no model_id, or 'image-qwen')"
+  settings['_dit_mode']='base'
+  spec=settings.get('model_spec')
+  if isinstance(spec,dict) and spec.get('id') in (None,'image-qwen'):
+   settings['model_spec']=dict(spec,name='Qwen Image 2.1 Base · FreeVideo pack')
   return None
  def _evict_blocking_resident(self,row):
   """Gate/swap ordering (PR #74): when the head job names a model_id

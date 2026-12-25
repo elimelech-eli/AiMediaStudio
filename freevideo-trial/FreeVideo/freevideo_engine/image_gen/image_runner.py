@@ -72,7 +72,7 @@ class ImageRunner:
     tiling are chosen per request by ``image_policy.plan_image``.
     """
 
-    def __init__(self, pack_dir, *, device='cuda', gpu_budget_bytes=None, log=None, progress=None):
+    def __init__(self, pack_dir, *, device='cuda', gpu_budget_bytes=None, log=None, progress=None, dit_mode=None):
         from .qwen_pipeline import QwenImageGenerator
         from .qwen_te_weights import load_text_encoder
         from .qwen_weights import load_dit, load_vae
@@ -90,7 +90,12 @@ class ImageRunner:
         progress = progress or (lambda stage, fraction: None)
         progress('load', 0.)
         started = time.monotonic()
-        self.dit_file, self.dit_mode = dit_path(self.pack_dir)
+        # The DiT is fixed at construction (PR #82): an explicit
+        # per-job dit_mode wins over the env/toggle resolution in
+        # dit_path; the worker never reuses a runner across a mode
+        # change, so self.dit_mode is the mode every generate() on
+        # this runner actually runs.
+        self.dit_file, self.dit_mode = dit_path(self.pack_dir, mode=dit_mode)
         self.transformer = load_dit(self.dit_file, device='cpu')
         self.load_seconds['dit'] = time.monotonic() - started
         progress('load', 1 / 3)
