@@ -18,6 +18,13 @@ CANCEL_GRACE = 5.
 MAX_IMAGES = 4
 ERRORS = {'no_memory', 'cancelled', 'generation_failed', 'invalid_request', 'busy'}
 LEASE_WAIT_SECONDS = 90.
+INFER_DEADLINE_SECONDS = 600.
+# The stderr tail retained per worker for the failure record. 16 KiB of
+# text holds the business end of several full Python tracebacks, while
+# job.json is polled through /api/state and must stay small. Only the
+# FRONT is ever trimmed (at a line boundary): the end of stderr -- the
+# final exception line -- is never cut.
+STDERR_TAIL_CHARS = 16 * 1024
 
 
 def _blocking_failure(error):
@@ -65,12 +72,30 @@ def _runtime_lease(root, wait_seconds=LEASE_WAIT_SECONDS):
         lease.__exit__(None, None, None)
 
 
+def _stderr_tail_of(session):
+    """The session's captured stderr tail, or '' when it keeps none."""
+    tail = getattr(session, 'stderr_tail', None)
+    return tail() if callable(tail) else ''
+
+
 class Worker:
-    """One reader owns each pipe; stderr is drained without retaining user text."""
+    """One reader owns each pipe; stderr is drained, its tail retained.
+
+    The drain never stops -- a worker writing more than a pipe buffer
+    of diagnostics must never block on it -- but the last
+    STDERR_TAIL_CHARS characters are kept. When a worker dies, hangs
+    or is killed, that tail is the only evidence of where it stopped:
+    the 2026-12-24 dual-backend incident's three worker_exit failures
+    were unprovable because the drain discarded exactly this. The
+    Service puts the tail on the failed job's record
+    (worker_stderr_tail); the success path never reads it.
+    """
     def __init__(self, process):
         self.process = process
         self.rows = queue.Queue()
         self.writer_mutex = threading.Lock()
+        self._stderr_lock = threading.Lock()
+        self._stderr_tail = ''
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.error_reader = threading.Thread(target=self.read_errors, daemon=True)
         self.reader.start()
@@ -91,8 +116,25 @@ class Worker:
             self.rows.put(None)
 
     def read_errors(self):
-        for _ in iter(lambda: self.process.stderr.read(1024), ''):
-            pass
+        for chunk in iter(lambda: self.process.stderr.read(1024), ''):
+            with self._stderr_lock:
+                tail = self._stderr_tail + chunk
+                if len(tail) > STDERR_TAIL_CHARS:
+                    tail = tail[-STDERR_TAIL_CHARS:]
+                    # Never start mid-line when a line boundary exists
+                    # inside the budget: cut through the first newline.
+                    # A single line longer than the budget keeps its
+                    # last STDERR_TAIL_CHARS characters (no newline to
+                    # cut at) -- the budget holds either way, and the
+                    # END of the stream is never trimmed.
+                    newline = tail.find('\n')
+                    if newline >= 0:
+                        tail = tail[newline + 1:]
+                self._stderr_tail = tail
+
+    def stderr_tail(self):
+        with self._stderr_lock:
+            return self._stderr_tail
 
     def send(self, **row):
         with self.writer_mutex:
@@ -472,6 +514,13 @@ class Service:
         except Exception:
             failure = 'worker_exit'
         finally:
+            # Read the tail BEFORE the worker reference is cleared.
+            # The lease block's finally above has already stopped the
+            # session and closed it (which joins the stderr reader), so
+            # on the common paths the tail is complete here; self.worker
+            # is the freshest session (a recycle swaps it under mutex),
+            # the work()-local session is the fallback.
+            tail = _stderr_tail_of(self.worker) or _stderr_tail_of(session)
             with self.mutex:
                 self.process = self.worker = None
                 self.session_stop.set()
@@ -482,12 +531,14 @@ class Service:
                         self.state = dict(phase='failed', error=failure)
                         if failure_detail:
                             self.state['error_detail'] = failure_detail
+                        if tail:
+                            self.state['worker_stderr_tail'] = tail
                     self._busy = False
 
     def infer(self, session, value, action='generate', recycle=None):
         session.send(action=action, **value)
         cancelled_at = None
-        deadline = time.monotonic() + 600
+        deadline = time.monotonic() + INFER_DEADLINE_SECONDS
         while True:
             if self.stop.is_set() and cancelled_at is None:
                 session.send(action='cancel')
@@ -560,6 +611,13 @@ class Service:
                         etype = row.get('error_type')
                         prefix = f'{etype}: ' if isinstance(etype, str) and etype else ''
                         result['error_detail'] = (prefix + detail)[:1000]
+                    # The worker's own stderr tail rides along: the
+                    # error row is the worker's summary, the tail is
+                    # what the process actually printed (library and
+                    # native diagnostics never cross the row protocol).
+                    tail = _stderr_tail_of(session)
+                    if tail:
+                        result['worker_stderr_tail'] = tail
                     if code == 'no_memory':
                         result['message_zh'] = '内存或显存不足，请降低图像尺寸或减少参考图。'
                 else:
