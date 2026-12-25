@@ -386,6 +386,92 @@ config:
         with self.assertRaisesRegex(ValueError, 'import check'):
             tr.install_toolkit(self.root, opener=opener, runner=runner)
 
+    def _toolkit_payload(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as zf:
+            zf.writestr('ai-toolkit-abc/run.py', '# real-ish')
+            zf.writestr('ai-toolkit-abc/requirements.txt', '')
+        return buffer.getvalue()
+
+    def test_install_force_reinstalls_a_cpu_flavored_torch(self):
+        # Debts PR: the requirements resolve lands a CPU-only torch
+        # of the pinned version, so pip calls the plain stack
+        # install "already satisfied" and no-ops (the PR #62 voice
+        # deployment defect, second site). The flavor probe must
+        # catch it and the install must force the reinstall.
+        payload = self._toolkit_payload()
+        state = {'cuda': False}; calls = []
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def runner(cmd, check=False):
+            calls.append(cmd)
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            if 'pip' in cmd and '--force-reinstall' in cmd: state['cuda'] = True
+            if '-c' in cmd and tr.TORCH_FLAVOR_CHECK in cmd:
+                return SimpleNamespace(returncode=0 if state['cuda'] else 1)
+            return SimpleNamespace(returncode=0)
+        result = tr.install_toolkit(self.root, opener=opener, runner=runner)
+        self.assertEqual(result['state'], 'installed')
+        stack = [c for c in calls if 'pip' in c and '--index-url' in c]
+        self.assertEqual(len(stack), 2)
+        self.assertNotIn('--force-reinstall', stack[0])
+        self.assertIn('--force-reinstall', stack[1])
+        self.assertIn(tr.TORCH_INDEX, stack[1])
+
+    def test_install_fails_loudly_when_torch_flavor_never_lands(self):
+        # Imports pass (a CPU torch imports fine) but the flavor
+        # probe never passes, even after the forced reinstall: the
+        # install must fail loudly, never report itself done.
+        payload = self._toolkit_payload()
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def runner(cmd, check=False):
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            if '-c' in cmd and tr.TORCH_FLAVOR_CHECK in cmd:
+                return SimpleNamespace(returncode=1)
+            return SimpleNamespace(returncode=0)
+        with self.assertRaisesRegex(ValueError, 'not the pinned CUDA build'):
+            tr.install_toolkit(self.root, opener=opener, runner=runner)
+
+    def test_already_installed_repairs_a_cpu_flavored_venv(self):
+        # The stamp matches, but the venv's torch lost its flavor
+        # (or never had it): already-installed must not pass over
+        # it -- it repairs in place, with no re-download.
+        payload = self._toolkit_payload()
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def healthy(cmd, check=False):
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            return SimpleNamespace(returncode=0)
+        first = tr.install_toolkit(self.root, opener=opener, runner=healthy)
+        self.assertEqual(first['state'], 'installed')
+        state = {'cuda': False}; calls = []; downloads = []
+        def opener2(url, timeout=None): downloads.append(url); return io.BytesIO(payload)
+        def runner(cmd, check=False):
+            calls.append(cmd)
+            if 'pip' in cmd and '--force-reinstall' in cmd: state['cuda'] = True
+            if '-c' in cmd and tr.TORCH_FLAVOR_CHECK in cmd:
+                return SimpleNamespace(returncode=0 if state['cuda'] else 1)
+            return SimpleNamespace(returncode=0)
+        second = tr.install_toolkit(self.root, opener=opener2, runner=runner)
+        self.assertEqual(second['state'], 'already-installed')
+        self.assertEqual(downloads, [])
+        forced = [c for c in calls if 'pip' in c and '--force-reinstall' in c]
+        self.assertEqual(len(forced), 1)
+
+    def test_already_installed_with_cuda_flavor_runs_no_pip(self):
+        # Present + right flavor is genuinely satisfied: the
+        # already-installed path runs no pip at all.
+        payload = self._toolkit_payload()
+        def opener(url, timeout=None): return io.BytesIO(payload)
+        def healthy(cmd, check=False):
+            if '-m' in cmd and 'venv' in cmd: (self.root / 'venv').mkdir(exist_ok=True)
+            return SimpleNamespace(returncode=0)
+        tr.install_toolkit(self.root, opener=opener, runner=healthy)
+        calls = []
+        def recording(cmd, check=False):
+            calls.append(cmd); return SimpleNamespace(returncode=0)
+        second = tr.install_toolkit(self.root, opener=opener, runner=recording)
+        self.assertEqual(second['state'], 'already-installed')
+        self.assertEqual([c for c in calls if 'pip' in c], [])
+
     def test_promote_copies_with_sha_and_refuses_clobber(self):
         job = self.root.parent / 'proj' / 'lora-training' / 'job1' / 'output'
         job.mkdir(parents=True); ck = job / 'ckpt_000000500.safetensors'; ck.write_bytes(b'weights')

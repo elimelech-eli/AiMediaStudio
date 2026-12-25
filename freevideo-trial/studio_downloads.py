@@ -22,7 +22,14 @@ corpse). Instead:
   persistent partial -- a killed/restarted worker resumes at the byte
   offset, never from zero (a server that answers 200 to a Range
   request is the one honest exception: that file restarts, stated in
-  the status error trail). Every file is verified (size + sha256, or
+  the status error trail). The transport is byte-exact by
+  construction (Debts PR): a 206 body's declared Content-Range start
+  must match the resume offset before a byte is appended, reads are
+  capped at the manifest's remaining byte count so an over-long
+  body can never inflate the partial, and a complete-length partial
+  that fails verification is discarded (it could only ever re-fail)
+  while an incomplete one -- an honest prefix -- stays for resume.
+  Every file is verified (size + sha256, or
   the git blob hash when the pin carries no sha256 -- the exact
   semantics plan()/_install always used) BEFORE finalize; finalize
   is atomic (verified-model.json into the staging folder, then one
@@ -135,6 +142,32 @@ def request_cancel(root,download_id=None):
 def _cancel_requested(root,download_id):
  data=_read_json(Path(root)/CANCEL_FILE)
  return bool(data and data.get('download_id')==download_id)
+
+def _file_hashes(total):
+ """Fresh (sha256, git-blob sha1) state for one manifest file --
+ the git preimage is the blob header plan() pins for files that
+ carry no sha256."""
+ sha=hashlib.sha256();git=hashlib.sha1()
+ git.update(('blob '+str(total)+'\0').encode())
+ return sha,git
+
+def _content_range_start(headers):
+ """The start offset a 206 response's Content-Range declares, or
+ None when the header is absent or unparseable -- in which case
+ the body's alignment with the partial is unprovable and the
+ caller must refuse the body. Only the start is judged here; the
+ manifest's size + hash verification remains the gate for the
+ rest of the bytes."""
+ value=None
+ try:value=headers.get('Content-Range')
+ except AttributeError:value=None
+ if not value:return None
+ try:
+  unit,span=str(value).split(None,1)
+  if unit.lower()!='bytes':return None
+  return int(span.split('-',1)[0])
+ except (ValueError,IndexError):
+  return None
 
 def ensure_worker(root):
  """Spawn the worker detached if it is not already running. A second
@@ -271,8 +304,7 @@ class Worker:
   total=file_row['bytes']
   done=path.stat().st_size if path.is_file() else 0
   if done>total:path.unlink();done=0
-  sha=hashlib.sha256();git=hashlib.sha1()
-  git.update(('blob '+str(total)+'\0').encode())
+  sha,git=_file_hashes(total)
   if done:
    with path.open('rb') as existing:
     for block in iter(lambda:existing.read(1024*1024),b''):
@@ -283,12 +315,32 @@ class Worker:
    request=urllib.request.Request(file_row['url'],headers=headers)
    incoming=self.opener.open(request,timeout=60)
    status_code=getattr(incoming,'status',200)
-   if done and status_code!=206:
-    # Server ignored the Range request: this one file restarts from
-    # zero (the partial cannot be trusted as a prefix of a 200 body).
+   def restart():
+    # The body about to arrive starts at byte 0 whatever the resume
+    # offset was: this one file restarts from zero (a 200 body
+    # cannot be trusted as a continuation of the partial).
+    nonlocal done,sha,git
     row['done']-=done
-    done=0;sha=hashlib.sha256();git=hashlib.sha1()
-    git.update(('blob '+str(total)+'\0').encode())
+    done=0;sha,git=_file_hashes(total)
+   if status_code==206:
+    # A 206 is a promise about WHERE the body starts; check it
+    # before a single byte is appended. The pre-fix loop trusted
+    # the status alone, so a proxy/CDN answering 206 with a range
+    # starting anywhere else spliced foreign bytes into the
+    # partial at the resume offset -- the oversize, checksum-
+    # failing partials of the 2026-12-24 deployment, which curl
+    # (it validates Content-Range) never produced.
+    start=_content_range_start(incoming.headers)
+    if start is None:
+     raise ValueError('Download server answered 206 without a usable Content-Range for %s; refusing to append unverifiable bytes to the partial' % file_row['file'])
+    if start==0 and done:
+     restart()
+    elif start!=done:
+     raise ValueError('Download server answered a range starting at byte %d for a resume at byte %d (%s); refusing to splice it into the partial' % (start,done,file_row['file']))
+   elif done:
+    # Server ignored the Range request: this one file restarts
+    # from zero.
+    restart()
    started=time.time();session=0
    def take(block):
     nonlocal done,session
@@ -303,17 +355,36 @@ class Worker:
     self.status.write()
    with incoming,path.open('ab' if done else 'wb') as outgoing:
     try:
-     for block in iter(lambda:incoming.read(CHUNK),b''):
+     # The partial may only ever hold the bytes the server sent
+     # for the declared range: reads are capped at the manifest's
+     # remaining byte count, so an over-long body (a duplicated
+     # tail, an inflated Content-Length) can never inflate the
+     # partial past the declared size -- surplus bytes stay in
+     # the socket, and size + hash verification judges the rest.
+     while done<total:
+      block=incoming.read(min(CHUNK,total-done))
+      if not block:break
       take(block)
     except Exception as exc:
      # A dropped connection surfaces as IncompleteRead carrying the
      # bytes it did receive; salvage them into the partial so the
      # resume offset is honest, then let the failure stand.
      partial=getattr(exc,'partial',None)
-     if isinstance(partial,(bytes,bytearray)) and partial:take(bytes(partial))
+     if isinstance(partial,(bytes,bytearray)) and partial:
+      take(bytes(partial)[:total-done])
      raise
     outgoing.flush();os.fsync(outgoing.fileno())
-  if path.stat().st_size!=total or (file_row.get('sha256') and sha.hexdigest()!=file_row['sha256']) or (not file_row.get('sha256') and git.hexdigest()!=file_row['blob']):
+  size=path.stat().st_size
+  if size!=total or (file_row.get('sha256') and sha.hexdigest()!=file_row['sha256']) or (not file_row.get('sha256') and git.hexdigest()!=file_row['blob']):
+   if size==total:
+    # Complete-length but wrong bytes: no append can ever turn
+    # this partial into the pinned file, and keeping it would
+    # re-fail the identical check on every later attempt (a
+    # retry starts from this same folder) -- the 2026-12-24
+    # incident needed manual surgery for exactly this. Discard
+    # it so a retry downloads the file fresh. An INCOMPLETE
+    # partial is an honest prefix and stays for resume.
+    path.unlink()
    raise ValueError('Model checksum or size verification failed')
 
 def run_worker(root,opener=None):
