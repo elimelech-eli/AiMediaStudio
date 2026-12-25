@@ -5,6 +5,28 @@ from studio_thermal import Governor
 
 PATHS={'video':'jobs','image':'image-jobs','voice':'voices/jobs','training':'lora-training'}
 TERMINAL={'paused','completed','failed','cancelled','canceled','interrupted'}
+def _read_job_file(path):
+ """Read a job file the queue does not own the pen for. A job's
+ worker thread rewrites its job.json through studio_files'
+ atomic_json (temp file + os.replace) for the job's whole life,
+ and that writer already retries PermissionError a bounded number
+ of times: on Windows a sharing denial is a NORMAL condition of
+ this file's lifecycle, not an error -- an open reader blocks the
+ replace, and a reader arriving mid-replace can be denied in
+ turn. The queue's poll/thermal reads of the same file carried
+ no such tolerance, so one transient denial raised out of tick()
+ and the settle it was performing never happened that pass
+ (CI, PR #88: test_studio_base_dit's fastest job bursts its
+ start/finish replaces inside the poll window and the read lost
+ 3 runs out of 3). Same contract, both sides: bounded retry on
+ PermissionError with atomic_json's own backoff; a denial that
+ outlives the bound still raises -- the queue loop logs it and
+ the next tick reads again at poll cadence."""
+ for attempt in range(12):
+  try:return json.loads(path.read_text(encoding='utf-8'))
+  except PermissionError:
+   if attempt==11:raise
+   time.sleep(min(.025*2**attempt,.25))
 def _wan_video_target(settings):
  """The catalog id a VIDEO job's settings name for the Wan route, or
  None (PR #84). A video job naming a wan-diffusers catalog model is
@@ -144,7 +166,7 @@ class JobQueue:
    if action=='pause':
     if row['engine']=='training':raise ValueError('Training cannot checkpoint-pause; it suspends automatically for GPU heat, or cancel it')
     if row['status']!='running':raise ValueError('Only a running generation can pause')
-    actual=json.loads(self.file(row).read_text(encoding='utf-8'))
+    actual=_read_job_file(self.file(row))
     if actual.get('status')!='running':raise ValueError('Job changed; refresh before pausing')
     if not actual.get('checkpoint_capable'):raise ValueError('This worker started before checkpoint support. Let it finish; new jobs support Pause.')
     checkpoint=self.file(row).parent/'checkpoint';checkpoint.mkdir(exist_ok=True)
@@ -161,7 +183,7 @@ class JobQueue:
     row.update(status='queued',phase='Resume queued',message='Waiting to reload saved progress',elapsed_base=row.get('elapsed',0))
     row['settings']['_resume']=True;row.pop('finished',None);row.pop('progress',None);row.pop('media',None)
     self.doc['jobs'].remove(row);self.doc['jobs'].append(row)
-    actual=json.loads(self.file(row).read_text(encoding='utf-8'));actual.update(status='queued',phase='Resume queued',message=row['message']);atomic(self.file(row),actual);self.save();return self.state()
+    actual=_read_job_file(self.file(row));actual.update(status='queued',phase='Resume queued',message=row['message']);atomic(self.file(row),actual);self.save();return self.state()
    if action=='dismiss':
     if row['status'] not in TERMINAL-{'paused'}:raise ValueError('Only finished jobs can be dismissed; cancel a paused job first')
     self.doc['jobs'].remove(row);self.save();return self.state()
@@ -414,7 +436,7 @@ class JobQueue:
   row.update(status='queued',phase='Resuming after GPU cooldown',message=f'GPU cooled; resuming saved progress after {cooled}s',elapsed_base=row.get('elapsed',0)+cooled)
   row['settings']['_resume']=True;row.pop('finished',None);row.pop('progress',None);row.pop('media',None)
   self.doc['paused']=False;self.thermal_job=None;self.thermal_since=None
-  actual=json.loads(self.file(row).read_text(encoding='utf-8'));actual.update(status='queued',phase=row['phase'],message=row['message']);atomic(self.file(row),actual);self.save()
+  actual=_read_job_file(self.file(row));actual.update(status='queued',phase=row['phase'],message=row['message']);atomic(self.file(row),actual);self.save()
  def _thermal_tick(self,thermal):
   """Checkpoint-pause a hot running job; auto-resume it once cool.
 
@@ -436,7 +458,7 @@ class JobQueue:
      phase=self._cooling_phase(thermal)
      if row.get('phase')!=phase:
       row.update(phase=phase,message='Checkpoint saved; GPU released while cooling')
-      actual=json.loads(self.file(row).read_text(encoding='utf-8'));actual.update(phase=phase,message=row['message']);atomic(self.file(row),actual);self.save()
+      actual=_read_job_file(self.file(row));actual.update(phase=phase,message=row['message']);atomic(self.file(row),actual);self.save()
      return True
    elif row['status'] in ('running','pausing'):
     return False  # pause already requested; normal tick shows progress
@@ -464,7 +486,7 @@ class JobQueue:
    if self._thermal_tick(thermal):return
    running=next((j for j in self.doc['jobs'] if j['status'] in ('running','cancelling','pausing')),None)
    if running:
-    actual=json.loads(self.file(running).read_text(encoding='utf-8'))
+    actual=_read_job_file(self.file(running))
     if actual['status'] in TERMINAL:
      running.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0))
      if actual.get('training'):running['training']=actual['training']
