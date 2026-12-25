@@ -12,7 +12,7 @@ class JobQueue:
   self.thermal=Governor(hub.store.root/'thermal.json',log=lambda level,component,message:LOG.record(level,component,message))
   self.thermal_job=None;self.thermal_since=None;self.thermal_pause_failed=None
   from studio_training import TrainingService
-  self.training=TrainingService(hub.store.root/'lora-training',thermal=self.thermal,log=lambda level,component,message,**kw:LOG.record(level,component,message,workspace=kw.get('workspace'),job=kw.get('job')))
+  self.training=TrainingService(hub.store.root/'lora-training',thermal=self.thermal,log=lambda level,component,message,**kw:LOG.record(level,component,message,workspace=kw.get('workspace'),job=kw.get('job')),models=getattr(hub,'models',None))
   try:hub.training=self.training
   except Exception:pass
   self.residency=None  # studio_model_swap.ModelResidency, built lazily on the first model_id job
@@ -51,7 +51,7 @@ class JobQueue:
    from studio_training import validate_params
    value=dict(validate_params(value,smoke=bool(value.get('smoke'))))
    value['prompt']='LoRA training · '+value['trigger']+(' · smoke test' if value['smoke'] else '')
-   value['model_spec']={'name':'AI-Toolkit · Qwen Image 2.1 LoRA','gpu_mib':7168}
+   value['model_spec']={'name':'AI-Toolkit · SDXL LoRA' if value.get('arch')=='sdxl' else 'AI-Toolkit · Qwen Image 2.1 LoRA','gpu_mib':7168}
   prompt=value.get('text' if engine=='voice' else 'prompt')
   if not isinstance(prompt,str) or not prompt.strip():raise ValueError('Enter a prompt or script')
   with self.hub.gate,self.lock,self.hub.store.lock:

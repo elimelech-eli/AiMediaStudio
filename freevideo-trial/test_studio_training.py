@@ -1,7 +1,35 @@
 """LoRA training integration: recipe, datasets, installer, runner, promote."""
 import io, json, struct, subprocess, sys, tempfile, time, unittest, zipfile
+import importlib.util, types
 from pathlib import Path
 from types import SimpleNamespace
+
+
+def _pil_absent():
+    try:
+        return importlib.util.find_spec('PIL') is None
+    except (ImportError, ValueError):
+        return True
+
+
+if _pil_absent():
+    # The node-tests CI job's bare python has no Pillow, but the SDXL
+    # registry-resolution test reaches it lazily at call time:
+    # studio_training._resolve_sdxl_model imports studio_models, whose
+    # chain (workspace_store -> studio_attachments) does
+    # `from PIL import Image, ImageOps` at module level, so the test
+    # errored there while passing everywhere PIL exists. Install a
+    # minimal stand-in for the import only, in the spirit of
+    # test_studio_remote_parity.py's scoped PIL stub:
+    # studio_attachments uses Image/ImageOps solely inside its
+    # thumbnail helper, which these tests never call, and the real
+    # PIL is used untouched whenever it is present.
+    _pil = types.ModuleType('PIL')
+    _pil.Image = types.ModuleType('PIL.Image')
+    _pil.ImageOps = types.ModuleType('PIL.ImageOps')
+    sys.modules.setdefault('PIL', _pil)
+    sys.modules.setdefault('PIL.Image', _pil.Image)
+    sys.modules.setdefault('PIL.ImageOps', _pil.ImageOps)
 
 import studio_training as tr
 
@@ -69,6 +97,190 @@ class TrainingTests(unittest.TestCase):
                        'steps: 900', 'save_every: 250', 'sample_every: 250', 'resolution: [512, 768]',
                        'trigger_word: nyxieprime', 'optimizer: adamw8bit', 'folder_path: D:/data/datasets/nyxie'):
             self.assertIn(needle, y)
+
+    # --- PR #76: the SDXL trainer profile ---
+
+    # The incumbent Qwen recipe, byte for byte, captured from the
+    # pre-profile code for validate_params(dataset='nyxie',
+    # steps=900) at the paths test_yaml_matches_recipe uses. Any
+    # drift -- even whitespace -- fails the golden test below, so a
+    # future arch enters as its own template instead of editing the
+    # proven text.
+    QWEN_GOLDEN_YAML = """job: extension
+config:
+  name: nyxieprime-qwen21
+  process:
+    - type: sd_trainer
+      training_folder: D:/data/out
+      device: cuda:0
+      trigger_word: nyxieprime
+      network:
+        type: lora
+        linear: 32
+        linear_alpha: 32
+      save:
+        dtype: float16
+        save_every: 250
+        max_step_saves_to_keep: 8
+      datasets:
+        - folder_path: D:/data/datasets/nyxie
+          caption_ext: txt
+          caption_dropout_rate: 0.05
+          shuffle_tokens: false
+          cache_latents_to_disk: true
+          resolution: [512, 768]
+      train:
+        batch_size: 1
+        steps: 900
+        gradient_accumulation: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        noise_scheduler: flowmatch
+        timestep_type: shift
+        optimizer: adamw8bit
+        lr: 0.0001
+        ema_config: {use_ema: false}
+        dtype: bf16
+        cache_text_embeddings: true
+      model:
+        name_or_path: Comfy-Org/Qwen-Image-2.1
+        arch: qwen_image_2
+        quantize: true
+        qtype: convrot8
+        quantize_te: true
+        qtype_te: convrot8
+        low_vram: true
+        model_kwargs: {rgba: false}
+      sample:
+        sampler: flowmatch
+        sample_every: 250
+        width: 832
+        height: 1216
+        prompts:
+          - "nyxieprime, nude, hands behind back, neon streamer room, photorealistic"
+          - "nyxieprime, tight red dress, hands behind back, photorealistic"
+          - "a woman in a red dress, photorealistic"
+        seed: 1667432369
+        walk_seed: false
+        guidance_scale: 3
+        sample_steps: 25
+"""
+
+    def test_qwen_yaml_byte_identical_golden(self):
+        p = tr.validate_params(dict(dataset='nyxie', steps=900))
+        self.assertEqual(tr.build_yaml(p, 'D:/data/datasets/nyxie', 'D:/data/out'),
+                         self.QWEN_GOLDEN_YAML)
+
+    def test_validate_arch_selector_and_profile_values(self):
+        p = tr.validate_params(dict(dataset='nyxie', arch='sdxl'))
+        self.assertEqual((p['arch'], p['model'], p['buckets']),
+                         ('sdxl', 'image-sdxl-realvis', [512, 768]))
+        q = tr.validate_params(dict(dataset='nyxie'))
+        self.assertEqual((q['arch'], q['model']), ('qwen_image_2', 'Comfy-Org/Qwen-Image-2.1'))
+        custom = tr.validate_params(dict(dataset='nyxie', arch='sdxl', buckets=[1024]))
+        self.assertEqual(custom['buckets'], [1024])
+        for bad in (dict(dataset='nyxie', arch='flux'),
+                    dict(dataset='nyxie', arch='sdxl', buckets=[128]),
+                    dict(dataset='nyxie', arch='sdxl', buckets=[4096]),
+                    dict(dataset='nyxie', arch='sdxl', buckets='1024'),
+                    dict(dataset='nyxie', arch='sdxl', buckets=[]),
+                    dict(dataset='nyxie', arch='sdxl', model=' '),
+                    dict(dataset='nyxie', arch='sdxl', model=7)):
+            with self.assertRaises(ValueError, msg=str(bad)): tr.validate_params(bad)
+
+    def test_sdxl_yaml_carries_the_spike_recipe(self):
+        p = tr.validate_params(dict(dataset='nyxie', arch='sdxl', steps=500, save_every=250))
+        # start() resolves the catalog id to the installed file
+        # before build_yaml runs; the template sees the file path.
+        p['model'] = 'D:/models/image-sdxl-realvis/RealVisXL_V5.0_fp16.safetensors'
+        y = tr.build_yaml(p, 'D:/data/datasets/nyxie', 'D:/data/out')
+        for needle in ('name: nyxieprime-sdxl', 'arch: sdxl',
+                       'name_or_path: D:/models/image-sdxl-realvis/RealVisXL_V5.0_fp16.safetensors',
+                       'linear: 32', 'linear_alpha: 32', 'batch_size: 1', 'steps: 500',
+                       'save_every: 250', 'sample_every: 250', 'resolution: [512, 768]',
+                       'trigger_word: nyxieprime', 'optimizer: adamw8bit', 'low_vram: true',
+                       'cache_latents_to_disk: true', 'cache_text_embeddings: true',
+                       'gradient_checkpointing: true', 'noise_scheduler: ddpm', 'sampler: ddpm',
+                       'train_unet: true', 'train_text_encoder: false'):
+            self.assertIn(needle, y)
+        # The Qwen-only keys the spike named stay out of the profile.
+        for absent in ('quantize', 'convrot8', 'rgba', 'flowmatch', 'timestep_type', 'qwen'):
+            self.assertNotIn(absent, y)
+
+    def test_sdxl_yaml_parses(self):
+        try: import yaml
+        except ImportError: self.skipTest('PyYAML not available in this interpreter')
+        p = tr.validate_params(dict(dataset='nyxie', arch='sdxl', steps=500))
+        doc = yaml.safe_load(tr.build_yaml(p, 'D:/data/datasets/nyxie', 'D:/data/out'))
+        process = doc['config']['process'][0]
+        self.assertEqual(process['type'], 'sd_trainer')
+        self.assertEqual(process['model']['arch'], 'sdxl')
+        self.assertEqual(process['network']['linear'], 32)
+        self.assertEqual(process['train']['batch_size'], 1)
+        self.assertEqual(process['train']['steps'], 500)
+
+    def test_sdxl_smoke_runs_through_the_same_gate(self):
+        # The 20-step smoke is the SDXL profile's VRAM verdict; it
+        # flows through the identical gate (steps forced to 20, fresh
+        # start, smoke report) and writes an SDXL config.
+        base = self.root / 'RealVisXL_V5.0_fp16.safetensors'; base.write_bytes(b'ckpt')
+        service = self.fake_service("print('step 20/20', flush=True)")
+        folder = self.root.parent / 'ws' / 'jobsdxlsmoke'; folder.mkdir(parents=True)
+        job_file = folder / 'job.json'
+        service.start(dict(id='6' * 32), dict(dataset='nyxie', arch='sdxl', smoke=True,
+                                              model=str(base)), job_file)
+        done = self.wait_status(job_file, {'completed'})
+        config = (folder / 'config.yaml').read_text(encoding='utf-8')
+        self.assertIn('arch: sdxl', config); self.assertIn('steps: 20', config)
+        self.assertIn('name_or_path: ' + str(base), config)
+        self.assertEqual(done['training_report']['verdict'], 'clean')
+        self.assertEqual(done['training_report']['projected_full_steps'], 1500)
+        self.assertEqual(done['training']['params']['arch'], 'sdxl')
+        self.wait_drained(service)
+
+    def test_sdxl_model_resolves_through_the_registry(self):
+        make_dataset(self.root); make_toolkit(self.root)
+        base = self.root / 'realvis.safetensors'; base.write_bytes(b'ckpt')
+        seen = []
+        class FakeModels:
+            def resolved_entry(self, id):
+                seen.append(id); return {'paths': [str(base)]}
+        def popen(cmd, **kw):
+            return subprocess.Popen([sys.executable, '-c', "print('step 500/500', flush=True)"], **kw)
+        service = tr.TrainingService(self.root, thermal=FakeThermal(), popen=popen,
+                                     psutil_module=None, models=FakeModels())
+        folder = self.root.parent / 'ws' / 'jobsdxlreg'; folder.mkdir(parents=True)
+        job_file = folder / 'job.json'
+        service.start(dict(id='7' * 32), dict(dataset='nyxie', arch='sdxl', steps=500,
+                                             save_every=250), job_file)
+        done = self.wait_status(job_file, {'completed'})
+        self.assertEqual(seen, ['image-sdxl-realvis'])
+        self.assertIn('name_or_path: ' + str(base), (folder / 'config.yaml').read_text(encoding='utf-8'))
+        self.assertEqual(done['training']['params']['model'], str(base))
+        self.wait_drained(service)
+        # No registry wired: a catalog id cannot resolve -- stated refusal.
+        bare = tr.TrainingService(self.root, thermal=FakeThermal(), popen=popen, psutil_module=None)
+        with self.assertRaisesRegex(ValueError, 'no model registry'):
+            bare.start(dict(id='8' * 32), dict(dataset='nyxie', arch='sdxl'),
+                       self.root.parent / 'ws' / 'jobbare' / 'job.json')
+        # A non-SDXL catalog row is not a training base.
+        with self.assertRaisesRegex(ValueError, 'SDXL checkpoint'):
+            service._resolve_sdxl_model('video-h3')
+
+    def test_sdxl_checkpoints_collect_by_step_and_promote(self):
+        # Paired-rung collection and the catalog flow are arch-blind:
+        # SDXL saves (same <name>_<step> + bare-final forms) collect
+        # by step and promote like Qwen ones.
+        out = self.root.parent / 'ws' / 'jobsdxlout' / 'output'; out.mkdir(parents=True)
+        make_safetensors(out / 'nyxieprime-sdxl_000000500.safetensors', step=500)
+        make_safetensors(out / 'nyxieprime-sdxl.safetensors', step=1500)
+        found = tr.collect_outputs(out)
+        self.assertEqual(sorted(c['step'] for c in found['checkpoints']), [500, 1500])
+        entry = tr.promote(self.root, str(out / 'nyxieprime-sdxl_000000500.safetensors'),
+                           'nyxie-sdxl-500')
+        self.assertEqual(tr.catalog(self.root)[0]['id'], 'nyxie-sdxl-500')
+        self.assertEqual(entry['sha256'], tr.catalog(self.root)[0]['sha256'])
 
     def test_parse_progress(self):
         self.assertEqual(tr.parse_progress('step 250/1500'), (250, 1500))
