@@ -152,6 +152,55 @@ def low_memory_mode(engine):
     return None
 
 
+# Bounded re-measurement after a RAM-only admission refusal. The
+# availability figure choose() samples is a point-in-time reading
+# (GlobalMemoryStatusEx free+standby on Windows), and the before-encoding
+# plan runs immediately after the job's own model-load staging -- the
+# queue's residency swap loads the pipeline in the Studio backend before
+# the engine worker starts -- so the sample can catch the staging peak of
+# the very job being planned. A first Wan job was refused at 1.92 GiB
+# available on a machine that showed 17.3 GiB free minutes later, once
+# the staging released. Re-sampling a few times over a short bounded
+# window distinguishes that transient from a persistent shortfall: the
+# minimums, reserves and error content are unchanged, a persistent
+# shortfall still refuses, and the worst added delay (3 x 5 s) is noise
+# next to a multi-minute segment. This runs in the engine worker, after
+# dispatch, so it can never stall the queue.
+RAM_REMEASURE_ATTEMPTS = 3
+RAM_REMEASURE_INTERVAL_SECONDS = 5.0
+
+
+def _remeasure_ram_plan(options, *, encoding_stage, environment, record):
+    """Re-plan against fresh availability samples after a RAM refusal.
+
+    Appends one record entry per sample and returns (hardware, state,
+    selected) from the first sample that admits. Raises the LAST
+    sample's ResourceBudgetError when every sample still refuses, so a
+    persistent shortfall refuses with the freshest measured numbers in
+    the same error shape as a single-sample refusal.
+    """
+    from .hardware import detect
+    from .policy import choose, ResourceBudgetError
+    from .resident_process import credit
+    last_error = None
+    for _ in range(RAM_REMEASURE_ATTEMPTS):
+        time.sleep(RAM_REMEASURE_INTERVAL_SECONDS)
+        raw = detect()
+        hardware, state = credit(raw, environment, reuse_encoder=encoding_stage)
+        sample = dict(ram_available_bytes=raw.ram_available,
+                      vram_available_bytes=raw.vram_free, admitted=False)
+        record.append(sample)
+        try:
+            selected = choose(hardware, **options)
+        except ResourceBudgetError as again:
+            sample['ram_budget_bytes'] = again.details['ram_budget_bytes']
+            last_error = again
+            continue
+        sample['admitted'] = True
+        return hardware, state, selected
+    raise last_error
+
+
 def automatic_profile(args, canvas, *, stage, evidence, descriptor=None, environment=None):
     """Plan with idle-cache accounting; reclaim once if it prevents admission."""
     from .hardware import detect
@@ -280,6 +329,40 @@ def automatic_profile(args, canvas, *, stage, evidence, descriptor=None, environ
             error.resource_planning = evidence
             impossible_capacity = any(error.details[name+'_capacity_bytes'] - error.details[name+'_reserve_bytes']
                                       < error.details[name+'_minimum_bytes'] for name in error.details['insufficient'])
+            # A RAM-only refusal on a machine whose capacity could admit
+            # the request, with no resident session whose idle cache the
+            # release path below could reclaim, may be the job's own
+            # load staging caught mid-peak (see _remeasure_ram_plan).
+            # Re-measure on a bounded window before refusing. The
+            # after-encoding stage is excluded: it already has the
+            # designed remedy (release the idle encoder, then re-plan).
+            ram_transient = (stage != 'after-encoding' and not impossible_capacity
+                             and error.details.get('insufficient') == ['ram']
+                             and (not state or not environment.get(ENV)))
+            if ram_transient:
+                samples = []
+                try:
+                    hardware2, state2, selected2 = _remeasure_ram_plan(
+                        options, encoding_stage=encoding_stage,
+                        environment=environment, record=samples)
+                except ResourceBudgetError as last_error:
+                    row['ram_remeasurement'] = dict(samples=samples, admitted=False)
+                    print(json.dumps(dict(event='ram_remeasurement', stage=stage,
+                        admitted=False, samples=samples)), flush=True)
+                    last_error.resource_planning = evidence
+                    suggest_alternatives(last_error, hardware, options)
+                    raise last_error
+                profile2 = selected2.legacy_profile()
+                if 'steps' in canvas:
+                    profile2['engine']['steps'] = canvas['steps']
+                    profile2['policy']['engine']['steps'] = canvas['steps']
+                row.update(status='admitted', ram_remeasurement=dict(samples=samples, admitted=True),
+                    budget_bytes=dict(gpu=profile2['gpu_budget_gb']*1e9, ram=profile2['inference_ram_budget_gb']*1e9),
+                    reserve_bytes=dict(gpu=profile2.get('policy', {}).get('gpu_system_reserve_bytes'),
+                                       ram=profile2.get('policy', {}).get('ram_system_reserve_bytes')))
+                print(json.dumps(dict(event='ram_remeasurement', stage=stage,
+                    admitted=True, samples=samples)), flush=True)
+                return hardware2, state2, profile2
             if attempt or impossible_capacity or not state or not environment.get(ENV):
                 suggest_alternatives(error, hardware, options)
                 raise
