@@ -96,7 +96,8 @@ class TrainingTests(unittest.TestCase):
         y = tr.build_yaml(p, 'D:/data/datasets/nyxie', 'D:/data/out')
         for needle in ('arch: qwen_image_2', 'qtype: convrot8', 'low_vram: true', 'linear: 32',
                        'steps: 900', 'save_every: 250', 'sample_every: 250', 'resolution: [512, 768]',
-                       'trigger_word: nyxieprime', 'optimizer: adamw8bit', 'folder_path: D:/data/datasets/nyxie'):
+                       'trigger_word: nyxieprime', 'optimizer: adamw8bit', 'folder_path: D:/data/datasets/nyxie',
+                       'disable_sampling: true'):
             self.assertIn(needle, y)
 
     # --- PR #76: the SDXL trainer profile ---
@@ -106,7 +107,10 @@ class TrainingTests(unittest.TestCase):
     # steps=900) at the paths test_yaml_matches_recipe uses. Any
     # drift -- even whitespace -- fails the golden test below, so a
     # future arch enters as its own template instead of editing the
-    # proven text.
+    # proven text. Regenerated ONCE deliberately by PR #80: the
+    # only diff against the pre-#80 golden is the single added
+    # line 'disable_sampling: true' in the train block (the
+    # disable-sampling fix; see _build_yaml_qwen's docstring).
     QWEN_GOLDEN_YAML = """job: extension
 config:
   name: nyxieprime-qwen21
@@ -133,6 +137,7 @@ config:
       train:
         batch_size: 1
         steps: 900
+        disable_sampling: true
         gradient_accumulation: 1
         train_unet: true
         train_text_encoder: false
@@ -173,6 +178,38 @@ config:
         self.assertEqual(tr.build_yaml(p, 'D:/data/datasets/nyxie', 'D:/data/out'),
                          self.QWEN_GOLDEN_YAML)
 
+    def test_sampling_disabled_in_every_run_yaml(self):
+        # PR #80: train.disable_sampling is the pinned toolkit's
+        # native switch (config_modules.py:567 in the pinned
+        # source); it suppresses the baseline, boundary and final
+        # sample batches at once -- sample_every tweaks cannot
+        # reach the final batch. EVERY run the Studio writes gets
+        # it: production and smoke, both profiles (the smoke
+        # decision and its reasons live in _build_yaml_qwen's
+        # docstring). The line must sit inside the train block --
+        # the toolkit reads it from TrainConfig, so the same key
+        # anywhere else would parse cleanly and do nothing.
+        cases = (dict(dataset='nyxie', steps=900),
+                 dict(dataset='nyxie', arch='sdxl', steps=500))
+        for kwargs in cases:
+            for smoke in (False, True):
+                p = tr.validate_params(kwargs, smoke=smoke)
+                if p['arch'] == 'sdxl':
+                    # start() resolves the catalog id before
+                    # build_yaml runs; mirror that here.
+                    p['model'] = 'D:/models/RealVisXL_V5.0_fp16.safetensors'
+                y = tr.build_yaml(p, 'D:/data/datasets/nyxie', 'D:/data/out')
+                self.assertEqual(y.count('disable_sampling: true'), 1, (kwargs, smoke))
+                self.assertTrue(y.index('      train:') < y.index('disable_sampling: true')
+                                < y.index('      model:'), (kwargs, smoke))
+                try:
+                    import yaml
+                except ImportError:
+                    continue
+                doc = yaml.safe_load(y)
+                self.assertIs(doc['config']['process'][0]['train']['disable_sampling'], True,
+                              (kwargs, smoke))
+
     def test_validate_arch_selector_and_profile_values(self):
         p = tr.validate_params(dict(dataset='nyxie', arch='sdxl'))
         self.assertEqual((p['arch'], p['model'], p['buckets']),
@@ -203,7 +240,7 @@ config:
                        'trigger_word: nyxieprime', 'optimizer: adamw8bit', 'low_vram: true',
                        'cache_latents_to_disk: true', 'cache_text_embeddings: true',
                        'gradient_checkpointing: true', 'noise_scheduler: ddpm', 'sampler: ddpm',
-                       'train_unet: true', 'train_text_encoder: false'):
+                       'train_unet: true', 'train_text_encoder: false', 'disable_sampling: true'):
             self.assertIn(needle, y)
         # The Qwen-only keys the spike named stay out of the profile.
         for absent in ('quantize', 'convrot8', 'rgba', 'flowmatch', 'timestep_type', 'qwen'):
@@ -220,6 +257,7 @@ config:
         self.assertEqual(process['network']['linear'], 32)
         self.assertEqual(process['train']['batch_size'], 1)
         self.assertEqual(process['train']['steps'], 500)
+        self.assertIs(process['train']['disable_sampling'], True)
 
     def test_sdxl_smoke_runs_through_the_same_gate(self):
         # The 20-step smoke is the SDXL profile's VRAM verdict; it
