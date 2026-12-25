@@ -143,6 +143,38 @@ class JobQueue:
   try:self.residency.ensure(model_id,resolved)
   except SwapError as exc:return 'Model swap failed: %s' % exc
   return None
+ def _evict_blocking_resident(self,row):
+  """Gate/swap ordering (PR #74): when the head job names a model_id
+  DIFFERENT from the resident model, unload the resident BEFORE
+  available_gpu is consulted. The gate used to run first and demand
+  free VRAM that only the swap behind it could create: with SDXL
+  resident (~7.6 GB of the 8 GB card), an incoming Wan job's legacy
+  need (1500 MiB default -- available_gpu never consults the catalog
+  figure for model_id jobs) exceeded the ~0.6 GB free, so the job sat
+  at 'Waiting for GPU resources' forever while the one operation that
+  frees the card waited behind the gate. Eviction is the unload half
+  of the swap ensure() performs moments later anyway; the load half
+  still runs after the gate, and ensure() re-verifies free VRAM
+  against the catalog footprint + safety margin before loading, so
+  admission is unchanged -- only the false precondition is removed.
+  Returns a stated failure reason (the caller fails the job clean,
+  exactly as a swap failure) or None. No model_id, no residency, a
+  matching resident, or an unknown model_id (_ensure_model is about
+  to refuse it with its own reason, and a job that can never run must
+  not destroy state) all leave residency untouched, so non-model and
+  same-model jobs keep the pre-PR74 behavior exactly. If the gate
+  still refuses after eviction (genuinely external VRAM pressure),
+  residency stays empty -- an honest idle card -- and the job waits
+  for the next tick like any other gated job."""
+  model_id=row['settings'].get('model_id')
+  if not model_id or self.residency is None:return None
+  resident=getattr(self.residency,'resident',None)
+  if resident is None or resident==model_id:return None
+  from studio_models import CATALOG
+  if model_id not in CATALOG:return None
+  try:self.residency.release()
+  except Exception as exc:return 'Model swap failed: could not unload resident %s before the GPU check: %s' % (resident,exc)
+  return None
  def available_gpu(self,row):
   result=subprocess.run(['nvidia-smi','--query-gpu=memory.total,memory.used,utilization.gpu','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
   total,used,util=map(float,result.stdout.strip().splitlines()[0].split(','));needed=max((row['settings'].get('model_spec') or {}).get('gpu_mib') or 1500,(row['settings'].get('sound_model_spec') or {}).get('gpu_mib',0) or 0)
@@ -247,6 +279,8 @@ class JobQueue:
     for instance in list(self.hub.instances.values()):
      if instance.image_service:instance.image_service.stop_for_generation()
     st.chat.stop()
+    evict_error=self._evict_blocking_resident(row)
+    if evict_error:raise ValueError(evict_error)
     if not self.available_gpu(row):row['message']='Waiting for GPU resources';return
     swap_error=self._ensure_model(row)
     if swap_error:raise ValueError(swap_error)
