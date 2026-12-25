@@ -593,6 +593,11 @@ class Studio:
                 if state['phase'] in ('failed','cancelled'):
                     row.update(status=state['phase'],message=state.get('error','Image cancelled'))
                     if state.get('error_detail'):row['error_detail']=state['error_detail']
+                    # The image worker's stderr tail (PR #75): the
+                    # failure's evidence, carried on the record itself
+                    # -- a worker_exit without it is what left the
+                    # 2026-12-24 dual-backend failures unprovable.
+                    if state.get('worker_stderr_tail'):row['worker_stderr_tail']=state['worker_stderr_tail']
                     break
                 try:write_json(folder/'job.json',row)
                 except PermissionError as exc:LOG.record('warning','image','Progress-file update delayed by Windows',row['settings'].get('workspace_id'),row['id'],str(exc))
