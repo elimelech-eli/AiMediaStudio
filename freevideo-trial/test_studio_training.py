@@ -1,7 +1,35 @@
 """LoRA training integration: recipe, datasets, installer, runner, promote."""
 import io, json, struct, subprocess, sys, tempfile, time, unittest, zipfile
+import importlib.util, types
 from pathlib import Path
 from types import SimpleNamespace
+
+
+def _pil_absent():
+    try:
+        return importlib.util.find_spec('PIL') is None
+    except (ImportError, ValueError):
+        return True
+
+
+if _pil_absent():
+    # The node-tests CI job's bare python has no Pillow, but the SDXL
+    # registry-resolution test reaches it lazily at call time:
+    # studio_training._resolve_sdxl_model imports studio_models, whose
+    # chain (workspace_store -> studio_attachments) does
+    # `from PIL import Image, ImageOps` at module level, so the test
+    # errored there while passing everywhere PIL exists. Install a
+    # minimal stand-in for the import only, in the spirit of
+    # test_studio_remote_parity.py's scoped PIL stub:
+    # studio_attachments uses Image/ImageOps solely inside its
+    # thumbnail helper, which these tests never call, and the real
+    # PIL is used untouched whenever it is present.
+    _pil = types.ModuleType('PIL')
+    _pil.Image = types.ModuleType('PIL.Image')
+    _pil.ImageOps = types.ModuleType('PIL.ImageOps')
+    sys.modules.setdefault('PIL', _pil)
+    sys.modules.setdefault('PIL.Image', _pil.Image)
+    sys.modules.setdefault('PIL.ImageOps', _pil.ImageOps)
 
 import studio_training as tr
 
