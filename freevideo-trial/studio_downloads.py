@@ -116,11 +116,21 @@ def enqueue(root,plan,workspace=None):
   if row.get('id')==plan['id'] and row.get('state') in ACTIVE_STATES:
    return row
  download_id=uuid.uuid4().hex
- row=dict(download_id=download_id,id=plan['id'],state='queued',done=0,
+ # Action correlation (PR #79): a download is an action -- adopt the
+ # caller's GUID when the request context minted one, else mint
+ # here. The queue item and the status row carry it, and the worker
+ # copies it from the item onto the status rows it writes: the
+ # status file is the worker's truth, so that is where the GUID
+ # joins the flow. No env var is set for the worker spawn -- the
+ # worker is a long-lived process serving many actions, and
+ # nothing in it reads STUDIO_ACTION_GUID.
+ from studio_diagnostics import ensure_action
+ action=ensure_action()
+ row=dict(download_id=download_id,id=plan['id'],action=action,state='queued',done=0,
           total=plan['bytes'],file=None,error=None,started=None,
           finished=None,workspace=workspace)
- queue.append(dict(download_id=download_id,plan=plan,workspace=workspace,
-                   enqueued=time.time()))
+ queue.append(dict(download_id=download_id,plan=plan,action=action,
+                   workspace=workspace,enqueued=time.time()))
  atomic(root/QUEUE_FILE,queue)
  status.setdefault('downloads',[]).append(row)
  status['downloads']=status['downloads'][-20:]
@@ -246,31 +256,45 @@ class Worker:
     queue=[q for q in queue if q.get('download_id')!=item.get('download_id')]
     atomic(self.root/QUEUE_FILE,queue)
 
+ def _stage_dir(self,plan):
+  """The staging folder for a plan. Model plans stage at
+  <id>.partial beside their destination; an optional-file plan
+  (kind='optional-file', PR #79) names its own stage_name because
+  its plan id ('image-optional:<row id>') is a state-file key, not
+  a legal Windows folder name."""
+  return self.root/(plan.get('stage_name') or plan['id']+'.partial')
+
  def _process(self,item):
   plan=item['plan'];id=plan['id'];download_id=item['download_id']
   row=self.status.row(download_id)
   if row is None:
-   row=dict(download_id=download_id,id=id,state='queued',done=0,
+   row=dict(download_id=download_id,id=id,action=item.get('action'),
+            state='queued',done=0,
             total=plan['bytes'],file=None,error=None,started=None,
             finished=None,workspace=item.get('workspace'))
    self.status.data['downloads'].append(row)
+  elif row.get('action') is None and item.get('action'):
+   row['action']=item['action']
   row.update(state='downloading',started=row.get('started') or time.time(),
              error=None)
   row['done']=self._staged_bytes(plan)
   self.status.write()
-  stage=self.root/(id+'.partial');stage.mkdir(parents=True,exist_ok=True)
+  stage=self._stage_dir(plan);stage.mkdir(parents=True,exist_ok=True)
   try:
    for file_row in plan['files']:
     if _cancel_requested(self.root,download_id):
      raise InterruptedError('Model download cancelled')
     self._download_file(plan,stage,file_row,row)
    row['state']='verifying';self.status.write()
-   target=self.root/id
-   if target.exists():
-    raise ValueError('Model destination already exists; no overwrite performed')
-   atomic(stage/'verified-model.json',plan)
-   os.replace(stage,target)
-   self._register_installed(plan,target)
+   if plan.get('kind')=='optional-file':
+    self._finalize_optional(plan,stage)
+   else:
+    target=self.root/id
+    if target.exists():
+     raise ValueError('Model destination already exists; no overwrite performed')
+    atomic(stage/'verified-model.json',plan)
+    os.replace(stage,target)
+    self._register_installed(plan,target)
    row.update(state='complete',done=plan['bytes'],file=None,
               finished=time.time())
   except InterruptedError:
@@ -279,8 +303,39 @@ class Worker:
    row.update(state='failed',error=str(exc),finished=time.time())
   self.status.write()
 
+ def _finalize_optional(self,plan,stage):
+  """Optional image-pack component finalize (PR #79): the plan's
+  single file was downloaded into staging and verified by
+  _download_file (size + pinned sha256 -- the same gate the retired
+  in-process path applied); it lands at the plan's target_file
+  inside the installed image pack, atomically, and the registry's
+  optional_verified record -- the record Models.image_optional()
+  reads -- is written here, by the worker, exactly as
+  _register_installed writes model records. An existing target at
+  the DECLARED size refuses (already installed -- the same refusal
+  download_optional makes at enqueue); an existing target at any
+  OTHER size is replaced: that is the explicit size-mismatch state
+  the pre-worker path repaired by replacing at finalize, and the
+  staged bytes here are verified, so the repair is safe. (The
+  first worker cut refused ANY existing target, which made a
+  wrong-size component unrepairable by re-downloading.)"""
+  import shutil
+  file_row=plan['files'][0]
+  source=stage/file_row['file']
+  target=Path(plan['target_file'])
+  if target.exists() and target.stat().st_size==file_row['bytes']:
+   raise ValueError('Optional component destination already exists; no overwrite performed')
+  target.parent.mkdir(parents=True,exist_ok=True)
+  os.replace(source,target)
+  shutil.rmtree(stage,ignore_errors=True)
+  registry_path=self.root/'registry.json'
+  state=_read_json(registry_path)
+  if not isinstance(state,dict):state={'selected':{},'installed':{}}
+  state.setdefault('optional_verified',{})[plan['optional_id']]=file_row.get('sha256')
+  atomic(registry_path,state)
+
  def _staged_bytes(self,plan):
-  stage=self.root/(plan['id']+'.partial');total=0
+  stage=self._stage_dir(plan);total=0
   for file_row in plan['files']:
    path=stage/file_row['file']
    if path.is_file():total+=min(path.stat().st_size,file_row['bytes'])

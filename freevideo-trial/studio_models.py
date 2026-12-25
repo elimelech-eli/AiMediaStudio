@@ -260,9 +260,10 @@ class Models:
  @download.setter
  def download(self,value):self._download=value
  def _download_busy(self):
-  """A download is in flight when the optional/import thread runs
-  (in-process paths) or the detached worker reports an active
-  download under a live heartbeat (Downloads PR)."""
+  """A download is in flight when the local-import thread runs
+  (the one remaining in-process path) or the detached worker
+  reports an active download under a live heartbeat (Downloads
+  PR; optional components ride the worker since PR #79)."""
   if self.worker and self.worker.is_alive():return True
   return studio_downloads.downloads_active(self.root)
  def _sync_downloads(self):
@@ -278,6 +279,12 @@ class Models:
    if isinstance(disk,dict):
     for id,record in (disk.get('installed') or {}).items():
      if id not in self.state['installed']:self.state['installed'][id]=record
+    # The worker also writes optional_verified records (PR #79:
+    # optional components finalize in the worker); adopt them so
+    # image_optional() sees a worker-completed install without a
+    # backend restart.
+    for oid,sha in (disk.get('optional_verified') or {}).items():
+     self.state.setdefault('optional_verified',{})[oid]=sha
    latest=studio_downloads.latest_download(self.root)
    if latest:
     row=dict(latest)
@@ -285,7 +292,7 @@ class Models:
      row['state']='complete' if row.get('id') in self.state['installed'] else 'interrupted'
     current=self.__dict__.get('_download')
     # Mirror the worker row unless an in-process download (local
-    # import / optional component) is the newer story.
+    # import) is the newer story.
     if current is None or current.get('download_id')==row.get('download_id') or not (self.worker and self.worker.is_alive()) and (row.get('finished') or row.get('started') or 0)>=(current.get('started') or 0):
      self._download=row
  def info(self):
@@ -457,6 +464,9 @@ class Models:
    if id.startswith('image-optional:'):
     row=self._optional_row(id.split(':',1)[1]);partial=self._optional_target(row).with_suffix('.partial')
     if partial.exists():partial.unlink()
+    # PR #79: the partial now stages in the worker's folder too.
+    stage=contained(self.root,self.root/('image-optional-'+row['id']+'.partial'))
+    if stage.exists():shutil.rmtree(stage)
     return {'ok':True}
    if id not in CATALOG:raise ValueError('Unknown staged model')
    stage=contained(self.root,self.root/(id+'.partial'))
@@ -585,6 +595,20 @@ class Models:
    pack=self._image_pack();pack.mkdir(parents=True,exist_ok=True);atomic(pack/'dit-choice.json',dict(mode=mode))
    return self.info()
  def download_optional(self,id):
+  # Detached-worker path (PR #79, audit 3.2): optional image-pack
+  # components ride the SAME worker as every model download --
+  # resumable, size+sha256 verified, bandwidth-capped, surviving
+  # backend restarts -- instead of the in-process thread this method
+  # used to spawn (the PR #61 leftover: it could stall or die with
+  # the backend and needed an agent to notice). The user-visible
+  # behavior is unchanged (request -> eventually installed, tracked
+  # in the same download state); the in-process path is retired
+  # ONLY because this worker path covers it end to end, worker
+  # finalize included (studio_downloads._finalize_optional writes
+  # the optional_verified record). Side-by-side law, stated: no
+  # other download route changes; install()'s local-import path
+  # (an app-owned upload, no network) is a different capability
+  # and stays in-process exactly as before.
   with self.lock:
    if self.busy() or self._download_busy() or self.download and self.download['state']=='downloading':raise ValueError('Wait for the active job/download')
    row=self._optional_row(id)
@@ -592,35 +616,24 @@ class Models:
    target=self._optional_target(row)
    if target.is_file() and target.stat().st_size==row['bytes']:raise ValueError('Already installed; the active copy is never overwritten')
    if shutil.disk_usage(self.root).free<row['bytes']+128*1024**2:raise ValueError('Not enough storage for this model')
-   self.cancel.clear();self.download=dict(id='image-optional:'+id,state='downloading',done=0,total=row['bytes'],started=time.time(),workspace=None)
-   atomic(self.root/'download-state.json',self.download)
-   self.worker=threading.Thread(target=self._install_optional,args=(row,),daemon=True);self.worker.start();return self.download
- def _install_optional(self,row):
-  target=self._optional_target(row);partial=target.with_suffix('.partial');partial.parent.mkdir(parents=True,exist_ok=True)
-  try:
-   # Resume a partial when the server honors Range; otherwise clean restart.
-   done=partial.stat().st_size if partial.is_file() and partial.stat().st_size<row['bytes'] else 0
-   sha=hashlib.sha256()
-   if done:
-    with partial.open('rb') as existing:
-     for block in iter(lambda:existing.read(1024*1024),b''):sha.update(block)
-   request=urllib.request.Request(row['sources'][0]['url'],headers={'Range':f'bytes={done}-'} if done else {})
-   incoming=self.opener.open(request,timeout=30)
-   if done and getattr(incoming,'status',200)!=206:done=0;sha=hashlib.sha256()
-   self.download['done']=done
-   with incoming,partial.open('ab' if done else 'wb') as outgoing:
-    for block in iter(lambda:incoming.read(1024*1024),b''):
-     if self.cancel.is_set():raise InterruptedError('Model download cancelled')
-     outgoing.write(block);sha.update(block);self.download['done']+=len(block)
-    outgoing.flush();os.fsync(outgoing.fileno())
-   if partial.stat().st_size!=row['bytes'] or sha.hexdigest()!=row['sha256']:raise ValueError('Model checksum or size verification failed')
-   os.replace(partial,target)
-   with self.lock:
-    self.state.setdefault('optional_verified',{})[row['id']]=row['sha256'];atomic(self.path,self.state)
-   self.download['state']='complete'
-  except InterruptedError:self.download['state']='cancelled'
-  except Exception as exc:self.download.update(state='failed',error=str(exc))
-  finally:atomic(self.root/'download-state.json',self.download)
+   if not studio_downloads.worker_script().is_file():
+    raise ValueError('Download worker is not installed (%s is missing) -- run Update-Studio.ps1 / the Studio installer first; downloads are never run inside the Studio process' % studio_downloads.worker_script())
+   plan=dict(id='image-optional:'+id,kind='optional-file',
+             stage_name='image-optional-'+id+'.partial',
+             files=[dict(file=row['file'],bytes=row['bytes'],sha256=row['sha256'],blob=None,url=row['sources'][0]['url'])],
+             bytes=row['bytes'],license=row.get('license',''),name=row.get('name',row['file']),
+             target_file=str(target),optional_id=id)
+   # Adopt a legacy in-process partial (target.with_suffix
+   # ('.partial')) into the worker's staging folder, so a download
+   # interrupted by the old path resumes instead of restarting.
+   stage=self.root/plan['stage_name'];staged=stage/row['file']
+   legacy=target.with_suffix('.partial')
+   if legacy.is_file() and not staged.is_file():
+    staged.parent.mkdir(parents=True,exist_ok=True)
+    os.replace(legacy,staged)
+   result=studio_downloads.enqueue(self.root,plan,workspace=None)
+   studio_downloads.ensure_worker(self.root)
+   self.download=dict(result);return dict(result)
 
 
 if __name__=='__main__':

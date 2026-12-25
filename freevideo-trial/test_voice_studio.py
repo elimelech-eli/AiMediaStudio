@@ -1,6 +1,7 @@
 import json,tempfile,time,unittest,wave
 from pathlib import Path
 from unittest.mock import Mock,patch
+import studio_diagnostics
 import voice_studio
 from voice_text import chunks,speech_text
 
@@ -71,6 +72,39 @@ class VoiceTests(unittest.TestCase):
                 time.sleep(.01)
             saved=json.loads((self.service.jobs/third['id']/'job.json').read_text());self.assertEqual(saved['combined_seconds'],3.5)
             self.assertEqual(saved['combined_text'].count('The next sentence.'),1)
+    def test_queued_action_guid_survives_start_worker_and_finish(self):
+        # BLOCKING-2 regression (Kavya's review): the queue writes
+        # `action` into voices/jobs/<id>/job.json at enqueue; the
+        # first PR #79 cut's VoiceStudio.start overwrote that record
+        # with a row carrying no action, spawned the worker without
+        # STUDIO_ACTION_GUID, and ran its finish thread unwrapped --
+        # voice flows were unjoinable. The GUID must survive start,
+        # the worker env, the finish thread's scope, and the final
+        # record.
+        key='f'*32;folder=self.service.jobs/key;folder.mkdir()
+        voice_studio.write(folder/'job.json',dict(id=key,action='guid-voice-79',status='queued',started=0,phase='Pending in global queue',message='',settings={}))
+        captured={};scopes=[]
+        real_scope=studio_diagnostics.action_scope
+        def recording_scope(guid):
+            scopes.append(guid);return real_scope(guid)
+        def launch(command,**kwargs):
+            captured['env']=kwargs.get('env') or {}
+            out=Path(command[-1])
+            with wave.open(str(out/'audio.wav'),'wb') as output:output.setnchannels(1);output.setsampwidth(2);output.setframerate(24000);output.writeframes(b'\x10\x00'*2400)
+            (out/'result.json').write_text(json.dumps(dict(seconds=1,sample_rate=24000)))
+            return Mock(poll=Mock(return_value=0),returncode=0)
+        with patch.object(voice_studio.subprocess,'run',return_value=Mock(stdout='8192, 1000, 0')),patch.object(voice_studio.subprocess,'Popen',side_effect=launch),patch.object(studio_diagnostics,'action_scope',recording_scope):
+            row=self.service.start(dict(self.design(),_queued_id=key))
+            for _ in range(200):
+                if not self.service.current:break
+                time.sleep(.01)
+        self.assertIsNone(self.service.current)
+        self.assertEqual(row['action'],'guid-voice-79')
+        self.assertEqual(captured['env'].get('STUDIO_ACTION_GUID'),'guid-voice-79')
+        self.assertIn('guid-voice-79',scopes)
+        saved=json.loads((folder/'job.json').read_text())
+        self.assertEqual(saved['status'],'completed')
+        self.assertEqual(saved['action'],'guid-voice-79')
     def test_chunks_preserve_words_and_strip_whole_emoji(self):
         text=('A short sentence. Another, longer sentence with clear words! '*100).strip()
         result=chunks(text);self.assertTrue(all(len(part)<=500 for part in result));self.assertEqual(' '.join(result).split(),text.split())
