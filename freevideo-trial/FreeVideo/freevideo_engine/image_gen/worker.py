@@ -161,6 +161,24 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                             if not path.is_file():
                                 raise ValueError('LoRA not installed: ' + entry['id'])
                             loras.append((path, entry['strength']))
+                        # A Studio-trained LoRA (PR #81) rides its own
+                        # key from the Service: an absolute path the
+                        # Studio's queue resolved and SHA-verified
+                        # against the training catalog at dispatch.
+                        # It is never resolved against the pack
+                        # directory -- the pack catalog is not its
+                        # home. A named file that is not on disk fails
+                        # the job by name instead of surfacing as a
+                        # bare loader error. It composes after the
+                        # pack entries in the same generate() call,
+                        # so the same LoRAAttachment wraps the whole
+                        # generation -- reference images included.
+                        trained = value.get('trained_lora')
+                        if trained is not None:
+                            trained_path = Path(trained['path']) if trained.get('path') else None
+                            if trained_path is None or not trained_path.is_file():
+                                raise ValueError('Trained LoRA not installed: ' + str(trained.get('id')))
+                            loras.append((trained_path, trained['strength']))
                         image = runner.generate(
                             value['prompt'], width=value['width'], height=value['height'],
                             seed=value.get('seed'), reference_images=references, loras=loras,

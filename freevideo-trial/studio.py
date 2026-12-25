@@ -591,6 +591,15 @@ class Studio:
                 entry=CATALOG.get(model_id)
                 if entry is not None and entry.get('adapter')=='sdxl-diffusers':
                     return self._start_sdxl_image(options,references,model_id)
+            # Trained-LoRA wiring (PR #81): the Qwen route takes a
+            # settings.lora exactly as the SDXL branch does -- the
+            # queue resolved the training-catalog id at dispatch
+            # into the verified _lora_path/_lora_sha256 pair. A
+            # LoRA that reaches here unresolved is refused by name,
+            # never silently dropped (the pre-#81 Qwen route built
+            # its engine value without the LoRA at all, so a named
+            # LoRA simply never drove the generation).
+            if options.get('lora') and not options.get('_lora_path'):raise ValueError("Qwen LoRA '%s' is not resolved; LoRA jobs must run through the queue so the training-catalog id is resolved and SHA-verified at dispatch first."%options.get('lora'))
             if not self.image_info()['ready']:raise ValueError('Image model is still downloading or needs repair.')
             from freevideo_engine.image_gen.service import Service
             if self.image_service is None:
@@ -600,6 +609,22 @@ class Studio:
             from freevideo_engine.image_gen.chroma_refine import validate_refine
             refine=validate_refine(options.get('refine'))
             value=dict(refine=refine,prompt=options.get('prompt'),width=options.get('width',768),height=options.get('height',768),images=references,seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647))
+            if options.get('lora'):
+                # The engine request's trained-LoRA entry is built
+                # HERE, from the queue-resolved fields alone: the
+                # catalog id, its verified file + pinned SHA, the
+                # job's scale. A '_trained_lora' key smuggled into
+                # the job payload is never read, so the payload
+                # cannot point the engine at an arbitrary file --
+                # the internal channel is minted server-side, the
+                # PR #77 trust posture carried to the Qwen route.
+                # The fields also persist in the job row's settings
+                # (below), so a checkpoint resume rebuilds the same
+                # request from the saved settings and re-attaches.
+                scale=options.get('lora_scale')
+                scale=1.0 if scale is None else float(scale)
+                value.update(lora=options['lora'],lora_scale=scale,_lora_path=options['_lora_path'],_lora_sha256=options.get('_lora_sha256'))
+                value['_trained_lora']=dict(id=options['lora'],path=options['_lora_path'],sha256=options.get('_lora_sha256'),strength=scale)
             identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=image_jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
             action=previous.get('action') or _queued_action(image_jobs_root(),options.get('_queued_id'))
@@ -657,6 +682,13 @@ class Studio:
             # ('generation_failed') is not diagnosable evidence.
             detail=row.get('error_detail');message=row.get('message')
             LOG.record('error' if row.get('status')=='failed' else 'info','image','Image generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],message if not detail else f'{message}: {detail}')
+            # The trained LoRA this job generated under (PR #81):
+            # the catalog id + scale the queue resolved at dispatch
+            # and the worker received, named on the record exactly
+            # as finish_sdxl_image stamps the SDXL adapter's
+            # report -- on completion and failure alike. A
+            # LoRA-less job stamps nothing, exactly as before.
+            if row['settings'].get('lora'):row['lora']=dict(id=row['settings']['lora'],scale=row['settings'].get('lora_scale',1.0))
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
                 from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))
@@ -1489,7 +1521,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({'toolkit':install_toolkit(hub.training.root)})
             if hub and path=='/api/training/promote':
                 from studio_training import promote
-                return self.json({'lora':promote(hub.training.root,value.get('checkpoint',''),value.get('name'))})
+                return self.json({'lora':promote(hub.training.root,value.get('checkpoint',''),value.get('name'),value.get('arch'))})
             if hub and path in ('/api/generate','/api/image/generate','/api/voice/start','/api/chat/send'):
                 engine={'/api/generate':'video','/api/image/generate':'image','/api/voice/start':'voice','/api/chat/send':'chat'}[path]
                 value=hub.capture(self.studio.workspace_id,engine,value)

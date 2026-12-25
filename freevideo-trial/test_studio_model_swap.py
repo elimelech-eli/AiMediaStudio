@@ -2769,10 +2769,17 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
         # The catalog fixture, written the way PR #76's promote
         # writes it: a real promote() of a training checkpoint
         # into the very catalog root the queue resolves through.
-        source = (Path(self.store.root) / 'ckpt-src'
+        # The source sits in a job-shaped folder (config.yaml in
+        # the job root, checkpoint under output/) so promote()
+        # records the producing profile's arch (PR #81's arch
+        # guard refuses an arch-less entry on the SDXL route);
+        # the fixture's assertions below are unchanged.
+        source = (Path(self.store.root) / 'ckpt-src' / 'output'
                   / 'nyxieprime-sdxl_000000500.safetensors')
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_bytes(b'trained-lora-bytes')
+        (source.parent.parent / 'config.yaml').write_text(
+            '  arch: sdxl\n', encoding='utf-8')
         self.entry = tr.promote(self.queue.training.root,
                                 str(source), 'nyxie-sdxl-500')
 

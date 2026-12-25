@@ -126,7 +126,18 @@ class JobQueue:
   before any generation starts, so a swap can never OOM mid-job.
   Jobs without model_id keep the pre-PR1 behavior exactly."""
   model_id=row['settings'].get('model_id')
-  if not model_id:return None
+  if not model_id:
+   # Qwen-route trained LoRA (PR #81): a model-less image job is
+   # a Qwen job, and a settings.lora it names resolves HERE, at
+   # dispatch, through the same training catalog -- before
+   # start_image, so an unknown id, a hash mismatch, a cross-arch
+   # LoRA or a LoRA named on a non-image engine fails the job
+   # clean with the reason instead of being silently dropped the
+   # way the pre-#81 Qwen route dropped it. Jobs naming no LoRA
+   # keep the pre-swap-protocol behavior exactly.
+   if row['settings'].get('lora'):
+    return self._resolve_job_lora(row,'qwen')
+   return None
   from studio_models import CATALOG,registry_entry
   from studio_model_swap import ModelResidency,SwapError
   entry=CATALOG.get(model_id)
@@ -160,15 +171,22 @@ class JobQueue:
    # is byte-for-byte theirs).
    lora_error=self._resolve_job_lora(row)
    if lora_error:return lora_error
+  elif row['settings'].get('lora'):
+   # A model_id whose entry is not sdxl-diffusers routes to Qwen
+   # in start_image, so its LoRA resolves under the Qwen profile
+   # (PR #81), in the same dispatch position: verified or refused
+   # by name before the swap spends a load on the job.
+   lora_error=self._resolve_job_lora(row,'qwen')
+   if lora_error:return lora_error
   try:self.residency.ensure(model_id,resolved)
   except SwapError as exc:return 'Model swap failed: %s' % exc
   from studio_diagnostics import LOG
   LOG.record('info','queue','Model resident for job: %s' % model_id,workspace=row['workspace'],job=row['id'])
   return None
- def _resolve_job_lora(self,row):
-  """Resolve an SDXL job's settings.lora (PR #77): a training-
-  catalog LoRA id -> the promoted file + its catalog-pinned SHA,
-  verified against the file's actual bytes at dispatch
+ def _resolve_job_lora(self,row,route='sdxl'):
+  """Resolve a job's settings.lora: a training-catalog LoRA id
+  -> the promoted file + its catalog-pinned SHA, verified
+  against the file's actual bytes at dispatch
   (studio_training.resolve_catalog_lora reads the same catalog
   the trainer's promote flow writes). The resolved pair rides
   the row settings as _lora_path/_lora_sha256 -- server-side
@@ -177,22 +195,36 @@ class JobQueue:
   can never point generation at an arbitrary file. Returns None
   when the job names no LoRA or the resolution verified, else
   the stated failure reason -- the caller fails the job clean
-  with it, before any generation starts. lora_scale is validated
-  here too: a number in [0, 2], default 1.0 -- the bake-off's
-  working weights live well inside it, and an out-of-range scale
-  is a stated refusal, never a clamped surprise."""
+  with it, before any generation starts.
+
+  route='sdxl' is the PR #77 original (an SDXL image job): its
+  messages and its scale range are byte-for-byte the pre-#81
+  text. route='qwen' (PR #81) is the same discipline on the
+  Qwen route -- a model-less image job, or one whose model_id
+  start_image routes to Qwen: the resolver additionally checks
+  the entry's trainer arch against the route's profile, and
+  the scale range is the Qwen engine's own attachment contract
+  (0, 2] -- its LoRA hooks reject a zero strength outright, so
+  a zero is refused here, named, instead of dying inside the
+  worker; omitting lora is how a job asks for no LoRA.
+  lora_scale defaults to 1.0 on both routes; an out-of-range
+  scale is a stated refusal, never a clamped surprise."""
   settings=row['settings']
   lora_id=settings.get('lora')
   if not lora_id:return None
+  label='SDXL' if route=='sdxl' else 'Qwen'
   if row.get('engine')!='image':
-   return 'SDXL LoRA failed: settings.lora applies to image jobs, not %r jobs' % (row.get('engine'),)
+   return '%s LoRA failed: settings.lora applies to image jobs, not %r jobs' % (label,row.get('engine'),)
   scale=settings.get('lora_scale')
   if scale is None:scale=1.0
-  if isinstance(scale,bool) or not isinstance(scale,(int,float)) or not 0<=float(scale)<=2:
+  if route=='qwen':
+   if isinstance(scale,bool) or not isinstance(scale,(int,float)) or not 0<float(scale)<=2:
+    return 'Qwen LoRA failed: lora_scale must be a number greater than 0 and at most 2, got %r (the Qwen engine attaches a LoRA at a positive strength; omit lora to generate without one)' % (scale,)
+  elif isinstance(scale,bool) or not isinstance(scale,(int,float)) or not 0<=float(scale)<=2:
    return 'SDXL LoRA failed: lora_scale must be a number between 0 and 2, got %r' % (scale,)
   from studio_training import resolve_catalog_lora
-  try:resolved=resolve_catalog_lora(self.training.root,lora_id)
-  except ValueError as exc:return 'SDXL LoRA failed: %s' % exc
+  try:resolved=resolve_catalog_lora(self.training.root,lora_id,arch='sdxl' if route=='sdxl' else 'qwen_image_2')
+  except ValueError as exc:return '%s LoRA failed: %s' % (label,exc)
   settings['_lora_path']=resolved['path'];settings['_lora_sha256']=resolved['sha256'];settings['lora_scale']=float(scale)
   return None
  def _evict_blocking_resident(self,row):

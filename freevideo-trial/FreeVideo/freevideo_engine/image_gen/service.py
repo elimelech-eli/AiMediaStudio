@@ -231,6 +231,34 @@ class Service:
                 raise ValueError('invalid_lora')
             resolved.append(dict(id=entry['id'], strength=float(strength),
                                  file=catalog[entry['id']]['file']))
+        # A Studio-trained LoRA (AiMediaStudio PR #81) enters through
+        # the internal '_trained_lora' key, which only the Studio's
+        # start_image builds -- from the pair its queue resolved and
+        # SHA-verified against the training catalog at dispatch. It
+        # is NOT a pack citizen: a payload naming a trained id in
+        # 'loras' fails the catalog check above like any unknown id,
+        # and nothing in a job payload can mint this key, so the raw
+        # path it carries is never payload-forgeable. Shape and
+        # strength are validated to the same contract as a pack
+        # entry; the resolved form rides its own key, so the worker
+        # resolves it against the file itself, never the pack
+        # directory. The catalog-pinned SHA is the queue's check of
+        # record (dispatch-time, like the SDXL route); it is not
+        # re-hashed here.
+        trained = value.get('_trained_lora')
+        resolved_trained = None
+        if trained is not None:
+            if not isinstance(trained, dict):
+                raise ValueError('invalid_lora')
+            trained_path = trained.get('path')
+            trained_strength = trained.get('strength', 1.0)
+            if (not isinstance(trained_path, str) or not trained_path
+                    or type(trained_strength) not in (int, float)
+                    or not 0 < trained_strength <= 2):
+                raise ValueError('invalid_lora')
+            resolved_trained = dict(id=trained.get('id'),
+                                    strength=float(trained_strength),
+                                    path=trained_path)
         # The worker's Chroma stage keys off this field; rebuilding the
         # request without it silently dropped every refine (the job then
         # delivered the un-refined base image as if refined). Validate with
@@ -243,6 +271,7 @@ class Service:
         output.mkdir(exist_ok=True)
         return dict(prompt=prompt, width=dimensions[0] // 32 * 32, height=dimensions[1] // 32 * 32,
                     seed=seed, images=paths, loras=resolved, refine=refine,
+                    trained_lora=resolved_trained,
                     path=str(output / (uuid.uuid4().hex + '.png')))
 
     def start(self, action, value, *, checkpoint_directory=None):
