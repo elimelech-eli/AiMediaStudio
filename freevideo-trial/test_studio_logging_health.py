@@ -539,7 +539,8 @@ class DeepHealthTests(unittest.TestCase):
                  'venvs': {'gone': Path(tmp) / 'nope/bin/python'}})
             self.assertEqual(set(result['checks']),
                              {'pinned_stack', 'venv_torch',
-                              'catalog_files', 'download_worker', 'disk'})
+                              'catalog_files', 'download_worker', 'disk',
+                              'dit_global_mode'})
             self.assertEqual(result['checks']['disk']['status'], 'ok')
             self.assertEqual(
                 result['checks']['download_worker']['status'], 'ok')

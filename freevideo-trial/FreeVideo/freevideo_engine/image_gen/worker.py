@@ -189,8 +189,18 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                         # Qwen stage no longer occupies.
                         _refine_phase(pack_dir, value, stack, progress,
                                       inbox.cancel.is_set)
+                        # The DiT mode of the generation half (PR
+                        # #83): this worker runs no DiT of its own,
+                        # so the row repeats the mode the stage-1
+                        # runner EXECUTED -- the value's dit_mode
+                        # exists only because the Service copied it
+                        # from that runner's handoff row, never from
+                        # the job's request. The record states the
+                        # executed mode, sourced from the runner
+                        # that ran, on the refine path too.
                         outcome = dict(phase='result', path=value['path'],
-                                       plan=value.get('plan'))
+                                       plan=value.get('plan'),
+                                       dit_mode=value.get('dit_mode'))
                     else:
                         runner = runner_for(value.get('dit'))
                         references = []
@@ -277,6 +287,16 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                               error_type=type(error).__name__,
                               error_detail=str(error)[:1000],
                               message_zh='内存或显存不足，请降低图像尺寸或减少参考图。')
+                # The executed DiT mode rides failure rows too
+                # (PR #83): a runner was built for this job, so
+                # its loaded mode is a fact about the execution,
+                # and the record states it on failure exactly as
+                # on success. No runner (the failure preceded any
+                # build) = no mode, honestly absent.
+                if runner is not None:
+                    built_mode = getattr(runner, 'dit_mode', None)
+                    if built_mode:
+                        result['dit_mode'] = built_mode
             except Exception as error:
                 # The code stays the only user-facing word, but the
                 # exception's type and message ride along for the
@@ -292,6 +312,12 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                 result = dict(phase='error', code=code,
                               error_type=type(error).__name__,
                               error_detail=str(error)[:1000])
+                # Executed DiT mode on failure rows (PR #83), as
+                # on the MemoryError path above.
+                if runner is not None:
+                    built_mode = getattr(runner, 'dit_mode', None)
+                    if built_mode:
+                        result['dit_mode'] = built_mode
             finally:
                 with inbox.mutex:
                     inbox.busy = False

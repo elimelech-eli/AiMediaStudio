@@ -22,6 +22,15 @@ so one broken corner cannot blank the whole report:
      never run in-process; a missing worker must be named here, not
      discovered at the first download).
  (e) free disk on the data volume.
+ (f) the EFFECTIVE global DiT mode (PR #83): the mode a model-less
+     Qwen job would execute under right now -- env STUDIO_IMAGE_DIT
+     > the pack's dit-choice.json toggle > 'turbo', resolved by the
+     engine's own dit_choice. A stale toggle sat on 'base' for two
+     days while job records said nothing; this line makes the
+     standing default visible at a glance. (/api/settings also
+     exposes the toggle via Models.image_dit(); the health line is
+     the deploy canary's surface and resolves the ENGINE's
+     precedence, which is the one generation actually obeys.)
 
 deep_health() assembles the report from a roots dict so tests drive
 it against fixtures:
@@ -32,8 +41,12 @@ it against fixtures:
   venvs        {name: python executable Path} to flavor-probe
   constraints  Path of the pins file (default: the unified
                constraints beside this module)
+  pack_dir     the installed image pack directory (the DiT-mode
+               check resolves the pack's dit-choice.json there)
 """
 import importlib.metadata
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -205,6 +218,51 @@ def disk_free(data_root):
                   total_bytes=usage.total)
 
 
+def dit_global_mode(pack_dir):
+    """(f) The effective global DiT mode, resolved by the engine's
+    own dit_choice with no explicit mode (env > pack toggle file >
+    'turbo') -- the mode every model-less Qwen job executes under.
+    Read-only: nothing is written, no weights are touched. 'ok'
+    when the resolution yields a real mode; a pack directory that
+    is not there, or a resolved value that is not a mode at all
+    (a garbage env override sails through dit_mode unchecked and
+    only dies inside dit_path at job start), is a named fail."""
+    if pack_dir is None:
+        return _check('unavailable',
+                      error='no image pack directory in this process')
+    pack_dir = Path(pack_dir)
+    if not pack_dir.is_dir():
+        return _check('fail', pack=str(pack_dir),
+                      error='image pack directory is missing: %s'
+                            % pack_dir)
+    try:
+        from freevideo_engine.image_gen.dit_choice import dit_mode
+        mode = dit_mode(pack_dir)
+    except Exception as exc:
+        return _check('fail', pack=str(pack_dir),
+                      error='DiT mode resolution failed: %s: %s'
+                            % (type(exc).__name__, exc))
+    env = os.environ.get('STUDIO_IMAGE_DIT', '').strip().lower()
+    toggle = None
+    try:
+        saved = json.loads((pack_dir / 'dit-choice.json')
+                           .read_text(encoding='utf-8'))
+        if isinstance(saved, dict):
+            toggle = saved.get('mode')
+    except (OSError, ValueError):
+        toggle = None
+    source = 'env' if env else ('toggle' if toggle else 'default')
+    if mode not in ('turbo', 'base'):
+        return _check('fail', pack=str(pack_dir), mode=mode,
+                      source=source, env_override=env or None,
+                      toggle=toggle,
+                      error='effective DiT mode %r is not a valid '
+                            'mode (source: %s); the engine would '
+                            'refuse it at job start' % (mode, source))
+    return _check('ok', pack=str(pack_dir), mode=mode, source=source,
+                  env_override=env or None, toggle=toggle)
+
+
 def deep_health(roots):
     """Assemble the report. Never raises: every check is guarded,
     and the assembly itself degrades to a named failure."""
@@ -218,7 +276,9 @@ def deep_health(roots):
                         roots.get('models'))),
                     ('download_worker', worker_script),
                     ('disk', lambda: disk_free(
-                        roots.get('data_root') or Path.cwd()))):
+                        roots.get('data_root') or Path.cwd())),
+                    ('dit_global_mode', lambda: dit_global_mode(
+                        roots.get('pack_dir')))):
         try:
             checks[key] = fn()
         except Exception as exc:  # a check must never blank the report

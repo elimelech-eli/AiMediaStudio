@@ -454,6 +454,7 @@ def _deep_health(hub):
         if training_root is not None:venvs['training']=_venv_python(training_root/'venv')
         return deep_health(dict(models=models,
                                 data_root=models.root if models is not None else DATA,
+                                pack_dir=models._image_pack() if models is not None else None,
                                 venvs=venvs))
     except Exception as exc:
         return {'ok':False,'checks':{},'failed':['assembly'],
@@ -681,12 +682,29 @@ class Studio:
                     # The DiT mode the runner actually loaded (PR
                     # #82), reported by the worker itself: the
                     # finished record states the mode that ran, not
-                    # merely the mode that was asked for.
+                    # merely the mode that was asked for. Since PR
+                    # #83 the worker reports it for EVERY Qwen job
+                    # (requested or not) and the Service takes it
+                    # from the worker's row alone, so a model-less
+                    # job's record states its executed mode too --
+                    # the two days of model-less jobs filed with
+                    # no mode at all (while the pack toggle sat on
+                    # Base) are the defect this closes.
                     if state.get('dit_mode'):row['dit_mode']=state['dit_mode']
                     break
                 if state['phase'] in ('failed','cancelled'):
                     row.update(status=state['phase'],message=state.get('error','Image cancelled'))
                     if state.get('error_detail'):row['error_detail']=state['error_detail']
+                    # The executed DiT mode on failure too (PR
+                    # #83, Kavya's #82 NOTE 2): the completed
+                    # branch above stamps it from the worker's
+                    # report, and a failed job's record states it
+                    # on the same terms -- parity with the PR #81
+                    # LoRA stamp, which the finally block below
+                    # applies on completion and failure alike. A
+                    # state that carries no executed mode (the
+                    # failure preceded any runner) stamps nothing.
+                    if state.get('dit_mode'):row['dit_mode']=state['dit_mode']
                     # The image worker's stderr tail (PR #75): the
                     # failure's evidence, carried on the record itself
                     # -- a worker_exit without it is what left the

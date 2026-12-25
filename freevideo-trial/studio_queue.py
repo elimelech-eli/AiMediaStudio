@@ -55,7 +55,22 @@ class JobQueue:
   prompt=value.get('text' if engine=='voice' else 'prompt')
   if not isinstance(prompt,str) or not prompt.strip():raise ValueError('Enter a prompt or script')
   with self.hub.gate,self.lock,self.hub.store.lock:
-   id=uuid.uuid4().hex;settings=json.loads(json.dumps(value));settings.pop('_resume',None);settings['_queued_id']=id
+   id=uuid.uuid4().hex;settings=json.loads(json.dumps(value));settings.pop('_resume',None)
+   # Internal-key strip (PR #83; Kavya's #81/#82 follow-up): the
+   # dispatch below mints '_lora_path'/'_lora_sha256' (PR #81) and
+   # '_dit_mode' (PR #82) into the row settings, and start_image
+   # mints '_trained_lora' -- all server-side bookkeeping in the
+   # _queued_id convention, none of it a payload's business. The
+   # reviews verified the queue overwrites or removes the stamps
+   # it mints AT DISPATCH; stripping them HERE, at the single
+   # capture point every submission (and every retry, whose
+   # stored settings re-enter through enqueue) passes through,
+   # closes the same door for every engine and caller, upstream
+   # of dispatch: a payload carrying any of the four emerges from
+   # enqueue with none of them, and whatever a job later carries
+   # under these keys was minted by the queue itself.
+   for _internal in ('_lora_path','_lora_sha256','_trained_lora','_dit_mode'):settings.pop(_internal,None)
+   settings['_queued_id']=id
    # Action origin (PR #79): one GUID per submission, adopted from
    # the submitting request's context when it minted one (the
    # engine-submit routes do), else minted here. The row and
