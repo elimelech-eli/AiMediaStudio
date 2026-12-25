@@ -5,6 +5,21 @@ from studio_thermal import Governor
 
 PATHS={'video':'jobs','image':'image-jobs','voice':'voices/jobs','training':'lora-training'}
 TERMINAL={'paused','completed','failed','cancelled','canceled','interrupted'}
+def _wan_video_target(settings):
+ """The catalog id a VIDEO job's settings name for the Wan route, or
+ None (PR #84). A video job naming a wan-diffusers catalog model is
+ dispatched through the resident WanAdapter, never through the
+ legacy prepare() engine: the queue hands the residency to the
+ start path for these rows exactly as it does for image rows, and
+ Studio.start refuses by name when the residency does not hold the
+ named model. Any other video job (model-less, or naming a non-Wan
+ model) keeps the legacy path byte-identically."""
+ model_id=settings.get('model_id') if isinstance(settings,dict) else None
+ if not isinstance(model_id,str) or not model_id:return None
+ from studio_models import CATALOG
+ entry=CATALOG.get(model_id)
+ if entry and entry.get('adapter')=='wan-diffusers':return model_id
+ return None
 class JobQueue:
  def __init__(self,hub):
   self.hub=hub;self.lock=threading.RLock();self.path=hub.store.root/'queue.json';self.stopped=threading.Event()
@@ -211,6 +226,32 @@ class JobQueue:
    if dit_error:return dit_error
   elif row.get('engine')=='image':
    row['settings'].pop('_dit_mode',None)
+  # Engine-mismatch refusal (PR #84 fix pass, Kavya blocker 2): a
+  # row whose named catalog entry belongs to ANOTHER route refuses
+  # by name here, beside the dit check and before residency.ensure
+  # spends a load. The pre-fix construction let the mismatch slide
+  # whenever no other check fired: a video row naming
+  # 'image-sdxl-realvis' with no LoRA passed _resolve_job_lora (its
+  # engine check fires only when a LoRA is named), loaded the wrong
+  # residency, _wan_video_target returned None, and start() ran
+  # prepare() -- a named model silently replaced by the H3 default,
+  # the incident verbatim and a direct violation of the rule this
+  # PR appends (a named model is honored by the start path or the
+  # job refuses by name). The mirror held too: an image row naming
+  # the Wan id fell through to the Qwen Service by the same
+  # construction. An entry's route is its ENGINE_KIND kind -- the
+  # same mapping registry_entry normalizes with: 'image' and
+  # 'image-sdxl' entries serve image rows, 'video' and 'video-wan'
+  # entries serve video rows, the voice engines serve voice rows.
+  # 'image-dit-base' on a non-image row already refused inside
+  # _stamp_job_dit above, so it never reaches here; video-h3 rows
+  # and model-less rows are untouched (a model-less job returned
+  # earlier; video-h3's kind IS 'video'), and every same-route row
+  # passes through exactly as before.
+  from studio_models import ENGINE_KIND
+  route=ENGINE_KIND.get(entry.get('engine'),entry.get('engine'))
+  if route!=row.get('engine'):
+   return "Model swap failed: model_id %r applies to %s jobs (catalog engine %r), not %r jobs; refusing by name rather than running a default model" % (model_id,route,entry.get('engine'),row.get('engine'))
   try:self.residency.ensure(model_id,resolved)
   except SwapError as exc:return 'Model swap failed: %s' % exc
   from studio_diagnostics import LOG
@@ -447,6 +488,18 @@ class JobQueue:
       # generates through THIS residency -- the same instance
       # _ensure_model just verified -- never a second load. Set fresh
       # on every image dispatch (None for non-model jobs).
+      st.swap_residency=self.residency
+     if row['engine']=='video' and _wan_video_target(row['settings']):
+      # Video last-hop wiring (PR #84): a video job naming a
+      # wan-diffusers model generates through THIS residency too --
+      # the same instance _ensure_model just loaded and verified --
+      # handed to Studio.start exactly as the image route hands it
+      # to start_image. Loading the pipeline was never dispatch: the
+      # pre-#84 tick left video rows without the residency, so
+      # Studio.start fell into prepare() and the legacy H3 engine
+      # invented a clip while the Wan pipeline sat resident, unused.
+      # Non-Wan video rows are untouched: their start path never
+      # reads swap_residency, byte-identical to before.
       st.swap_residency=self.residency
      self.hub.reserved=True;row.update(status='running',started=time.time());row.pop('message',None);self.save()
      if row['engine']=='training':self.training.start(row,dict(row['settings']),self.file(row))
