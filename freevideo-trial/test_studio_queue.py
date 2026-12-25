@@ -16,6 +16,47 @@ class QueueTests(unittest.TestCase):
   return self.queue.enqueue(self.w,engine,dict(prompt='Original prompt',text='Original script',model_spec={'id':'original'},context_snapshot={'revision':2}))
  def test_snapshots_fifo_and_one_running(self):
   a=self.submit();b=self.submit('voice');self.assertEqual(a['status'],'queued');self.queue.tick();self.assertEqual(len(self.launched),1);self.queue.tick();self.assertEqual(len(self.launched),1);self.queue.tick();self.assertEqual(len(self.launched),2);self.assertEqual(self.launched[1][0],'voice');self.assertEqual(self.launched[0][1]['_queued_id'],a['id'])
+ def _deny_job_reads(self,job_file,denials):
+  # Deterministic stand-in for the Windows sharing denial: the
+  # OS-level collision (a reader arriving while the worker's
+  # atomic replace holds the job file) cannot be reproduced on
+  # POSIX, so the denial is injected at the read seam and the
+  # queue's retry CONTRACT is what is exercised. `denials` is how
+  # many reads raise PermissionError before the real read runs;
+  # None denies forever. Returns the attempt counter.
+  from unittest import mock
+  real_read=Path.read_text;attempts=[]
+  def denying(path,*a,**kw):
+   if path==job_file:
+    attempts.append(1)
+    if denials is None or len(attempts)<=denials:raise PermissionError(13,'Permission denied')
+   return real_read(path,*a,**kw)
+  return mock.patch.object(Path,'read_text',denying),attempts
+ def test_tick_tolerates_transient_job_file_sharing_denial(self):
+  # PR #88 CI failure (test_studio_base_dit, 3/3 runs): tick's
+  # poll read of the running job's file met a Windows sharing
+  # denial from the worker's own atomic-replace writes and the
+  # bare read_text raised out of tick. The writer side of this
+  # file's contract (atomic_json) already retries the same
+  # denial; the queue's reads now carry the same bound.
+  self.submit();self.queue.tick()
+  row=self.queue.doc['jobs'][0];self.assertEqual(row['status'],'running')
+  patcher,attempts=self._deny_job_reads(self.queue.file(row),2)
+  with patcher:self.queue.tick()
+  self.assertEqual(len(attempts),3)
+  self.assertEqual(row['status'],'completed')
+ def test_tick_job_file_denial_beyond_the_bound_still_raises(self):
+  # The tolerance is bounded, not a swallow: a denial that
+  # outlives the retry bound surfaces, and the queue loop's own
+  # error logging (start()) is what carries it in production.
+  from unittest import mock
+  self.submit();self.queue.tick()
+  row=self.queue.doc['jobs'][0]
+  patcher,attempts=self._deny_job_reads(self.queue.file(row),None)
+  with patcher,mock.patch('time.sleep',lambda s:None):
+   with self.assertRaises(PermissionError):self.queue.tick()
+  self.assertEqual(len(attempts),12)
+  self.assertEqual(row['status'],'running')
  def test_reorder_uses_revision_and_full_pending_set(self):
   a=self.submit();b=self.submit('image');rev=self.queue.doc['revision'];self.queue.action(dict(action='reorder',ids=[b['id'],a['id']],revision=rev));self.queue.tick();self.assertEqual(self.launched[0][0],'image')
   with self.assertRaisesRegex(ValueError,'Queue changed'):self.queue.action(dict(action='reorder',ids=[],revision=rev))

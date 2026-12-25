@@ -113,6 +113,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).parent
@@ -150,6 +151,7 @@ if _pil_absent():
 import studio
 import studio_diagnostics
 from studio_diagnostics import Diagnostics
+from studio_model_swap import WanAdapter
 from studio_queue import JobQueue, _wan_video_target
 from workspace_store import WorkspaceStore
 
@@ -742,6 +744,168 @@ class WanSettleTests(WanVideoCase):
         self.assertFalse(self.queue.settle_terminal(
             submitted['id'], 'failed', 'again'))
         self.assertEqual(row['message'], 'direct')
+
+
+class SteppingWanPipe:
+    """The pipeline's step cadence as a stand-in: invokes the
+    call's callback_on_step_end once per step (the pinned
+    classes' own mechanism), pausing between steps so a cancel
+    can land mid-generation, and counts the callbacks that
+    returned -- a raise inside the callback unwinds the call
+    before the count moves, as in the real denoising loop."""
+
+    def __init__(self, steps=30, delay=0.05):
+        self.steps = steps
+        self.delay = delay
+        self.completed = 0
+        self.started = threading.Event()
+
+    def __call__(self, **kwargs):
+        callback = kwargs.get('callback_on_step_end')
+        self.started.set()
+        for index in range(self.steps):
+            if callback is not None:
+                callback(self, index, None, {'latents': None})
+            self.completed += 1
+            if self.delay:
+                time.sleep(self.delay)
+        return SimpleNamespace(frames=[['frame-0']])
+
+
+class SteppingWanAdapter(WanAdapter):
+    """The REAL WanAdapter -- generate_segment, the step
+    callback, the abort event, the progress hook are all the
+    production code under test -- with only the export seam
+    faked, in the RecordingWanAdapter pattern above."""
+
+    def __init__(self, pipe):
+        super().__init__()
+        self.pipe = pipe
+        self.loaded = WAN_ID
+        self.pipeline_class = 'WanImageToVideoPipeline'
+
+    def write_segment(self, frames, folder, fps=None):
+        target = Path(folder) / 'video.mp4'
+        target.write_bytes(b'fake-wan-segment')
+        return str(target)
+
+
+@unittest.skipUnless(REAL_PIL, 'frame execution needs a real Pillow')
+class WanCancelTests(WanVideoCase):
+    """PR #88: the heartbeat and the throat, at the Studio
+    level. Before PR #88 a Wan job wrote NO progress records
+    (its row wore the phase() default, 'Starting local
+    engine', for its whole life) and queue cancel could not
+    reach it at all: Studio.cancel acted only on the H3
+    subprocess handle, which is None for an in-process Wan
+    job, so the row wore 'cancelling' forever. These tests
+    drive the REAL queue cancel branch into the REAL
+    Studio.cancel and the REAL adapter: the only stand-ins
+    are the residency seam (FakeResidency) and the pipe's
+    step cadence (SteppingWanPipe)."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_log = Diagnostics(self.root / 'diag-logs')
+        self.log_patch = mock.patch.object(
+            studio, 'LOG', self.fake_log)
+        self.log_patch.start()
+        self.addCleanup(self.log_patch.stop)
+        # The REAL adapter builds the job's seed generator from
+        # torch; the bare test env has none. The stand-in covers
+        # exactly the surface generate_segment touches
+        # (Generator(device).manual_seed) -- the model_swap
+        # suite's FakeGenerator pattern.
+        class FakeGenerator:
+            def __init__(self, device=None):
+                self.device = device
+
+            def manual_seed(self, seed):
+                self.seed = seed
+                return self
+
+        self.torch_patch = mock.patch.dict(
+            sys.modules,
+            {'torch': SimpleNamespace(Generator=FakeGenerator)})
+        self.torch_patch.start()
+        self.addCleanup(self.torch_patch.stop)
+
+    def queue_row(self, job_id):
+        return next(j for j in self.queue.doc['jobs']
+                    if j['id'] == job_id)
+
+    def wait_queue_status(self, job_id, status, timeout=10):
+        deadline = time.time() + timeout
+        row = self.queue_row(job_id)
+        while time.time() < deadline:
+            row = self.queue_row(job_id)
+            if row['status'] == status:
+                return row
+            time.sleep(0.05)
+        self.fail('queue row %s never became %s; last: %r'
+                  % (job_id, status, row))
+
+    def submit(self, pipe):
+        self.queue.residency = FakeResidency(
+            SteppingWanAdapter(pipe))
+        submitted = self.queue.enqueue(
+            self.workspace, 'video',
+            {'prompt': 'she turns to camera and smiles',
+             'model_id': WAN_ID, 'images': ['frame.png'],
+             'seed': 424242})
+        self.queue.tick()
+        return submitted
+
+    def test_wan_progress_lands_in_the_events_log(self):
+        pipe = SteppingWanPipe(steps=3, delay=0)
+        submitted = self.submit(pipe)
+        row = self.wait_job(submitted['id'])
+        self.assertEqual(row['status'], 'completed')
+        self.assertEqual(pipe.completed, 3)
+        progress = [e['message'] for e in self.fake_log.events()
+                    if e.get('job') == submitted['id']
+                    and e.get('component') == 'video'
+                    and 'Wan generation progress' in
+                    e.get('message', '')]
+        self.assertTrue(any('pipeline call started' in m
+                            for m in progress), progress)
+        for step in (1, 2, 3):
+            self.assertTrue(
+                any(('denoising step %d/3' % step) in m
+                    for m in progress), progress)
+        self.assertTrue(any('pipeline call returned' in m
+                            for m in progress), progress)
+        # The hook was this job's: the resident adapter does
+        # not keep it after the finish.
+        self.assertIsNone(
+            self.queue.residency.adapter.progress)
+
+    def test_queue_cancel_reaches_the_wan_generation(self):
+        # A long, slow generation (60 steps x 50ms): the
+        # cancel below lands a few steps in, with the whole
+        # rest of the run as margin.
+        pipe = SteppingWanPipe(steps=60, delay=0.05)
+        submitted = self.submit(pipe)
+        self.assertTrue(pipe.started.wait(10))
+        deadline = time.time() + 10
+        while pipe.completed < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertGreaterEqual(pipe.completed, 2)
+        # The real cancel branch: queue action -> Studio.
+        # cancel() -> the resident adapter's abort event.
+        self.queue.action({'id': submitted['id'],
+                           'action': 'cancel'})
+        row = self.wait_job(submitted['id'])
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertIn('step boundary', row['message'])
+        # The generation unwound at a step boundary, nowhere
+        # near the full 60 steps.
+        self.assertLess(pipe.completed, 60)
+        # And the queue row settled 'cancelled' from the
+        # finish thread: no further tick has run in this test.
+        qrow = self.wait_queue_status(submitted['id'],
+                                      'cancelled')
+        self.assertIn('finished', qrow)
 
 
 class WanLegacyGoldenTests(WanVideoCase):

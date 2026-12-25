@@ -39,6 +39,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
@@ -48,6 +49,17 @@ SAFETY_MIB = 1024
 
 class SwapError(RuntimeError):
     """A model swap that failed clean, with the reason stated."""
+
+
+class WanAbortError(Exception):
+    """A cooperative abort reached a Wan generation (PR #88):
+    raised inside the pipeline's step callback when the resident
+    adapter's abort event is set, unwinding the synchronous pipe
+    call so the finish path can settle the job 'cancelled'. A
+    native death cannot be caught this way -- this exists so a
+    LIVE generation has a throat; the heartbeat (the same
+    callback's progress reports) is what names a dead one's
+    last stage."""
 
 
 def probe_free_vram_mib():
@@ -1658,7 +1670,8 @@ class WanAdapter:
     that exist target loaders the Studio does not have; see the
     catalog row's decision note) -- the umt5-xxl text encoder stays
     bf16 pinned to CPU, the VAE decodes tiled + sliced, and the
-    pipeline runs under model CPU offload. Heavy imports are lazy,
+    pipeline runs under sequential CPU offload (PR #88; the
+    Offload paragraph below). Heavy imports are lazy,
     exactly like SdxlAdapter: this module imports clean with no
     torch/diffusers present, and a missing install or missing stack
     is a stated SwapError, never an import-time crash.
@@ -1691,6 +1704,43 @@ class WanAdapter:
     route for text-only Wan entries, side by side. Both classes'
     __call__ surfaces are pinned in wan_pinned_api.json
     (call_surface) and walked by the test suite.
+
+    Offload (PR #88): SEQUENTIAL CPU offload is the only offload
+    this adapter applies, and the fp8 DiT is why no stronger
+    residency exists: the official bf16 DiT shards total
+    19,999,224,632 bytes (the catalog's verified figure), so the
+    fp8-e4m3 cast still leaves ~9.31 GiB (~9,536 MiB) of weight
+    bytes -- more than the whole 8,192 MiB card, before the VAE,
+    activations or the CUDA context. Fully resident is
+    arithmetically impossible. Model CPU offload's unit is the
+    whole DiT module, and job 258b0fbf (2026-12-25) died
+    NATIVELY inside that hook's first-forward device move
+    (CpuOffload.pre_forward -> UserCpuOffloadHook.init_hook ->
+    PreTrainedModel.to() -> the CPU allocator's unhandled hard
+    error; proven by py-spy stacks), leaving a zombie process
+    wearing 'running' for ~20 minutes. Sequential offload hooks
+    each submodule individually, so the largest single device
+    move is one transformer block and no whole-model init move
+    is ever performed. A loader dict still naming
+    'model-cpu-offload' for this adapter is refused by name at
+    load. The decision and its numbers are pinned in
+    wan_pinned_api.json (offload_contract); the live peak under
+    sequential offload is measured by no repo record -- the
+    acceptance job is its canary.
+
+    Heartbeat + throat (PR #88): generate_segment always passes
+    a callback_on_step_end to the pipeline. The callback reports
+    each denoising step through self.progress (a callable the
+    Studio wires to its events log per job; None leaves the
+    reports silent) and checks self.abort_event: request_abort()
+    -- called by Studio.cancel() through the residency -- makes
+    the next step boundary raise WanAbortError, unwinding the
+    call so the finish path settles the job 'cancelled'. Before
+    PR #88 the Wan branch wrote no progress records at all (a
+    running Wan job wore the queue phase() default, 'Starting
+    local engine', for its whole life) and queue cancel could
+    not reach an in-process Wan job at all (Studio.cancel acted
+    only on the H3 subprocess handle).
     """
 
     # The 8GB segment envelope: 832x480 at 24fps, 121 frames is
@@ -1707,6 +1757,33 @@ class WanAdapter:
         self.loaded = None
         self.pipeline_class = None
         self.loader_options = {}
+        # PR #88 heartbeat + throat state: the abort event is
+        # per-generation (generate_segment clears it on entry;
+        # request_abort sets it from any thread), and progress
+        # is the Studio's per-job events-log callable or None.
+        self.abort_event = threading.Event()
+        self.progress = None
+
+    def request_abort(self):
+        """Cooperative cancel for a running generation (PR #88):
+        the step callback raises WanAbortError at the next step
+        boundary. Setting the event on an idle adapter is
+        harmless -- the next generate_segment clears it on
+        entry, so an abort is scoped to the generation running
+        when it lands."""
+        self.abort_event.set()
+
+    def _report(self, message):
+        """One heartbeat line through the Studio's progress
+        hook. A failing hook must never fail a generation: the
+        heartbeat is evidence, not machinery."""
+        hook = self.progress
+        if hook is None:
+            return
+        try:
+            hook(message)
+        except Exception:
+            pass
 
     def _model_path(self, entry):
         for path in entry.get('paths') or []:
@@ -1758,6 +1835,33 @@ class WanAdapter:
         pipeline_class = (WanImageToVideoPipeline if ti2v
                           else WanPipeline)
         loader = entry.get('loader') or {}
+        # The offload contract (PR #88; see the class docstring
+        # and wan_pinned_api.json's offload_contract): sequential
+        # CPU offload is the only offload this adapter applies,
+        # decided and refused HERE, before any component loads --
+        # a refused load builds nothing. The fp8 DiT's ~9,536
+        # MiB of weight bytes exceed the whole 8,192 MiB card,
+        # so no resident placement exists; model CPU offload --
+        # whose unit is the whole DiT module, moved by its hook
+        # in one init alignment -- is the configuration that
+        # died natively in job 258b0fbf, and a loader dict still
+        # naming it for this adapter is refused by name rather
+        # than silently honored or silently replaced.
+        offload = loader.get('offload') or \
+            'sequential-cpu-offload'
+        if offload == 'model-cpu-offload':
+            raise SwapError(
+                'Wan 2.2 load refused: model CPU offload is '
+                'not supported by this adapter since job '
+                '258b0fbf (its whole-module device move died '
+                'natively inside the offload hook); the '
+                'catalog entry must declare sequential CPU '
+                'offload')
+        if offload != 'sequential-cpu-offload':
+            raise SwapError(
+                'Wan 2.2 load refused: unknown offload mode '
+                '%r (this adapter applies sequential CPU '
+                'offload only)' % (offload,))
         try:
             transformer_dtype = torch.bfloat16
             if loader.get('transformer_dtype') == 'fp8-e4m3':
@@ -1781,11 +1885,14 @@ class WanAdapter:
                 transformer=transformer, vae=vae,
                 torch_dtype=torch.bfloat16)
             self.pipeline_class = pipeline_class.__name__
-            # 8GB discipline: the 11GB text encoder never leaves
-            # the CPU; the rest offloads per-module.
+            # 8GB discipline: the 11GB text encoder rests on
+            # the CPU; everything else moves per-submodule
+            # under sequential offload (below).
             if loader.get('text_encoders') == 'cpu':
                 self.pipe.text_encoder.to('cpu')
-            self.pipe.enable_model_cpu_offload()
+            # The offload decided (and refused, where named
+            # wrong) before the try: sequential only (PR #88).
+            self.pipe.enable_sequential_cpu_offload()
             if loader.get('vae_tiling'):
                 self.pipe.vae.enable_tiling()
             if loader.get('vae_slicing'):
@@ -1803,6 +1910,8 @@ class WanAdapter:
         self.pipe = None
         self.pipeline_class = None
         self.loader_options = {}
+        self.progress = None
+        self.abort_event.clear()
         if self.loaded == model_id:
             self.loaded = None
         try:
@@ -1850,6 +1959,12 @@ class WanAdapter:
         if not self.ready(self.loaded):
             raise SwapError('Wan 2.2 generate called with no '
                             'resident pipeline')
+        # Per-generation abort scope (PR #88): an abort belongs
+        # to the generation running when it lands; clearing here
+        # keeps a stale request (an idle adapter poked by a
+        # cancel that arrived after its job settled) from
+        # poisoning the next segment.
+        self.abort_event.clear()
         opts = dict(self.SEGMENT_DEFAULTS)
         for key in opts:
             if key in overrides:
@@ -1917,7 +2032,39 @@ class WanAdapter:
             import torch
             kwargs['generator'] = torch.Generator(
                 device='cpu').manual_seed(int(seed))
-        return self.pipe(**kwargs).frames[0]
+        # Heartbeat + throat (PR #88): the step callback is
+        # ALWAYS passed -- it is the generation's only pulse
+        # and its only reachable cancel. Per-step is the
+        # pipeline's natural cadence at this envelope (30
+        # steps), so the reports are per-step with no further
+        # throttling; the lines around the call bound the
+        # stages the callback cannot see (conditioning before
+        # step 1, decode after the last step), so a stall or
+        # a native death leaves its last stage on the record
+        # instead of the silence job 258b0fbf left.
+        steps_total = int(opts['steps'])
+
+        def _step_end(pipe, step_index, timestep,
+                      callback_kwargs):
+            if self.abort_event.is_set():
+                raise WanAbortError(
+                    'Wan generation aborted at denoising step '
+                    '%d of %d (cooperative cancel)'
+                    % (step_index + 1, steps_total))
+            self._report('denoising step %d/%d'
+                         % (step_index + 1, steps_total))
+            return callback_kwargs
+
+        kwargs['callback_on_step_end'] = _step_end
+        self._report(
+            'pipeline call started: conditioning, then %d '
+            'denoising steps at %dx%d, %d frames'
+            % (steps_total, int(opts['width']),
+               int(opts['height']), int(opts['num_frames'])))
+        frames = self.pipe(**kwargs).frames[0]
+        self._report('pipeline call returned: sampling and '
+                     'decode complete')
+        return frames
 
     def write_segment(self, frames, folder, fps=None,
                       exporter=None):

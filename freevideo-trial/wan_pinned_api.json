@@ -49,8 +49,8 @@
     }
    }
   },
-  "adapter_call_kwargs": ["prompt", "negative_prompt", "height", "width", "num_frames", "num_inference_steps", "guidance_scale", "image", "generator"],
-  "adapter_call_note": "Every kwarg WanAdapter.generate_segment can pass (image and generator conditional). All are in WanImageToVideoPipeline's recorded surface; all but image are in WanPipeline's. The class/frame mismatch is therefore the ONLY nonconforming combination, and generate_segment now refuses it by name in both directions before the call."
+  "adapter_call_kwargs": ["prompt", "negative_prompt", "height", "width", "num_frames", "num_inference_steps", "guidance_scale", "image", "generator", "callback_on_step_end"],
+  "adapter_call_note": "Every kwarg WanAdapter.generate_segment can pass (image and generator conditional). All are in WanImageToVideoPipeline's recorded surface; all but image are in WanPipeline's. The class/frame mismatch is therefore the ONLY nonconforming combination, and generate_segment now refuses it by name in both directions before the call. callback_on_step_end (PR #88) is unconditional: it is the generation's heartbeat (per-step progress reports through the adapter's progress hook) and its throat (the cooperative abort check), and it is in BOTH classes' recorded surfaces, so the kwargs-minus-T2V set stays exactly {image}."
  },
  "frame_channel_contract": {
   "purpose": "The channel agreement between a first frame's mode, the Wan VAE's patchify, and the TI2V checkpoint's own configs (PR #87). The vendored VideoProcessor never converts a frame to RGB, so the frame's own channels ARE the video condition's channels; prepare_latents patchifies them by patch_size^2 before the VAE encoder's conv_in, whose in_channels the checkpoint's vae/config.json declares for patchified RGB. WanAdapter.generate_segment therefore normalizes every non-RGB PIL frame to RGB at the adapter seam, and test_studio_model_swap.WanFrameChannelContractTests holds this record, the adapter's forwarded frame, and (where the stack is importable) the real processor's default against each other.",
@@ -62,6 +62,21 @@
   "transformer_config": {"in_channels": 48},
   "frame_channels": {"RGB": 3, "RGBA": 4},
   "video_processor": {"do_convert_rgb_default": false}
+ },
+ "offload_contract": {
+  "purpose": "The Wan adapter's offload decision and the arithmetic it rests on (PR #88). Model CPU offload's hook moves each pipeline component as ONE unit; its first-forward init alignment of the fp8 DiT is the move that died natively in job 258b0fbf. The fp8 DiT's weight bytes exceed the whole card, so no resident placement exists; sequential CPU offload -- whose hooked unit is the individual submodule -- is the only offload the adapter applies, a loader dict naming model CPU offload for this adapter is refused by name at load, and test_studio_model_swap.WanOffloadContractTests holds this record, the catalog row's loader declaration and the adapter's applied configuration against each other.",
+  "recorded": "2026-12-25",
+  "recorded_by": "PR #88 build (Maya) -- the #87 acceptance job (258b0fbf1ed24124bb4ab18a0a5ab504, 2026-12-25) cleared the channel wall, entered the pipeline call, and the generation thread died natively before sampling: py-spy stacks taken before the kill show finish_wan_video -> WanAdapter.generate_segment -> WanImageToVideoPipeline.__call__ (pipeline_wan_i2v.py:773, the first hooked forward) -> accelerate CpuOffload.pre_forward -> UserCpuOffloadHook.offload -> init_hook -> PreTrainedModel.to() -> Module._apply/convert -> at::native::to -> _to_copy -> the c10 CPU allocator -> an unhandled native exception (KiUserExceptionDispatcher -> ZwRaiseHardError). The Python thread died; the process lived on holding 7950 MiB and the queue row wore 'running' for ~20 minutes with zero events -- the two compounding defects (no progress records from the Wan branch; queue cancel unable to reach an in-process Wan job) are fixed in the same PR.",
+  "derivation": "The DiT byte total is the catalog's own verified figure (studio_models.py's Wan decision note: the official bf16 DiT shards total 19,999,224,632 bytes, read against the repo's HF API listing at the PR #59 pin). fp8-e4m3 stores one byte per parameter where bf16 stores two, so the load-time cast's weight bytes are the bf16 total halved: 9,999,612,316 bytes = 9,536 MiB (rounded). The card is the house's RTX 3060 Ti: 8,192 MiB. 9,536 > 8,192 by ~1,344 MiB -- the fp8 DiT alone exceeds the entire card before the VAE (fp32, tiled + sliced decode), activations at the 832x480x121 envelope, or the CUDA context are counted, so 'drop offload and keep the DiT resident' is not a configuration that exists. The UMT5 text encoder (~11 GiB bf16) never enters this arithmetic: it rests on CPU under both profiles. What sequential offload changes is the UNIT of movement: the largest single device move becomes one transformer block instead of the whole 9.5 GiB module, and the whole-model init alignment the incident died in is never performed. The DiT's block count is the checkpoint config's, not this repo's record, so no per-block MiB figure is pinned here; the live peak under sequential offload is likewise unmeasured by any repo record -- the acceptance job is the canary for both.",
+  "checkpoint": "Wan-AI/Wan2.2-TI2V-5B-Diffusers @ b8fff7315c768468a5333511427288870b2e9635",
+  "dit_bf16_bytes": 19999224632,
+  "bytes_per_parameter": {"bf16": 2, "fp8-e4m3": 1},
+  "dit_fp8_mib": 9536,
+  "card_mib": 8192,
+  "catalog_gpu_mib_admission": 6800,
+  "decision": "sequential-cpu-offload",
+  "refused": "model-cpu-offload",
+  "catalog_loader_offload": "sequential-cpu-offload"
  },
  "modules": {
   "torch": {

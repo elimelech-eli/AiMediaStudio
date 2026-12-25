@@ -959,18 +959,23 @@ class Studio:
         threading.Thread(target=_thread_in_action,args=(action,self.finish_wan_video,folder,row,adapter,value,frame_path),daemon=True).start()
         return row
 
-    def _settle_queue_failure(self,row):
+    def _settle_queue_failure(self,row,status='failed'):
         # Direct settle (PR #86): the Wan finish thread settles
         # its queue row itself on failure -- see
-        # JobQueue.settle_terminal for the full rationale. The
-        # queue is tick's queue_settler; a start that never came
-        # through the queue leaves it None and nothing settles
-        # (the job was never the queue's). A settle failure must
-        # never fail the finish path: tick's poll remains the
-        # backstop, and the miss is logged, not swallowed.
+        # JobQueue.settle_terminal for the full rationale. PR #88
+        # extends the same direct settle to 'cancelled': the
+        # cooperative abort unwinds in this thread too, and a
+        # cancelled row left to the poll would repeat the
+        # 'cancelling' forever failure the throat exists to end.
+        # The queue is tick's queue_settler; a start that never
+        # came through the queue leaves it None and nothing
+        # settles (the job was never the queue's). A settle
+        # failure must never fail the finish path: tick's poll
+        # remains the backstop, and the miss is logged, not
+        # swallowed.
         queue=getattr(self,'queue_settler',None)
         if queue is None:return
-        try:queue.settle_terminal(row['id'],'failed',row.get('message',''),row.get('elapsed'))
+        try:queue.settle_terminal(row['id'],status,row.get('message',''),row.get('elapsed'))
         except Exception as exc:LOG.record('error','video','Direct queue settle failed; the queue poll remains the backstop for this job',row['settings'].get('workspace_id'),row['id'],str(exc))
 
     def finish_wan_video(self,folder,row,adapter,value,frame_path):
@@ -988,14 +993,36 @@ class Studio:
             call=dict(prompt=value['prompt'],image=frame,seed=value['seed'])
             for key in ('width','height','num_frames','fps','steps','guidance','negative_prompt'):
                 if value.get(key) is not None:call[key]=value[key]
+            # Heartbeat wiring (PR #88): the adapter's progress
+            # hook lands in the events log under THIS job, so a
+            # running Wan generation reports its stage/step as
+            # it goes -- before PR #88 the branch wrote nothing
+            # between 'generation started' and the terminal line,
+            # and a native death inside the pipeline call left
+            # ~20 minutes of silence behind a 'running' row
+            # (job 258b0fbf). Cleared in the finally: the hook
+            # belongs to this job, not to the resident adapter.
+            workspace_id=row['settings'].get('workspace_id')
+            adapter.progress=lambda message:LOG.record('info','video','Wan generation progress: '+message,workspace_id,row['id'])
             result=adapter.generate_segment(**call)
             adapter.write_segment(result,folder)
             if not (folder/'video.mp4').is_file():raise ValueError('Wan adapter finished without producing video.mp4')
             row.update(status='completed')
         except Exception as exc:
-            row.update(status='failed',message=str(exc))
-            LOG.record_error('video','Wan video generation failed: %s'%exc,exc,row['settings'].get('workspace_id'),row['id'])
+            if getattr(adapter,'abort_event',None) is not None and adapter.abort_event.is_set():
+                # The throat (PR #88): Studio.cancel() reached
+                # the adapter, the step callback unwound the
+                # pipeline call, and the job settles as what it
+                # is -- cancelled, not failed. The flag, not the
+                # exception type, is the test: a pipeline that
+                # wraps the callback's raise still lands here.
+                row.update(status='cancelled',message='Cancelled during Wan generation: the cooperative abort reached the pipeline at a step boundary')
+            else:
+                row.update(status='failed',message=str(exc))
+                LOG.record_error('video','Wan video generation failed: %s'%exc,exc,row['settings'].get('workspace_id'),row['id'])
         finally:
+            try:adapter.progress=None
+            except Exception:pass
             LOG.record('error' if row.get('status')=='failed' else 'info','video','Wan video generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
             if row.get('status')=='completed':
                 from studio_media import attach_media;attach_media(row,folder)
@@ -1012,7 +1039,11 @@ class Studio:
                 # immediate path, and whichever lands first
                 # wins -- settle_terminal refuses a row no
                 # longer in flight, so the two cannot fight.
-                if row.get('status')=='failed':self._settle_queue_failure(row)
+                # PR #88: a cancelled row settles the same way,
+                # with its own status -- the abort unwound in
+                # this thread, and its settle is this thread's
+                # to make.
+                if row.get('status') in ('failed','cancelled'):self._settle_queue_failure(row,row['status'])
                 with self.lock:self.current=None
 
     def start(self, options):
@@ -1096,7 +1127,35 @@ class Studio:
 
     def cancel(self):
         with self.lock:
-            if not self.current or not self.process or self.process.poll() is not None:
+            if not self.current:
+                return
+            if not self.process or self.process.poll() is not None:
+                # The Wan throat (PR #88): an in-process Wan job
+                # has no subprocess -- self.process is the legacy
+                # H3 worker only -- so the pre-#88 cancel returned
+                # here, the queue marked the row 'cancelling',
+                # and nothing could ever settle it (the same
+                # unreachable-thread defect as job 258b0fbf's
+                # zombie, in the cancel direction). A Wan row's
+                # cancel instead reaches the resident adapter's
+                # cooperative abort through the queue's
+                # residency: the generation thread unwinds at
+                # the next step boundary and finish_wan_video
+                # settles the row 'cancelled' itself. Anything
+                # that is not a resident Wan adapter's job keeps
+                # the old no-op exactly (an H3 row whose worker
+                # already exited, a missing record, a residency
+                # that does not hold the named model).
+                folder=jobs_root()/self.current
+                try:row=json.loads((folder/'job.json').read_text(encoding='utf-8'))
+                except (OSError,ValueError):return
+                model_id=(row.get('settings') or {}).get('model_id')
+                residency=getattr(self,'swap_residency',None)
+                adapter=residency.resident_adapter(model_id) if residency is not None and model_id else None
+                if adapter is None or not hasattr(adapter,'request_abort'):return
+                adapter.request_abort()
+                row['status']='cancelling'
+                write_json(folder/'job.json',row)
                 return
             folder=jobs_root()/self.current
             row=json.loads((folder/'job.json').read_text(encoding='utf-8'))
