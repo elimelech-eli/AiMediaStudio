@@ -662,6 +662,14 @@ class Service:
                     tail = _stderr_tail_of(session)
                     if tail:
                         result['worker_stderr_tail'] = tail
+                    # The executed DiT mode on failure too (PR
+                    # #83): the worker's error row carries the
+                    # built runner's mode when one was built, and
+                    # the failed job's record states it exactly
+                    # as a completed job's does. Row-sourced only,
+                    # like the result path above.
+                    if row.get('dit_mode'):
+                        result['dit_mode'] = row['dit_mode']
                     if code == 'no_memory':
                         result['message_zh'] = '内存或显存不足，请降低图像尺寸或减少参考图。'
                 else:
@@ -681,11 +689,18 @@ class Service:
                         seconds = seconds + prior
                     result = dict(phase='complete', file='freevideo-image/' + path.name,
                                   seconds=seconds, plan=row.get('plan'))
-                    # The DiT mode the runner actually loaded (PR
-                    # #82), reported by the worker on its result row
-                    # (or carried across the refine handoff), so the
-                    # finished record states the mode that ran.
-                    mode = row.get('dit_mode') or value.get('dit_mode') or value.get('dit')
+                    # The DiT mode the runner actually loaded,
+                    # reported by the worker on its result row, so
+                    # the finished record states the mode that ran.
+                    # The ONLY source is the worker's row (PR #83):
+                    # records assert executions, never requests --
+                    # the pre-#83 chain fell back to the request's
+                    # own 'dit'/'dit_mode' values when a row lacked
+                    # the mode, which would have stamped the ASKED
+                    # mode onto a job that ran another. A row
+                    # without the executed mode yields a record
+                    # without one (honest absence), never an echo.
+                    mode = row.get('dit_mode')
                     if mode:
                         result['dit_mode'] = mode
                 with self.mutex:
