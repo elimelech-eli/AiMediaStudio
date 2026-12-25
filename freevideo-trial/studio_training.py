@@ -433,6 +433,24 @@ def safetensors_training_step(path):
         return None
 
 
+def safetensors_metadata(path):
+    """The __metadata__ dict stamped into a safetensors header
+    ({} when the file is not a readable safetensors or carries
+    none). Header-only read in the safetensors_training_step
+    pattern: never raises."""
+    try:
+        with open(path, 'rb') as handle:
+            raw = handle.read(8)
+            if len(raw) < 8: return {}
+            (size,) = struct.unpack('<Q', raw)
+            if size <= 0 or size > 64 * 1024 * 1024: return {}
+            header = json.loads(handle.read(size))
+        meta = header.get('__metadata__')
+        return meta if isinstance(meta, dict) else {}
+    except Exception:
+        return {}
+
+
 def checkpoint_step(path):
     """A checkpoint's training step: the _NNNNNNNNN filename suffix
     when the save carried one, else the embedded training metadata.
@@ -572,13 +590,83 @@ def catalog(root):
     except (OSError, ValueError): return []
 
 
-def promote(root, checkpoint, name=None):
-    """Copy one job checkpoint into the Studio LoRA catalog, SHA-pinned."""
+def _job_folder_for(checkpoint):
+    """The training job folder a checkpoint belongs to: checkpoints
+    live in <job>/output/, so the job folder is the parent of an
+    'output' directory, else the checkpoint's own folder."""
+    folder = Path(checkpoint).parent
+    return folder.parent if folder.name == 'output' else folder
+
+
+def _recorded_arch(checkpoint):
+    """The trainer arch that produced a checkpoint, from the
+    producing job's own records -- never guessed.
+
+    A Studio training job writes two records that name its profile:
+    the generated config.yaml in the job folder (its model block
+    carries 'arch: <profile>') and the job row (settings / training
+    params carry the same key). When neither survives, the
+    checkpoint file's own ai-toolkit metadata is the last witness:
+    ss_base_model_version 'qwen_image_2' is the value the real
+    Qwen saves carry (verified against the promoted nyxieprime-500
+    file's header, 2026-12-25); any other value is NOT mapped --
+    an arch that cannot be evidenced stays None.
+    """
+    job_folder = _job_folder_for(checkpoint)
+    try:
+        text = (job_folder / 'config.yaml').read_text(encoding='utf-8')
+        match = re.search(r'^\s*arch:\s*([A-Za-z0-9_]+)\s*$', text, re.M)
+        if match: return match.group(1)
+    except OSError:
+        pass
+    try:
+        row = json.loads((job_folder / 'job.json').read_text(encoding='utf-8'))
+        arch = (row.get('settings') or {}).get('arch') \
+            or ((row.get('training') or {}).get('params') or {}).get('arch')
+        if arch: return arch
+    except (OSError, ValueError):
+        pass
+    if safetensors_metadata(checkpoint).get('ss_base_model_version') == 'qwen_image_2':
+        return 'qwen_image_2'
+    return None
+
+
+def _entry_arch(entry):
+    """A catalog entry's arch: the value promote() recorded, else
+    inferred from the producing job's records via the entry's
+    source checkpoint, else from the promoted file's own header
+    metadata (the copy is byte-identical, so its stamped metadata
+    survives even when the job folder is gone). None when no
+    record anywhere evidences it."""
+    if entry.get('arch'): return entry['arch']
+    if entry.get('source'):
+        arch = _recorded_arch(entry['source'])
+        if arch: return arch
+    if entry.get('path'):
+        if safetensors_metadata(entry['path']).get('ss_base_model_version') == 'qwen_image_2':
+            return 'qwen_image_2'
+    return None
+
+
+def promote(root, checkpoint, name=None, arch=None):
+    """Copy one job checkpoint into the Studio LoRA catalog, SHA-pinned.
+
+    The entry records the trainer arch that produced it (PR #81):
+    an explicit arch wins, else the producing job's own records
+    name it (see _recorded_arch). Generation resolves per route
+    and refuses a cross-arch LoRA by name, so the record is what
+    keeps a Qwen LoRA out of an SDXL job (and vice versa) at
+    dispatch instead of inside an attachment. An arch that no
+    record evidences is stored as None, honestly unrecorded --
+    resolve_catalog_lora states the legacy rule for those.
+    """
     root = Path(root); source = Path(checkpoint)
     if source.suffix.lower() != '.safetensors' or not source.is_file():
         raise ValueError('Choose an existing .safetensors checkpoint')
     if not source.resolve().is_relative_to(root.parent.resolve()):
         raise ValueError('Checkpoint must come from a Studio training job')
+    if arch is not None and arch not in PROFILES:
+        raise ValueError('arch must be one of: ' + ', '.join(sorted(PROFILES)))
     name = name or source.stem
     if not NAME_RE.fullmatch(name): raise ValueError('Catalog name must be lowercase letters, digits, - or _')
     target_dir = root / 'loras'; target_dir.mkdir(parents=True, exist_ok=True)
@@ -587,29 +675,64 @@ def promote(root, checkpoint, name=None):
         raise ValueError('A different LoRA already uses this catalog name; no overwrite performed')
     if not target.exists(): shutil.copyfile(source, target)
     entry = dict(id=name, name=name, path=str(target), sha256=digest(target),
-                 bytes=target.stat().st_size, source=str(source), promoted_at=time.time())
+                 bytes=target.stat().st_size, source=str(source), promoted_at=time.time(),
+                 arch=arch or _recorded_arch(source))
     rows = [r for r in catalog(root) if r['id'] != name] + [entry]
     atomic(root / 'catalog.json', rows)
     return entry
 
 
-def resolve_catalog_lora(root, lora_id):
+def resolve_catalog_lora(root, lora_id, arch=None):
     """Resolve a promoted catalog LoRA id to its file, SHA-verified.
 
-    The generation side (SDXL trained-LoRA jobs, PR #77) names a
-    LoRA by catalog id ONLY -- never a raw path from a job payload.
-    The resolver reads the same catalog promote() writes: an
-    unknown id, a recorded file that has gone missing, or a file
-    whose bytes no longer hash to the SHA promote() pinned are
-    stated ValueErrors, raised before any generation is attempted.
-    A LoRA whose provenance cannot be verified is never loaded
-    quietly on the catalog's say-so; the returned entry is the
-    catalog row itself (id, path, sha256, bytes, source).
+    The generation side (SDXL trained-LoRA jobs, PR #77; Qwen
+    trained-LoRA jobs, PR #81) names a LoRA by catalog id ONLY --
+    never a raw path from a job payload. The resolver reads the
+    same catalog promote() writes: an unknown id, a recorded file
+    that has gone missing, or a file whose bytes no longer hash
+    to the SHA promote() pinned are stated ValueErrors, raised
+    before any generation is attempted. A LoRA whose provenance
+    cannot be verified is never loaded quietly on the catalog's
+    say-so; the returned entry is the catalog row itself (id,
+    path, sha256, bytes, source).
+
+    When the caller names its route's trainer arch, the entry's
+    arch must match it (PR #81 arch guard): a recorded or
+    job-record-inferred arch that differs is a stated refusal --
+    a Qwen-trained LoRA named on an SDXL job (or the reverse)
+    dies here, named, instead of late inside an attachment.
+    Entries promoted before the arch record existed carry none:
+    inference from the producing job's records runs first (see
+    _entry_arch), and what stays unknown after that is read as
+    LEGACY QWEN -- every pre-guard catalog entry in existence was
+    promoted from a Qwen run, the only trainer that had shipped
+    when those entries were made -- so the Qwen route resolves
+    it, while the SDXL route refuses it by name: an SDXL-trained
+    LoRA always has a producing record to infer from, and an
+    unrecorded one is fixed by re-promoting its checkpoint (the
+    promote records the arch) or by recording "arch" in the
+    catalog entry. Callers that pass no arch keep the pre-#81
+    behavior exactly.
     """
     if not isinstance(lora_id, str) or not lora_id:
         raise ValueError('lora must name a training-catalog LoRA id')
     for entry in catalog(root):
         if entry.get('id') == lora_id:
+            if arch is not None:
+                known = _entry_arch(entry)
+                if known is not None and known != arch:
+                    raise ValueError(
+                        'catalog LoRA %r was trained for arch %r, not %r; '
+                        'refusing to load it on the wrong route'
+                        % (lora_id, known, arch))
+                if known is None and arch != 'qwen_image_2':
+                    raise ValueError(
+                        'catalog LoRA %r records no architecture and none '
+                        'can be inferred from its training job; refusing '
+                        'it on the %r route -- re-promote the checkpoint '
+                        'from its training job folder (promote records '
+                        'the arch) or record "arch" in the catalog entry'
+                        % (lora_id, arch))
             path = Path(entry['path'])
             if not path.is_file():
                 raise ValueError(
