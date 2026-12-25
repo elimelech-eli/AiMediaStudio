@@ -476,6 +476,7 @@ class Studio:
         self.image_current=None
         self.image_service=None
         self.swap_residency=None  # queue-owned ModelResidency, set by JobQueue.tick per image dispatch (Pluggable Models last hop)
+        self.queue_settler=None  # queue-owned JobQueue, set by JobQueue.tick per Wan video dispatch (PR #86 direct settle)
         self.image_states={}
         from voice_studio import VoiceStudio
         self.voice=VoiceStudio(voice_data_root(),profiles=self.shared_profiles,busy=lambda:bool(self.current or self.image_current),release=lambda:self.image_service.stop_for_generation() if self.image_service else None)
@@ -958,6 +959,20 @@ class Studio:
         threading.Thread(target=_thread_in_action,args=(action,self.finish_wan_video,folder,row,adapter,value,frame_path),daemon=True).start()
         return row
 
+    def _settle_queue_failure(self,row):
+        # Direct settle (PR #86): the Wan finish thread settles
+        # its queue row itself on failure -- see
+        # JobQueue.settle_terminal for the full rationale. The
+        # queue is tick's queue_settler; a start that never came
+        # through the queue leaves it None and nothing settles
+        # (the job was never the queue's). A settle failure must
+        # never fail the finish path: tick's poll remains the
+        # backstop, and the miss is logged, not swallowed.
+        queue=getattr(self,'queue_settler',None)
+        if queue is None:return
+        try:queue.settle_terminal(row['id'],'failed',row.get('message',''),row.get('elapsed'))
+        except Exception as exc:LOG.record('error','video','Direct queue settle failed; the queue poll remains the backstop for this job',row['settings'].get('workspace_id'),row['id'],str(exc))
+
     def finish_wan_video(self,folder,row,adapter,value,frame_path):
         # The Wan hop's completion path: the resident adapter
         # generates synchronously here (its pipeline is already
@@ -989,6 +1004,15 @@ class Studio:
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','video','Could not save final video-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
             finally:
+                # Direct settle (PR #86): on failure the row
+                # settles NOW, from this thread -- not at the
+                # poll's next pass. Successes keep the poll
+                # settle exactly as before (it performs their
+                # media carry); failures gain a second,
+                # immediate path, and whichever lands first
+                # wins -- settle_terminal refuses a row no
+                # longer in flight, so the two cannot fight.
+                if row.get('status')=='failed':self._settle_queue_failure(row)
                 with self.lock:self.current=None
 
     def start(self, options):

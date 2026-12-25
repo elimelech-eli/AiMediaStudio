@@ -18,6 +18,7 @@ cryptography==50.0.1
 einops==0.8.2
 filelock==3.32.3
 fsspec==2026.7.0
+ftfy==6.3.1
 gguf==0.19.0
 h11==0.16.0
 hf-xet==1.6.1a0
