@@ -141,17 +141,37 @@ CATALOG={
  # So quantization is a LOAD-TIME cast in the adapter: the DiT
  # loads as fp8-e4m3 (halving its resident weight bytes), the
  # umt5-xxl text encoder stays bf16 on CPU, the VAE decodes tiled
- # + sliced, and the pipeline runs under model CPU offload. That
- # is the combination that makes the 5B an 8GB citizen; the honest
- # costs are the install size (34,201,418,400 bytes total, mostly
- # the bf16 DiT + umt5-xxl on disk) and the segment envelope the
- # adapter defaults to (832x480, 121 frames = 5s @ 24fps -- the
- # model's native 720p does not fit 8GB alongside a resident
- # anything). gpu_mib is that load profile's footprint, not the
- # file size. Downloads happen ONLY through plan()/install() into
- # the Studio data tree at install time (a later approved step,
- # like SDXL's) -- never at import, never in CI/tests.
- 'video-wan22-ti2v-5b':dict(engine='video-wan',name='Wan 2.2 TI2V · 5B · FP8 load-time (official diffusers)',repo='Wan-AI/Wan2.2-TI2V-5B-Diffusers',revision='b8fff7315c768468a5333511427288870b2e9635',files=['model_index.json','scheduler/scheduler_config.json','text_encoder/config.json','text_encoder/model-00001-of-00003.safetensors','text_encoder/model-00002-of-00003.safetensors','text_encoder/model-00003-of-00003.safetensors','text_encoder/model.safetensors.index.json','tokenizer/special_tokens_map.json','tokenizer/spiece.model','tokenizer/tokenizer.json','tokenizer/tokenizer_config.json','transformer/config.json','transformer/diffusion_pytorch_model-00001-of-00005.safetensors','transformer/diffusion_pytorch_model-00002-of-00005.safetensors','transformer/diffusion_pytorch_model-00003-of-00005.safetensors','transformer/diffusion_pytorch_model-00004-of-00005.safetensors','transformer/diffusion_pytorch_model-00005-of-00005.safetensors','transformer/diffusion_pytorch_model.safetensors.index.json','vae/config.json','vae/diffusion_pytorch_model.safetensors'],license='Apache 2.0',gpu_mib=6800,kind='video',adapter='wan-diffusers',precision='fp8-e4m3-loadtime',loader={'offload':'model-cpu-offload','text_encoders':'cpu','transformer_dtype':'fp8-e4m3','vae_tiling':True,'vae_slicing':True},component='checkpoint',prompt_styles=['natural']),
+ # + sliced, and the pipeline runs under sequential CPU offload
+ # (PR #88, below). That is the combination that makes the 5B an
+ # 8GB citizen; the honest costs are the install size
+ # (34,201,418,400 bytes total, mostly the bf16 DiT + umt5-xxl on
+ # disk) and the segment envelope the adapter defaults to
+ # (832x480, 121 frames = 5s @ 24fps -- the model's native 720p
+ # does not fit 8GB alongside a resident anything). gpu_mib is
+ # that load profile's footprint, not the file size. Downloads
+ # happen ONLY through plan()/install() into the Studio data
+ # tree at install time (a later approved step, like SDXL's) --
+ # never at import, never in CI/tests.
+ # OFFLOAD DECISION (PR #88, 2026-12-25): the loader originally
+ # declared model CPU offload. Job 258b0fbf -- the first Wan job
+ # to clear every earlier wall -- died NATIVELY inside that
+ # hook's first-forward whole-module device move (py-spy stacks:
+ # CpuOffload.pre_forward -> UserCpuOffloadHook.init_hook ->
+ # PreTrainedModel.to() -> the CPU allocator's unhandled hard
+ # error), and the process lived on as a zombie wearing
+ # 'running'. No stronger residency exists to retreat to: the
+ # fp8 DiT alone is ~9,536 MiB of weight bytes against the
+ # card's 8,192 MiB. Sequential CPU offload hooks each submodule
+ # individually -- the largest single device move is one
+ # transformer block and no whole-model init move is ever
+ # performed -- so the row now declares it, the adapter applies
+ # only it (a loader dict naming model CPU offload for this
+ # adapter is refused by name at load), and the derivation is
+ # pinned in wan_pinned_api.json's offload_contract. gpu_mib
+ # stays 6800: the conservative admission bound from the
+ # original profile; sequential's live peak is measured by no
+ # repo record and is the acceptance job's to report.
+ 'video-wan22-ti2v-5b':dict(engine='video-wan',name='Wan 2.2 TI2V · 5B · FP8 load-time (official diffusers)',repo='Wan-AI/Wan2.2-TI2V-5B-Diffusers',revision='b8fff7315c768468a5333511427288870b2e9635',files=['model_index.json','scheduler/scheduler_config.json','text_encoder/config.json','text_encoder/model-00001-of-00003.safetensors','text_encoder/model-00002-of-00003.safetensors','text_encoder/model-00003-of-00003.safetensors','text_encoder/model.safetensors.index.json','tokenizer/special_tokens_map.json','tokenizer/spiece.model','tokenizer/tokenizer.json','tokenizer/tokenizer_config.json','transformer/config.json','transformer/diffusion_pytorch_model-00001-of-00005.safetensors','transformer/diffusion_pytorch_model-00002-of-00005.safetensors','transformer/diffusion_pytorch_model-00003-of-00005.safetensors','transformer/diffusion_pytorch_model-00004-of-00005.safetensors','transformer/diffusion_pytorch_model-00005-of-00005.safetensors','transformer/diffusion_pytorch_model.safetensors.index.json','vae/config.json','vae/diffusion_pytorch_model.safetensors'],license='Apache 2.0',gpu_mib=6800,kind='video',adapter='wan-diffusers',precision='fp8-e4m3-loadtime',loader={'offload':'sequential-cpu-offload','text_encoders':'cpu','transformer_dtype':'fp8-e4m3','vae_tiling':True,'vae_slicing':True},component='checkpoint',prompt_styles=['natural']),
  # --- Auditor semantic stage VLM (Pluggable Models PR 3) ---
  # A small quantized VLM that answers the per-character audit
  # checklist (studio_audit_semantic) as the PC auditor's semantic

@@ -774,7 +774,8 @@ class QueueContentPackWiringTests(unittest.TestCase):
 # pipe boundary is faked only where model weights would be needed.
 # No downloads, no GPU.
 
-from studio_model_swap import WanAdapter, default_adapters
+from studio_model_swap import (WanAbortError, WanAdapter,
+                               default_adapters)
 
 WAN_ID = 'video-wan22-ti2v-5b'
 WAN_FILES = [
@@ -1142,7 +1143,8 @@ class _FakeWanPipeBase:
         self.text_encoder = kwargs['text_encoder']
         self.transformer = kwargs['transformer']
         self.vae = kwargs['vae']
-        self.offloaded = False
+        self.model_offloaded = False
+        self.sequential_offloaded = False
         self.kwargs = None
 
     @classmethod
@@ -1154,7 +1156,10 @@ class _FakeWanPipeBase:
         return pipe
 
     def enable_model_cpu_offload(self):
-        self.offloaded = True
+        self.model_offloaded = True
+
+    def enable_sequential_cpu_offload(self):
+        self.sequential_offloaded = True
 
     def _record(self, recorded):
         self.kwargs = recorded
@@ -1292,7 +1297,11 @@ class WanLoadStackTests(unittest.TestCase):
         self.assertEqual(sink['text_encoder'].to_calls, ['cpu'])
         self.assertTrue(sink['vae'].tiling)
         self.assertTrue(sink['vae'].slicing)
-        self.assertTrue(sink['pipeline'].offloaded)
+        # PR #88: the applied offload is sequential; the model
+        # offload that died natively in job 258b0fbf is never
+        # applied (WanOffloadContractTests holds the decision).
+        self.assertTrue(sink['pipeline'].sequential_offloaded)
+        self.assertFalse(sink['pipeline'].model_offloaded)
 
     def test_absent_stack_is_the_stated_swap_error(self):
         import sys
@@ -1355,8 +1364,11 @@ class WanPipelineClassTests(unittest.TestCase):
         self.assertEqual(sink['pipeline_class'],
                          'WanImageToVideoPipeline')
         self.assertTrue(adapter.ready(WAN_ID))
-        # The 8GB loader discipline is unchanged on the new class.
-        self.assertTrue(sink['pipeline'].offloaded)
+        # The 8GB loader discipline is unchanged on the new
+        # class -- with PR #88's offload: sequential applied,
+        # model offload (the 258b0fbf configuration) never.
+        self.assertTrue(sink['pipeline'].sequential_offloaded)
+        self.assertFalse(sink['pipeline'].model_offloaded)
         self.assertEqual(sink['text_encoder'].to_calls, ['cpu'])
         self.assertTrue(sink['vae'].tiling)
         self.assertTrue(sink['vae'].slicing)
@@ -1519,6 +1531,213 @@ class WanFrameChannelContractTests(unittest.TestCase):
             [Image.new('RGB', (32, 32), (10, 20, 30))])
         self.assertEqual(rgb.shape[1],
                          self.contract()['frame_channels']['RGB'])
+
+
+class WanOffloadContractTests(unittest.TestCase):
+    """PR #88: the offload decision. Job 258b0fbf's generation
+    thread died natively inside model CPU offload's
+    first-forward whole-module device move; the adapter now
+    applies sequential CPU offload only, refuses a loader dict
+    naming the old mode by name, and the arithmetic that
+    forbids the resident alternative (the fp8 DiT's weight
+    bytes exceed the whole card) is pinned in the fixture's
+    offload_contract and held against the catalog row here.
+    On the pre-#88 adapter every test in this class fails: the
+    load applied model offload (these fakes record it), and no
+    refusal existed."""
+
+    def load_with_loader(self, loader):
+        import sys
+        from unittest import mock
+        modules, sink = fake_wan_stack()
+        adapter = WanAdapter()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict(sys.modules, modules):
+            adapter.load(WAN_ID, {'paths': [tmp.name],
+                                  'loader': loader})
+        return adapter, sink
+
+    def test_catalog_loader_applies_sequential_never_model(self):
+        loader = dict(CATALOG[WAN_ID]['loader'])
+        adapter, sink = self.load_with_loader(loader)
+        self.assertTrue(adapter.ready(WAN_ID))
+        self.assertEqual(loader['offload'],
+                         'sequential-cpu-offload')
+        self.assertTrue(sink['pipeline'].sequential_offloaded)
+        self.assertFalse(sink['pipeline'].model_offloaded)
+        self.assertEqual(adapter.loader_options['offload'],
+                         'sequential-cpu-offload')
+
+    def test_model_cpu_offload_loader_is_refused_by_name(self):
+        import sys
+        from unittest import mock
+        modules, sink = fake_wan_stack()
+        adapter = WanAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, modules):
+                with self.assertRaisesRegex(
+                        SwapError, 'model CPU offload'):
+                    adapter.load(WAN_ID, {
+                        'paths': [tmp],
+                        'loader': {'offload': 'model-cpu-offload',
+                                   'transformer_dtype': 'fp8-e4m3',
+                                   'text_encoders': 'cpu'}})
+        self.assertIsNone(adapter.pipe)
+        # The refusal lands before any component loads: no
+        # pipeline was ever built against this loader.
+        self.assertNotIn('pipeline', sink)
+
+    def test_unknown_offload_mode_is_refused_by_name(self):
+        import sys
+        from unittest import mock
+        modules, sink = fake_wan_stack()
+        adapter = WanAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(sys.modules, modules):
+                with self.assertRaisesRegex(
+                        SwapError, 'unknown offload mode'):
+                    adapter.load(WAN_ID, {
+                        'paths': [tmp],
+                        'loader': {'offload': 'resident',
+                                   'transformer_dtype': 'fp8-e4m3'}})
+        self.assertIsNone(adapter.pipe)
+
+    def test_fixture_arithmetic_forbids_residency(self):
+        contract = WAN_PINNED_API['offload_contract']
+        # The derivation, recomputed from the pinned numbers:
+        # fp8 stores one byte per parameter where bf16 stores
+        # two, so the cast's weight bytes are the catalog's
+        # verified bf16 total halved.
+        self.assertEqual(contract['dit_bf16_bytes'],
+                         19999224632)
+        self.assertEqual(
+            contract['dit_fp8_mib'],
+            round(contract['dit_bf16_bytes']
+                  / contract['bytes_per_parameter']['bf16']
+                  * contract['bytes_per_parameter']['fp8-e4m3']
+                  / 1048576))
+        # The whole point: the fp8 DiT alone exceeds the card,
+        # so sequential offload is a derivation, not a taste.
+        self.assertGreater(contract['dit_fp8_mib'],
+                           contract['card_mib'])
+        self.assertEqual(contract['decision'],
+                         contract['catalog_loader_offload'])
+        self.assertEqual(contract['decision'],
+                         CATALOG[WAN_ID]['loader']['offload'])
+        self.assertEqual(contract['refused'], 'model-cpu-offload')
+        self.assertEqual(contract['catalog_gpu_mib_admission'],
+                         CATALOG[WAN_ID]['gpu_mib'])
+
+
+class WanSteppingPipe:
+    """A pipe stand-in that runs the pipeline's step cadence:
+    it invokes kwargs['callback_on_step_end'] once per step,
+    the way the pinned classes do inside their denoising loop,
+    and counts the callbacks that RETURNED (a raise unwinds
+    the call before the count moves, as in the real loop)."""
+
+    def __init__(self, steps=3):
+        self.steps = steps
+        self.completed = 0
+        self.kwargs = None
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        callback = kwargs.get('callback_on_step_end')
+        for index in range(self.steps):
+            if callback is not None:
+                callback(self, index, None, {'latents': None})
+            self.completed += 1
+        return SimpleNamespace(frames=[['frame0', 'frame1']])
+
+
+class WanProgressAbortTests(unittest.TestCase):
+    """PR #88: the heartbeat and the throat. generate_segment
+    always passes a step callback; the callback reports each
+    step through the adapter's progress hook and raises
+    WanAbortError at the first step boundary after
+    request_abort(). On the pre-#88 adapter no callback was
+    passed at all: the progress tests record nothing and the
+    abort test's pipe runs to completion."""
+
+    def make_resident(self, pipe):
+        adapter = WanAdapter()
+        adapter.pipe = pipe
+        adapter.loaded = WAN_ID
+        return adapter
+
+    def test_step_callback_reports_every_step(self):
+        pipe = WanSteppingPipe(steps=3)
+        adapter = self.make_resident(pipe)
+        records = []
+        adapter.progress = records.append
+        frames = adapter.generate_segment('a woman dancing',
+                                          steps=3)
+        self.assertEqual(frames, ['frame0', 'frame1'])
+        self.assertEqual(records, [
+            'pipeline call started: conditioning, then 3 '
+            'denoising steps at 832x480, 121 frames',
+            'denoising step 1/3',
+            'denoising step 2/3',
+            'denoising step 3/3',
+            'pipeline call returned: sampling and decode '
+            'complete'])
+        self.assertTrue(callable(
+            pipe.kwargs['callback_on_step_end']))
+
+    def test_no_progress_hook_still_generates(self):
+        pipe = WanSteppingPipe(steps=2)
+        adapter = self.make_resident(pipe)
+        self.assertIsNone(adapter.progress)
+        frames = adapter.generate_segment('a woman dancing',
+                                          steps=2)
+        self.assertEqual(frames, ['frame0', 'frame1'])
+        self.assertEqual(pipe.completed, 2)
+
+    def test_abort_unwinds_at_the_next_step_boundary(self):
+        pipe = WanSteppingPipe(steps=5)
+        adapter = self.make_resident(pipe)
+        records = []
+
+        def hook(message):
+            records.append(message)
+            if message == 'denoising step 2/5':
+                adapter.request_abort()
+
+        adapter.progress = hook
+        with self.assertRaises(WanAbortError):
+            adapter.generate_segment('a woman dancing', steps=5)
+        # Two steps completed; the third step's callback saw
+        # the set event and raised before the pipe could count
+        # or continue -- the call unwound mid-generation.
+        self.assertEqual(pipe.completed, 2)
+        self.assertEqual(records[-1], 'denoising step 2/5')
+
+    def test_abort_is_scoped_to_one_generation(self):
+        pipe = WanSteppingPipe(steps=5)
+        adapter = self.make_resident(pipe)
+        adapter.request_abort()
+        # The stale request predates this generation: cleared
+        # on entry, the segment runs clean. (A cancel that
+        # lands DURING a generation is the abort test above.)
+        adapter.pipe = WanSteppingPipe(steps=2)
+        frames = adapter.generate_segment('a woman dancing',
+                                          steps=2)
+        self.assertEqual(frames, ['frame0', 'frame1'])
+
+    def test_failing_progress_hook_never_fails_generation(self):
+        pipe = WanSteppingPipe(steps=2)
+        adapter = self.make_resident(pipe)
+
+        def broken(message):
+            raise RuntimeError('the log is down')
+
+        adapter.progress = broken
+        frames = adapter.generate_segment('a woman dancing',
+                                          steps=2)
+        self.assertEqual(frames, ['frame0', 'frame1'])
+        self.assertEqual(pipe.completed, 2)
 
 
 class WanCallSurfaceTests(unittest.TestCase):
