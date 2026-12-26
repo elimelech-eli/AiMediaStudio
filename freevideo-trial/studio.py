@@ -566,6 +566,31 @@ class Studio:
         thread.start()
         return thread
 
+    def _write_terminal_record(self,folder,row):
+        # The terminal write of an image job record, serialized
+        # with finish_auto_audit's merge on self.lock (PR #96).
+        # The audit thread is spawned BEFORE this write and merges
+        # its verdict into the record as it stands on disk; if its
+        # read-modify-write straddled this write, the record
+        # reverted to the pre-completion snapshot -- a completed
+        # job filed as 'running' forever, measured at 19/20
+        # reversions in the fast-auditor posture (the queue-hop
+        # suites' 'running' != 'completed' CI failures). Under the
+        # lock the two orders both end completed: the audit merge
+        # re-reads inside the lock (finish_auto_audit), and this
+        # write preserves an audit that landed first by carrying
+        # the disk record's audit field into the row before
+        # writing. Raises OSError through, exactly as write_json
+        # did at the call sites this replaces; their guards are
+        # unchanged.
+        with self.lock:
+            try:
+                disk=read_json(folder/'job.json')
+                if 'audit' in disk and 'audit' not in row:
+                    row['audit']=disk['audit']
+            except (OSError,ValueError):pass
+            write_json(folder/'job.json',row)
+
     def _thread_registry(self):
         # The tracked-thread set, created on first use: suites
         # construct partial Studios via __new__ with only the
@@ -631,7 +656,15 @@ class Studio:
         except Exception as exc:row.update(status='failed',message=str(exc))
         finally:
             row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']);row.pop('phase',None)
-            write_json(folder/'job.json',row)
+            # Guarded like every other finish path's terminal
+            # write (PR #96): an OSError here previously raised
+            # into the thread and left the record at 'running'
+            # forever; now it files its evidence on the row and
+            # in the log instead. finish_attach is the record's
+            # only writer, so no lock ordering applies.
+            try:write_json(folder/'job.json',row)
+            except OSError as exc:
+                row['persistence_error']=str(exc);LOG.record('error','video','Could not save final attach-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
             with self.lock:self.current=None
 
     def image_info(self):
@@ -824,7 +857,7 @@ class Studio:
                 # job.json when the auditor lands (AUD activity rows
                 # from PR #53 show the run in the queue meanwhile).
                 self._start_job_thread(row.get('action'),self.finish_auto_audit,folder,row,uploads_root()/row['image'])
-            try:write_json(folder/'job.json',row)
+            try:self._write_terminal_record(folder,row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
             finally:
@@ -951,7 +984,7 @@ class Studio:
                 from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))
                 self._start_job_thread(row.get('action'),self.finish_auto_audit,folder,row,uploads_root()/row['image'])
             row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']);row.pop('phase',None)
-            try:write_json(folder/'job.json',row)
+            try:self._write_terminal_record(folder,row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','image','Could not save final image-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
             finally:
@@ -969,9 +1002,19 @@ class Studio:
             audited=dict(row);audit_completed_image(audited,image,folder=folder,root=WORKSPACES/'auditor')
             if 'audit' not in audited:return
             row['audit']=audited['audit']
-            try:current=read_json(folder/'job.json')
-            except (OSError,ValueError):current=row
-            current['audit']=audited['audit'];write_json(folder/'job.json',current)
+            # The merge, serialized with the finish path's
+            # terminal write on self.lock (PR #96): the re-read
+            # happens inside the lock, so the snapshot merged
+            # into is never older than a terminal write that
+            # already landed -- and a terminal write still to
+            # come preserves this audit (see
+            # _write_terminal_record). Without the lock this
+            # read-modify-write reverted completed records to
+            # 'running' whenever it straddled the finish write.
+            with self.lock:
+                try:current=read_json(folder/'job.json')
+                except (OSError,ValueError):current=row
+                current['audit']=audited['audit'];write_json(folder/'job.json',current)
         except Exception:pass
 
     def cancel_image(self):
