@@ -1,0 +1,635 @@
+"""Tests for PR #91: the PuLID SDXL identity route (beside
+FaceID, never replacing it) and the face-correction detailer
+pass.
+
+Posture mirrors the house suites: the real catalog / registry /
+adapter state machines run for real; heavy stacks (torch,
+diffusers, InsightFace) are faked at their import/call boundary
+or injected, and the torch-surface constructions live in
+PulidRealStackTests, which skip where the stack is absent and
+run for real at the deploy canary on Eli's PC -- the PR #89/#90
+pattern. No model bytes ever move in these tests: the catalog
+plans are exercised against canned HF API manifests, exactly
+like ContentPackPlanTests.
+"""
+import io, json, tempfile, unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from PIL import Image
+
+import studio_pulid
+from studio_pulid import (PulidError, ip_layer_indices,
+                          split_pulid_state_dict,
+                          validate_pulid_params)
+import studio_face_detailer as detailer
+from studio_models import CATALOG, Models, registry_entry
+from studio_model_swap import SdxlAdapter, SwapError
+
+
+def shape(*dims):
+    return SimpleNamespace(shape=dims)
+
+
+# ------------------------------------------------------------------
+# Part A: the job contract (parameters, presets, guidance)
+
+class PulidParamTests(unittest.TestCase):
+    def test_defaults_are_the_briefs(self):
+        spec = validate_pulid_params()
+        self.assertEqual(spec['method'], 'fidelity')
+        self.assertEqual(spec['projection'], 'ortho_v2')
+        self.assertEqual(spec['num_zero'], 8)
+        self.assertEqual(spec['weight'], 1.0)
+        self.assertEqual(spec['start'], 0.0)
+        self.assertEqual(spec['end'], 1.0)
+
+    def test_overrides_within_the_window(self):
+        spec = validate_pulid_params(weight=0.9, start=0.1,
+                                     end=0.9)
+        self.assertEqual(spec['weight'], 0.9)
+        self.assertEqual(spec['start'], 0.1)
+        self.assertEqual(spec['end'], 0.9)
+
+    def test_lora_stack_default_is_never_both_at_full(self):
+        spec = validate_pulid_params(lora_rides=True)
+        self.assertEqual(spec['weight'],
+                         studio_pulid.LORA_STACK_PULID_WEIGHT)
+        self.assertTrue(0.8 <= spec['weight'] <= 0.9)
+        self.assertTrue(0.7 <= studio_pulid.LORA_STACK_LORA_SCALE
+                        <= 0.85)
+
+    def test_explicit_weight_beats_the_stack_default(self):
+        spec = validate_pulid_params(weight=1.1, lora_rides=True)
+        self.assertEqual(spec['weight'], 1.1)
+
+    def test_weight_outside_the_job_window_refused(self):
+        for bad in (0.5, 0.79, 1.21, 2.0, -1.0):
+            with self.assertRaisesRegex(PulidError, 'weight'):
+                validate_pulid_params(weight=bad)
+
+    def test_window_must_be_a_real_window(self):
+        for start, end in ((0.5, 0.5), (0.9, 0.1), (-0.1, 1.0),
+                           (0.0, 1.5)):
+            with self.assertRaisesRegex(PulidError, 'window'):
+                validate_pulid_params(start=start, end=end)
+
+    def test_only_fidelity_is_job_facing(self):
+        for method in ('style', 'neutral', 'bogus'):
+            with self.assertRaisesRegex(PulidError, 'method'):
+                validate_pulid_params(method=method)
+
+
+# ------------------------------------------------------------------
+# Part A: the weights-file grammar
+
+class PulidStateDictTests(unittest.TestCase):
+    def test_split_strips_prefixes(self):
+        sd = {'image_proj.body.0.weight': shape(1024, 1280),
+              'ip_adapter.1.to_k_ip.weight': shape(1280, 2048),
+              'ip_adapter.1.to_v_ip.weight': shape(1280, 2048)}
+        parts = split_pulid_state_dict(sd)
+        self.assertIn('body.0.weight', parts['image_proj'])
+        self.assertIn('1.to_k_ip.weight', parts['ip_adapter'])
+
+    def test_unexpected_family_refused(self):
+        with self.assertRaisesRegex(PulidError,
+                                    'unexpected tensor family'):
+            split_pulid_state_dict(
+                {'text_encoder.x': shape(1),
+                 'image_proj.a': shape(1),
+                 'ip_adapter.1.to_k_ip.weight': shape(1, 1)})
+
+    def test_missing_family_refused(self):
+        with self.assertRaisesRegex(PulidError,
+                                    'missing a family'):
+            split_pulid_state_dict({'image_proj.a': shape(1)})
+
+    def test_layer_indices_require_pairs(self):
+        sd = {'1.to_k_ip.weight': shape(1280, 2048),
+              '1.to_v_ip.weight': shape(1280, 2048),
+              '3.to_k_ip.weight': shape(1280, 2048),
+              '3.to_v_ip.weight': shape(1280, 2048)}
+        self.assertEqual(ip_layer_indices(sd), [1, 3])
+        with self.assertRaisesRegex(PulidError, 'missing one'):
+            ip_layer_indices({'1.to_k_ip.weight': shape(1, 1)})
+
+    def test_bad_key_grammar_refused(self):
+        with self.assertRaisesRegex(PulidError, 'grammar'):
+            ip_layer_indices({'x.to_k_ip.weight': shape(1, 1)})
+
+
+class PulidPinnedRecordTests(unittest.TestCase):
+    def test_code_matches_the_pinned_record(self):
+        self.assertEqual(studio_pulid.pinned_problems(), [])
+
+
+# ------------------------------------------------------------------
+# Part C: catalog rows + installer wiring (plan over canned HF)
+
+PULID_META = {'sha': '810eab2a6746efb73ed7f2502bf46b1c453d5cf1',
+              'siblings': [
+                  {'rfilename':
+                   'ip-adapter_pulid_sdxl_fp16.safetensors',
+                   'lfs': {'size': 791372856,
+                           'sha256': 'b258a5cd2c0c7d35f4d3e59909d'
+                                     '7648498686afae4d0c74917e9c4'
+                                     '7d7704fbf5'}},
+                  {'rfilename': 'README.md', 'size': 31,
+                   'blobId': 'd' * 40}]}
+EVA_META = {'sha': '11afd202f2ae80869d6cef18b1ec775e79bd8d12',
+            'siblings': [
+                {'rfilename': 'EVA02_CLIP_L_336_psz14_s6B.pt',
+                 'lfs': {'size': 856461210,
+                         'sha256': '84c3a17a228c567a155259b2245'
+                                   'b0b59072bf7da510260a0a02ec5'
+                                   '4de6d50b05'}},
+                {'rfilename': 'EVA02_CLIP_L_psz14_224to336.pt',
+                 'lfs': {'size': 856905827,
+                         'sha256': '0' * 64}}]}
+
+
+class FakeHF:
+    def __init__(self, meta):
+        self.meta = meta
+
+    def open(self, url, timeout=30):
+        return io.BytesIO(json.dumps(self.meta).encode())
+
+
+class PulidCatalogTests(unittest.TestCase):
+    def test_rows_are_pinned_optional_components(self):
+        pulid = CATALOG['image-sdxl-pulid']
+        self.assertEqual(pulid['repo'], 'huchenlei/ipadapter_pulid')
+        self.assertEqual(pulid['revision'],
+                         '810eab2a6746efb73ed7f2502bf46b1c453d5cf1')
+        self.assertEqual(pulid['files'],
+                         ['ip-adapter_pulid_sdxl_fp16.safetensors'])
+        self.assertEqual(pulid['component'], 'pulid')
+        self.assertTrue(pulid['optional'])
+        self.assertEqual(pulid['gpu_mib'], 0)
+        eva = CATALOG['image-sdxl-pulid-eva-clip']
+        self.assertEqual(eva['repo'], 'QuanSun/EVA-CLIP')
+        self.assertEqual(eva['revision'],
+                         '11afd202f2ae80869d6cef18b1ec775e79bd8d12')
+        self.assertEqual(eva['files'],
+                         ['EVA02_CLIP_L_336_psz14_s6B.pt'])
+        self.assertEqual(eva['component'], 'pulid-eva-clip')
+        self.assertTrue(eva['optional'])
+        self.assertEqual(eva['eva_config']['width'], 1024)
+        self.assertEqual(eva['eva_config']['depth'], 24)
+
+    def test_checkpoint_rows_gain_the_components_additively(self):
+        row = registry_entry('image-sdxl-realvis')
+        self.assertEqual(row['components']['pulid'],
+                         'image-sdxl-pulid')
+        self.assertEqual(row['components']['pulid-eva-clip'],
+                         'image-sdxl-pulid-eva-clip')
+        # FaceID's mapping is untouched by the addition.
+        self.assertEqual(row['components']['ip-adapter-faceid'],
+                         'image-sdxl-ipadapter-faceid')
+
+    def test_plans_are_exactly_the_pinned_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Models(Path(tmp), opener=FakeHF(PULID_META))
+            plan = models.plan('image-sdxl-pulid')
+            self.assertEqual([f['file'] for f in plan['files']],
+                             ['ip-adapter_pulid_sdxl_fp16'
+                              '.safetensors'])
+            self.assertEqual(plan['bytes'], 791372856)
+            self.assertEqual(
+                plan['files'][0]['sha256'],
+                'b258a5cd2c0c7d35f4d3e59909d7648498686afae4d0c7'
+                '4917e9c47d7704fbf5')
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Models(Path(tmp), opener=FakeHF(EVA_META))
+            plan = models.plan('image-sdxl-pulid-eva-clip')
+            self.assertEqual([f['file'] for f in plan['files']],
+                             ['EVA02_CLIP_L_336_psz14_s6B.pt'])
+            self.assertEqual(plan['bytes'], 856461210)
+
+
+# ------------------------------------------------------------------
+# Part A: adapter route selection, exclusion, refusal, arming
+
+class FakeTensor:
+    """Shape/arithmetic-free stand-in for the K/V tensors the
+    fake PuLID model projects: records device moves."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def to(self, device=None, dtype=None):
+        return self
+
+
+class FakePulidModel:
+    layer_indices = [1, 3]
+
+    def __init__(self):
+        self.embeds_calls = []
+        self.padded_calls = []
+
+    def image_embeds(self, id_cond, vit_hidden):
+        self.embeds_calls.append((id_cond, vit_hidden))
+        return 'tokens-%d' % len(self.embeds_calls)
+
+    def padded(self, tokens, num_zero, torch):
+        self.padded_calls.append((tokens, num_zero))
+        return tokens
+
+    def project(self, tokens):
+        return {1: (FakeTensor('k1'), FakeTensor('v1')),
+                3: (FakeTensor('k3'), FakeTensor('v3'))}
+
+
+class FakeUnet:
+    def __init__(self):
+        self.attn_processors = {
+            'down_blocks.1.attentions.0.transformer_blocks.0'
+            '.attn1.processor': 'self-0',
+            'down_blocks.1.attentions.0.transformer_blocks.0'
+            '.attn2.processor': 'cross-0',
+            'down_blocks.1.attentions.0.transformer_blocks.1'
+            '.attn2.processor': 'cross-1'}
+        self.set_calls = []
+
+    def set_attn_processor(self, processors):
+        self.set_calls.append(dict(processors))
+        self.attn_processors = dict(processors)
+
+
+class FakePipe:
+    def __init__(self):
+        self.unet = FakeUnet()
+        self.kwargs = None
+        self.ip_scales = []
+
+    def set_ip_adapter_scale(self, scale):
+        self.ip_scales.append(scale)
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        callback = kwargs.get('callback_on_step_end')
+        if callback is not None:
+            result = callback(self, 0, None,
+                              {'latents': 'latent'})
+            assert result == {'latents': 'latent'}
+        return SimpleNamespace(images=['pulid-img'])
+
+
+def pulid_adapter(with_weights=True):
+    adapter = SdxlAdapter()
+    adapter.pipe = FakePipe()
+    adapter.loaded = 'image-sdxl-realvis'
+    adapter.built = ('plain', False, None)
+    if with_weights:
+        adapter._pulid_model = FakePulidModel()
+        adapter._eva_clip = object()
+    adapter._face_embedding = lambda reference: [0.1] * 512
+    adapter._pulid_eva_features = \
+        lambda reference: ([0.2] * 768, ['hidden'] * 5)
+    return adapter
+
+
+class PulidRouteTests(unittest.TestCase):
+    def test_pulid_job_arms_and_restores_processors(self):
+        import sys
+        fake_torch = SimpleNamespace(
+            tensor=lambda data, dtype=None: ('tensor', data),
+            zeros_like=lambda t: ('zeros', t),
+            float32='fp32', no_grad=lambda: mock.MagicMock(
+                __enter__=lambda s: None,
+                __exit__=lambda s, *a: None))
+        adapter = pulid_adapter()
+        with mock.patch.dict(sys.modules,
+                             {'torch': fake_torch}):
+            out = adapter.generate(
+                'a woman', reference_image='ref.png',
+                identity_route='pulid')
+        self.assertEqual(out, 'pulid-img')
+        # The ID tokens were computed from the house embedding
+        # (512) concatenated with the EVA pooled feature (768).
+        model = adapter._pulid_model
+        self.assertEqual(len(model.embeds_calls), 2)
+        id_cond = model.embeds_calls[0][0]
+        self.assertEqual(id_cond[0], 'tensor')
+        self.assertEqual(len(id_cond[1][0]), 1280)
+        self.assertEqual(model.padded_calls[0][1], 8)
+        # Processors: armed during the call (attn2 wrapped,
+        # attn1 untouched), restored after it.
+        armed = adapter.pipe.unet.set_calls[0]
+        names = [n for n in armed if n.endswith('attn2.processor')]
+        self.assertEqual(len(names), 2)
+        for name in names:
+            self.assertIsInstance(
+                armed[name], studio_pulid.PulidAttnProcessor)
+        self.assertEqual(
+            armed['down_blocks.1.attentions.0.transformer_blocks'
+                  '.0.attn1.processor'], 'self-0')
+        self.assertEqual(
+            adapter.pipe.unet.attn_processors[names[0]],
+            'cross-0')
+        # No FaceID surface was touched: no embeds kwarg, no
+        # ip scale call, and the spec is stamped for the record.
+        self.assertNotIn('ip_adapter_image_embeds',
+                         adapter.pipe.kwargs)
+        self.assertEqual(adapter.pipe.ip_scales, [])
+        self.assertEqual(adapter.pulid_used,
+                         {'method': 'fidelity', 'weight': 1.0,
+                          'start': 0.0, 'end': 1.0})
+
+    def test_pulid_window_and_weight_overrides(self):
+        import sys
+        fake_torch = SimpleNamespace(
+            tensor=lambda data, dtype=None: ('tensor', data),
+            zeros_like=lambda t: ('zeros', t),
+            float32='fp32', no_grad=lambda: mock.MagicMock(
+                __enter__=lambda s: None,
+                __exit__=lambda s, *a: None))
+        adapter = pulid_adapter()
+        with mock.patch.dict(sys.modules,
+                             {'torch': fake_torch}):
+            adapter.generate('a woman', reference_image='r.png',
+                             identity_route='pulid',
+                             pulid_weight=0.9, pulid_start=0.2,
+                             pulid_end=0.8)
+        self.assertEqual(adapter.pulid_used['weight'], 0.9)
+        self.assertEqual(adapter.pulid_used['start'], 0.2)
+        self.assertEqual(adapter.pulid_used['end'], 0.8)
+
+    def test_missing_weights_refuse_named_no_fallback(self):
+        adapter = pulid_adapter(with_weights=False)
+        with self.assertRaisesRegex(SwapError, 'image-sdxl-pulid'):
+            adapter.generate('a woman',
+                             reference_image='ref.png',
+                             identity_route='pulid')
+        # And the refusal is the whole story: no generation ran.
+        self.assertIsNone(adapter.pipe.kwargs)
+
+    def test_missing_eva_refuses_named(self):
+        adapter = pulid_adapter()
+        adapter._eva_clip = None
+        with self.assertRaisesRegex(SwapError,
+                                    'image-sdxl-pulid-eva-clip'):
+            adapter.generate('a woman',
+                             reference_image='ref.png',
+                             identity_route='pulid')
+
+    def test_pulid_without_reference_refused(self):
+        adapter = pulid_adapter()
+        with self.assertRaisesRegex(SwapError, 'no reference'):
+            adapter.generate('a scene', identity_route='pulid')
+
+    def test_cross_contamination_refused_both_ways(self):
+        adapter = pulid_adapter()
+        with self.assertRaisesRegex(SwapError,
+                                    'mutually exclusive'):
+            adapter.generate('a woman',
+                             reference_image='ref.png',
+                             identity_route='pulid',
+                             ip_adapter_scale=0.8)
+        with self.assertRaisesRegex(SwapError,
+                                    'mutually exclusive'):
+            adapter.generate('a woman',
+                             reference_image='ref.png',
+                             pulid_weight=0.9)
+        with self.assertRaisesRegex(SwapError,
+                                    'mutually exclusive'):
+            adapter.generate('a woman', pulid_end=0.5)
+
+    def test_unknown_route_refused(self):
+        adapter = pulid_adapter()
+        with self.assertRaisesRegex(SwapError,
+                                    'unknown identity_route'):
+            adapter.generate('a woman',
+                             reference_image='ref.png',
+                             identity_route='instantid')
+
+    def test_layer_count_mismatch_refuses_unarmed(self):
+        import sys
+        fake_torch = SimpleNamespace(
+            tensor=lambda data, dtype=None: ('tensor', data),
+            zeros_like=lambda t: ('zeros', t),
+            float32='fp32', no_grad=lambda: mock.MagicMock(
+                __enter__=lambda s: None,
+                __exit__=lambda s, *a: None))
+        adapter = pulid_adapter()
+        adapter.pipe.unet = FakeUnet()
+        adapter.pipe.unet.attn_processors = {
+            'only.attn2.processor': 'cross-only'}
+        with mock.patch.dict(sys.modules,
+                             {'torch': fake_torch}):
+            with self.assertRaisesRegex(SwapError, 'ip layers'):
+                adapter.generate('a woman',
+                                 reference_image='ref.png',
+                                 identity_route='pulid')
+        self.assertEqual(adapter.pipe.unet.set_calls, [])
+
+
+# ------------------------------------------------------------------
+# Part B: the detailer pass
+
+class DetailerTests(unittest.TestCase):
+    def setUp(self):
+        self.image = Image.new('RGB', (400, 400), (10, 20, 30))
+
+    def detector(self, boxes):
+        return lambda image: [{'bbox': b} for b in boxes]
+
+    def test_no_face_is_a_clean_noop(self):
+        calls = []
+        out, report = detailer.detail_faces(
+            self.image,
+            lambda *a: calls.append(a),
+            'prompt', detector=self.detector([]))
+        self.assertIs(out, self.image)
+        self.assertEqual(report['status'], 'no_face')
+        self.assertEqual(report['faces_found'], 0)
+        self.assertEqual(calls, [])
+
+    def test_single_face_redraw_contract(self):
+        calls = []
+
+        def redraw(crop, prompt, denoise, seed):
+            calls.append((crop.size, prompt, denoise, seed))
+            return Image.new('RGB', crop.size, (200, 0, 0))
+
+        out, report = detailer.detail_faces(
+            self.image, redraw,
+            detailer.detail_prompt(trigger='nyxieprime'),
+            detector=self.detector([(100, 100, 200, 220)]),
+            seed=42)
+        self.assertEqual(report['status'], 'detailed')
+        self.assertEqual(report['faces_detailed'], 1)
+        self.assertEqual(len(calls), 1)
+        crop_size, prompt, denoise, seed = calls[0]
+        # Default denoise is the study's 0.35; the trigger word
+        # rides VERBATIM at the head of the detailer prompt.
+        self.assertEqual(denoise, 0.35)
+        self.assertTrue(prompt.startswith('nyxieprime'))
+        self.assertIn('nyxieprime', prompt)
+        self.assertEqual(seed, 42)
+        # Crop = bbox + 35% margin (120 * 0.35 = 42) clamped.
+        self.assertEqual(crop_size, (100 + 84, 120 + 84))
+        self.assertEqual(out.size, (400, 400))
+        self.assertEqual(report['boxes'], [[58, 58, 242, 262]])
+
+    def test_trigger_verbatim_even_with_odd_casing(self):
+        text = detailer.detail_prompt(trigger='NyxiePrime_XL')
+        self.assertTrue(text.startswith('NyxiePrime_XL, '))
+
+    def test_multi_face_bounded_and_seeded_per_face(self):
+        calls = []
+
+        def redraw(crop, prompt, denoise, seed):
+            calls.append(seed)
+            return Image.new('RGB', crop.size, (0, 200, 0))
+
+        boxes = [(i * 60, 0, i * 60 + 40, 40) for i in range(6)]
+        out, report = detailer.detail_faces(
+            self.image, redraw, 'p',
+            detector=self.detector(boxes), seed=7)
+        self.assertEqual(report['faces_found'], 6)
+        self.assertEqual(report['faces_detailed'],
+                         detailer.MAX_FACES)
+        self.assertEqual(calls, [7, 8, 9, 10])
+
+    def test_redraw_size_is_normalized_to_the_crop(self):
+        def redraw(crop, prompt, denoise, seed):
+            return Image.new('RGB', (32, 32), (0, 0, 200))
+
+        out, report = detailer.detail_faces(
+            self.image, redraw, 'p',
+            detector=self.detector([(50, 50, 150, 150)]))
+        self.assertEqual(report['status'], 'detailed')
+        self.assertEqual(out.size, (400, 400))
+        # The crop's heart took the redraw's color (feather mask
+        # is full-strength away from the edges).
+        self.assertEqual(out.getpixel((100, 100)), (0, 0, 200))
+
+    def test_adapter_detail_faces_stamps_the_report(self):
+        adapter = SdxlAdapter()
+        redraws = []
+
+        def fake_redraw(crop, prompt, denoise, seed, steps):
+            redraws.append((prompt, denoise))
+            return Image.new('RGB', crop.size, (1, 2, 3))
+        adapter._detail_redraw = fake_redraw
+        with mock.patch.object(
+                detailer, 'house_detector',
+                lambda: (lambda image: [
+                    {'bbox': (10, 10, 60, 60)}])):
+            out, report = adapter.detail_faces(
+                Image.new('RGB', (200, 200)), trigger='vexia',
+                denoise=0.4)
+        self.assertEqual(report['status'], 'detailed')
+        self.assertEqual(redraws[0][1], 0.4)
+        self.assertIn('vexia', redraws[0][0])
+        self.assertIs(adapter.face_detail_report, report)
+
+
+# ------------------------------------------------------------------
+# Real-stack constructions: skip in the bare posture, run at
+# the deploy canary (the load-bearing proof for Part A).
+
+def _stack_absent():
+    try:
+        import torch  # noqa: F401
+        import diffusers  # noqa: F401
+        return False
+    except Exception:
+        return True
+
+
+@unittest.skipIf(_stack_absent(),
+                 'torch/diffusers absent (bare CI posture); '
+                 'runs at the deploy canary')
+class PulidRealStackTests(unittest.TestCase):
+    def test_id_encoder_builds_from_synthetic_weights(self):
+        import torch
+        # num_token=4 geometry, derived (not assumed) by the
+        # builder from the body shapes.
+        sd = {}
+        sd['body.0.weight'] = torch.zeros(1024, 1280)
+        sd['body.0.bias'] = torch.zeros(1024)
+        sd['body.1.weight'] = torch.ones(1024)
+        sd['body.1.bias'] = torch.zeros(1024)
+        sd['body.3.weight'] = torch.zeros(1024, 1024)
+        sd['body.3.bias'] = torch.zeros(1024)
+        sd['body.4.weight'] = torch.ones(1024)
+        sd['body.4.bias'] = torch.zeros(1024)
+        sd['body.6.weight'] = torch.zeros(2048 * 4, 1024)
+        sd['body.6.bias'] = torch.zeros(2048 * 4)
+        for i in range(5):
+            for kind in ('mapping_', 'mapping_patch_'):
+                p = '%s%d.' % (kind, i)
+                sd[p + '0.weight'] = torch.zeros(1024, 1024)
+                sd[p + '0.bias'] = torch.zeros(1024)
+                sd[p + '1.weight'] = torch.ones(1024)
+                sd[p + '1.bias'] = torch.zeros(1024)
+                sd[p + '3.weight'] = torch.zeros(1024, 1024)
+                sd[p + '3.bias'] = torch.zeros(1024)
+                sd[p + '4.weight'] = torch.ones(1024)
+                sd[p + '4.bias'] = torch.zeros(1024)
+                sd[p + '6.weight'] = torch.zeros(2048, 1024)
+                sd[p + '6.bias'] = torch.zeros(2048)
+        encoder = studio_pulid.build_id_encoder(sd, torch)
+        out = encoder(torch.zeros(1, 1280),
+                      [torch.zeros(1, 577, 1024)] * 5)
+        self.assertEqual(tuple(out.shape), (1, 9, 2048))
+
+    def test_to_kv_and_attention_addition(self):
+        import torch
+        ip = {'1.to_k_ip.weight': torch.randn(1280, 2048),
+              '1.to_v_ip.weight': torch.randn(1280, 2048)}
+        kv = studio_pulid.build_to_kv(ip, torch)
+        tokens = torch.randn(1, 13, 2048)
+        k = kv['1_to_k_ip'](tokens)
+        self.assertEqual(tuple(k.shape), (1, 13, 1280))
+        q = torch.randn(1, 8, 16, 160)
+        out = torch.randn(1, 16, 1280)
+        add = studio_pulid.pulid_attention_addition(
+            q, k, k, out, 1.0, 'ortho_v2', torch)
+        self.assertEqual(tuple(add.shape), (1, 16, 1280))
+
+    def test_eva_tower_builds_from_synthetic_checkpoint(self):
+        import torch
+        width, depth = 1024, 24
+        sd = {'visual.patch_embed.proj.weight':
+              torch.zeros(width, 3, 14, 14),
+              'visual.patch_embed.proj.bias': torch.zeros(width),
+              'visual.cls_token': torch.zeros(1, 1, width),
+              'visual.norm.weight': torch.ones(width),
+              'visual.norm.bias': torch.zeros(width),
+              'visual.proj': torch.zeros(768, width)}
+        for i in range(depth):
+            p = 'visual.blocks.%d.' % i
+            sd[p + 'norm1.weight'] = torch.ones(width)
+            sd[p + 'norm1.bias'] = torch.zeros(width)
+            sd[p + 'attn.qkv.weight'] = torch.zeros(width * 3,
+                                                    width)
+            sd[p + 'attn.qkv.bias'] = torch.zeros(width * 3)
+            sd[p + 'attn.proj.weight'] = torch.zeros(width, width)
+            sd[p + 'attn.proj.bias'] = torch.zeros(width)
+            sd[p + 'ls1'] = torch.ones(width)
+            sd[p + 'ls2'] = torch.ones(width)
+            sd[p + 'norm2.weight'] = torch.ones(width)
+            sd[p + 'norm2.bias'] = torch.zeros(width)
+            sd[p + 'mlp.w1.weight'] = torch.zeros(2730, width)
+            sd[p + 'mlp.w1.bias'] = torch.zeros(2730)
+            sd[p + 'mlp.w2.weight'] = torch.zeros(width, 2730)
+            sd[p + 'mlp.w2.bias'] = torch.zeros(width)
+            sd[p + 'mlp.w3.weight'] = torch.zeros(2730, width)
+            sd[p + 'mlp.w3.bias'] = torch.zeros(2730)
+        tower, report = studio_pulid.build_eva_vision(sd, torch)
+        self.assertEqual(report['mlp'], 'swiglu')
+        pooled, hidden = tower(torch.zeros(1, 3, 336, 336))
+        self.assertEqual(tuple(pooled.shape), (1, 768))
+        self.assertEqual(len(hidden), 5)
+        self.assertEqual(tuple(hidden[0].shape), (1, 577, 1024))
+
+
+if __name__ == '__main__':
+    unittest.main()

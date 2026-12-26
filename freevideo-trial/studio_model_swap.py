@@ -270,6 +270,52 @@ FACEID_PROJECTION_PLUS = 'plus (deluxe clip wired)'
 FACEID_PROJECTION_NONE = 'none (no reference)'
 
 # ------------------------------------------------------------------
+# PuLID identity (PR #91): the second SDXL identity route, added
+# BESIDE FaceID under Eli's side-by-side law -- nothing above is
+# modified in behavior, and a job selects exactly one route
+# (settings.identity_route: 'faceid', the historical default when
+# a reference rides, or 'pulid').
+#
+# Why PuLID is wired so differently from FaceID: FaceID's attach
+# (load_ip_adapter) flips the UNet's config to require image
+# embeds on every call, so it is BUILD state (PR #70). PuLID
+# flips nothing -- it adds a per-layer cross-attention
+# contribution through attention processors -- so it is CALL
+# state: generate() arms the resident pipe's attn2 processors
+# for one call and restores them in a finally, exactly the
+# reference port's model-patch shape (cubiq/PuLID_ComfyUI).
+# Mutual exclusion is structural, not a courtesy: a pulid build
+# is keyed faceid=False (the UNet never flips, no FaceID embeds
+# exist), a faceid job never arms a processor, and each route
+# REFUSES the other route's parameters by name (ip_adapter_scale
+# on a pulid job; pulid_weight/start/end on a faceid job) -- a
+# parameter with nothing to weight is a stated failure, the
+# lora_scale precedent from PR #77.
+#
+# Residency (the 8GB story, studio_pulid's docstring carries the
+# full account): the PuLID encoders are CPU-resident and
+# short-lived per job -- InsightFace through the SAME buffalo_l
+# plumbing _face_embedding already runs (the brief's explicit
+# directive; PuLID was trained on antelopev2, and the fixture
+# records that substitution as a canary question, not a secret),
+# the EVA tower + IDEncoder + To_KV on CPU computing the job's
+# per-layer K/V once; only those K/V tensors ride the card
+# during sampling. The components are OPTIONAL catalog rows
+# (the deluxe-CLIP precedent): a job that selects PuLID without
+# them installed gets the house-standard refusal at job time --
+# named, never a crash, never a silent fallback to FaceID.
+
+PULID_COMPONENT = 'pulid'
+PULID_EVA_COMPONENT = 'pulid-eva-clip'
+
+# The identity path a job took, named on the record by the
+# adapter (finish_sdxl_image copies adapter.pulid_used onto the
+# row, the faceid_projection precedent): None on a non-PuLID
+# job; on a PuLID job the full effective spec {method, weight,
+# start, end} AFTER defaults and the LoRA-stack guidance, so
+# the record states what ran, not what was asked.
+
+# ------------------------------------------------------------------
 # Trained-LoRA loading (PR #77)
 #
 # A job may name a TRAINING-CATALOG LoRA (settings.lora, an id in
@@ -690,6 +736,18 @@ class SdxlAdapter:
         # embeddings -- a battery on one anchor encodes once.
         self._deluxe_available = False
         self._clip_tokens_cache = {}
+        # PuLID state (PR #91): the loaded weights module and the
+        # EVA tower are built lazily on first PuLID job and held
+        # CPU-side until unload; per-reference EVA features are
+        # cached like the FaceID embeddings (a battery on one
+        # anchor encodes once). pulid_used is the per-job record
+        # stamp (see the PR #91 section above); face_detail_report
+        # is the detailer pass's stamp, same precedent.
+        self._pulid_model = None
+        self._eva_clip = None
+        self._pulid_feature_cache = {}
+        self.pulid_used = None
+        self.face_detail_report = None
         # Call-time clip_embeds alignment hooks (PR #69): one
         # forward pre-hook per wired Plus layer, handles kept
         # here so re-wire / plain swap / pipe rebuild / unload
@@ -728,11 +786,19 @@ class SdxlAdapter:
         clip_path = components.get(FACEID_CLIP_COMPONENT)
         if not (clip_path and Path(clip_path).exists()):
             clip_path = None
+        pulid_path = components.get(PULID_COMPONENT)
+        if not (pulid_path and Path(pulid_path).exists()):
+            pulid_path = None
+        eva_path = components.get(PULID_EVA_COMPONENT)
+        if not (eva_path and Path(eva_path).exists()):
+            eva_path = None
         self._load_ctx = {'checkpoint': checkpoint,
                           'loader': entry.get('loader') or {},
                           'controlnet_path': cn_path,
                           'ip_path': ip_path,
-                          'clip_path': clip_path}
+                          'clip_path': clip_path,
+                          'pulid_path': pulid_path,
+                          'eva_path': eva_path}
         self._controlnet_installed = cn_path is not None
         # Initial build preserves the historical load behavior
         # (the ControlNet variant when the component is installed,
@@ -1471,6 +1537,270 @@ class SdxlAdapter:
                 except OSError:
                     pass
 
+    # --------------------------------------------------------------
+    # PuLID (PR #91): installed-state, lazy CPU encoders, per-job
+    # arming, and the face-detailer post-pass. The mechanism lives
+    # in studio_pulid / studio_face_detailer; what lives here is
+    # the adapter's side of the contracts.
+
+    def _pulid_installed(self):
+        """Whether the PuLID weights component is installed for
+        the resident checkpoint. Direct-injected pipes (no load
+        context) answer from the built state they were handed."""
+        if self._load_ctx is not None:
+            return bool(self._load_ctx.get('pulid_path'))
+        return self._pulid_model is not None
+
+    def _pulid_eva_installed(self):
+        if self._load_ctx is not None:
+            return bool(self._load_ctx.get('eva_path'))
+        return self._eva_clip is not None
+
+    def _get_pulid_model(self):
+        if self._pulid_model is None:
+            path = (self._load_ctx or {}).get('pulid_path')
+            if not path:
+                raise SwapError(
+                    'PuLID weights are not installed for this '
+                    "checkpoint (catalog 'image-sdxl-pulid')")
+            import torch
+            import studio_pulid
+            try:
+                self._pulid_model = studio_pulid.load_pulid_model(
+                    path, torch)
+            except studio_pulid.PulidError as exc:
+                raise SwapError(str(exc))
+        return self._pulid_model
+
+    def _get_eva_clip(self):
+        if self._eva_clip is None:
+            path = (self._load_ctx or {}).get('eva_path')
+            if not path:
+                raise SwapError(
+                    'the PuLID EVA-CLIP encoder is not installed '
+                    "for this checkpoint (catalog "
+                    "'image-sdxl-pulid-eva-clip')")
+            import torch
+            import studio_pulid
+            try:
+                self._eva_clip, self._eva_report = \
+                    studio_pulid.load_eva_vision(path, torch)
+            except studio_pulid.PulidError as exc:
+                raise SwapError(str(exc))
+        return self._eva_clip
+
+    def _aligned_face_crop(self, image_path):
+        """The largest face's 512px landmark-aligned crop (PIL
+        RGB), or None when no face is detected. Uses the SAME
+        auditor-root buffalo_l FaceAnalysis the FaceID embedding
+        path builds (cached on self._face_app); alignment is
+        InsightFace's own norm_crop2 -- see studio_pulid's
+        docstring for the stated facexlib deviation."""
+        root = auditor_root()
+        pack = root / 'models' / 'buffalo_l'
+        if not pack.is_dir():
+            raise RuntimeError(
+                'buffalo_l pack not installed under the auditor '
+                'root: %s' % pack)
+        import cv2
+        import insightface
+        if self._face_app is None:
+            self._face_app = insightface.app.FaceAnalysis(
+                name='buffalo_l', root=str(root),
+                providers=['CPUExecutionProvider'])
+            self._face_app.prepare(ctx_id=-1, det_size=(640, 640))
+        image = cv2.imread(str(image_path))
+        if image is None:
+            raise RuntimeError('reference image unreadable: %s'
+                               % image_path)
+        faces = self._face_app.get(image)
+        if not faces:
+            return None
+        face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0])
+                   * (f.bbox[3] - f.bbox[1]))
+        from PIL import Image
+        try:
+            from insightface.utils import face_align
+            crop = face_align.norm_crop2(
+                image, landmark=face.kps, image_size=512)
+        except Exception:
+            x1, y1, x2, y2 = (int(v) for v in face.bbox)
+            margin = int(0.35 * max(x2 - x1, y2 - y1))
+            crop = image[max(0, y1 - margin):y2 + margin,
+                         max(0, x1 - margin):x2 + margin]
+        return Image.fromarray(
+            cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+
+    def _pulid_eva_features(self, reference):
+        """The reference's EVA-CLIP features: (pooled, hidden) --
+        pooled a 768-float list, L2-normalized (the reference
+        port normalizes id_cond_vit before the concat), hidden
+        the tower's 5 intermediate states, CPU tensors. Cached
+        per reference like the FaceID embeddings."""
+        key, image_path, is_temp = self._reference_file(reference)
+        try:
+            if key in self._pulid_feature_cache:
+                return self._pulid_feature_cache[key]
+            crop = self._aligned_face_crop(image_path)
+            if crop is None:
+                raise SwapError(
+                    'no face found in the reference image; '
+                    'PuLID identity cannot be computed (a '
+                    'reference with no detectable face is a '
+                    'stated failure, never a silent identity-'
+                    'less generation)')
+            import numpy as np
+            import torch
+            import studio_pulid
+            tower = self._get_eva_clip()
+            from PIL import Image as _Image
+            resized = crop.resize(
+                (studio_pulid.EVA_IMAGE_SIZE,
+                 studio_pulid.EVA_IMAGE_SIZE), _Image.BICUBIC)
+            array = np.asarray(resized).astype('float32') / 255.0
+            tensor = torch.from_numpy(array).permute(
+                2, 0, 1).unsqueeze(0)
+            mean = torch.tensor(studio_pulid.EVA_MEAN).view(
+                1, 3, 1, 1)
+            std = torch.tensor(studio_pulid.EVA_STD).view(
+                1, 3, 1, 1)
+            tensor = (tensor - mean) / std
+            with torch.no_grad():
+                pooled, hidden = tower(tensor)
+            pooled = pooled / pooled.norm(dim=-1, keepdim=True)
+            result = ([float(v) for v in pooled[0]], hidden)
+            self._pulid_feature_cache[key] = result
+            return result
+        finally:
+            if is_temp:
+                try:
+                    image_path.unlink()
+                except OSError:
+                    pass
+
+    def _arm_pulid(self, reference_image, spec, steps):
+        """Compute one PuLID job's ID tokens + per-layer K/V on
+        CPU, move the K/V to the pipeline's device, and install
+        the wrapping processors on the resident UNet. Returns
+        (restore, state): restore() removes the processors and
+        disarms the state, and generate() calls it in a finally
+        -- a PuLID job leaves the pipe exactly as it found it."""
+        import torch
+        import studio_pulid
+        model = self._get_pulid_model()
+        arcface = self._face_embedding(reference_image)
+        pooled, hidden = self._pulid_eva_features(reference_image)
+        id_cond = torch.tensor([list(arcface) + list(pooled)],
+                               dtype=torch.float32)
+        with torch.no_grad():
+            cond = model.image_embeds(id_cond, hidden)
+            uncond = model.image_embeds(
+                torch.zeros_like(id_cond),
+                [torch.zeros_like(h) for h in hidden])
+        cond = model.padded(cond, spec['num_zero'], torch)
+        uncond = model.padded(uncond, spec['num_zero'], torch)
+        kv_cond = model.project(cond)
+        kv_uncond = model.project(uncond)
+        device = getattr(self.pipe, 'device', None)
+        dtype = getattr(self.pipe, 'dtype', None)
+        if device is not None:
+            def move(pair):
+                k, v = pair
+                if dtype is not None:
+                    return (k.to(device=device, dtype=dtype),
+                            v.to(device=device, dtype=dtype))
+                return (k.to(device=device), v.to(device=device))
+            kv_cond = {i: move(p) for i, p in kv_cond.items()}
+            kv_uncond = {i: move(p)
+                         for i, p in kv_uncond.items()}
+        processors = self.pipe.unet.attn_processors
+        names = [name for name in processors
+                 if name.endswith('attn2.processor')]
+        indices = list(model.layer_indices)
+        if len(names) != len(indices):
+            raise SwapError(
+                'PuLID weights carry %d ip layers but the '
+                'resident UNet exposes %d cross-attention '
+                'modules; the layer-enumeration contract in '
+                'pulid_pinned_api.json does not hold for this '
+                'build, so no processor was armed'
+                % (len(indices), len(names)))
+        state = studio_pulid.PulidApplyState(spec, kv_cond,
+                                             kv_uncond)
+        armed = dict(processors)
+        for name, index in zip(names, indices):
+            armed[name] = studio_pulid.PulidAttnProcessor(
+                processors[name], state, index, torch)
+        self.pipe.unet.set_attn_processor(armed)
+
+        def restore():
+            state.enabled = False
+            try:
+                self.pipe.unet.set_attn_processor(processors)
+            except Exception:
+                pass
+        return restore, state
+
+    # --------------------------------------------------------------
+    # Face detailer (PR #91): the post-pass studio.finish_sdxl_
+    # image invokes when a job asks for it. The pass itself is
+    # studio_face_detailer (PIL core, house detector); the redraw
+    # is the resident SDXL route's img2img form.
+
+    def detail_faces(self, image, trigger=None, prompt=None,
+                     denoise=None, seed=None, steps=None):
+        """Redraw each detected face of a finished generation
+        through the resident route at low denoise and blend it
+        back. Returns (image, report) and stamps the report on
+        self.face_detail_report for the job record. A no-face
+        image comes back untouched with status 'no_face'."""
+        import studio_face_detailer as detailer
+        if denoise is None:
+            denoise = detailer.DEFAULT_DENOISE
+        text = detailer.detail_prompt(trigger=trigger,
+                                      prompt=prompt)
+
+        def redraw(crop, prompt_, denoise_, seed_):
+            return self._detail_redraw(crop, prompt_, denoise_,
+                                       seed_, steps)
+        out, report = detailer.detail_faces(
+            image, redraw, text, denoise=float(denoise),
+            seed=seed)
+        report = dict(report, prompt=text)
+        self.face_detail_report = report
+        return out, report
+
+    def _detail_redraw(self, crop, prompt, denoise, seed, steps):
+        """One crop redrawn as img2img through the resident
+        pipeline's OWN components (the documented diffusers
+        component-sharing construction): the same checkpoint,
+        the same LoRA/build state the job generated under --
+        'the same SDXL route' in the brief's words. strength
+        IS the img2img denoise."""
+        if self.pipe is None:
+            raise SwapError('face detailer called with no '
+                            'resident pipeline')
+        try:
+            from diffusers import StableDiffusionXLImg2ImgPipeline
+        except Exception as exc:
+            raise SwapError('SDXL stack unavailable '
+                            '(diffusers): %s' % exc)
+        components = dict(self.pipe.components)
+        # A ControlNet build's components carry the pose net;
+        # the img2img class does not consume it.
+        components.pop('controlnet', None)
+        pipe = StableDiffusionXLImg2ImgPipeline(**components)
+        kwargs = dict(prompt=prompt, negative_prompt='',
+                      image=crop, strength=float(denoise),
+                      num_inference_steps=int(steps) if steps
+                      else 20,
+                      guidance_scale=5.0)
+        if seed is not None:
+            import torch
+            kwargs['generator'] = torch.Generator(
+                device='cpu').manual_seed(int(seed))
+        return pipe(**kwargs).images[0]
+
     def unload(self, model_id):
         self._clear_deluxe_hooks()
         self.pipe = None
@@ -1478,6 +1808,11 @@ class SdxlAdapter:
         self._build_faceid = False
         self._build_lora = None
         self.lora_used = None
+        self._pulid_model = None
+        self._eva_clip = None
+        self._pulid_feature_cache = {}
+        self.pulid_used = None
+        self.face_detail_report = None
         self._load_ctx = None
         self._controlnet_installed = False
         self._face_app = None
@@ -1506,7 +1841,9 @@ class SdxlAdapter:
                  reference_image=None, pose_image=None, steps=25,
                  seed=None, width=1024, height=1024,
                  ip_adapter_scale=None, lora_id=None, lora_path=None,
-                 lora_sha256=None, lora_scale=None):
+                 lora_sha256=None, lora_scale=None,
+                 identity_route=None, pulid_weight=None,
+                 pulid_start=None, pulid_end=None):
         """One SDXL generation through the resident pipeline.
 
         reference_image -> IP-Adapter FaceID identity (the adapter
@@ -1539,6 +1876,19 @@ class SdxlAdapter:
         payload made up. The LoRA is build state (see
         _ensure_variant), and the pair actually in force is
         recorded on self.lora_used for the job record.
+
+        identity_route is the job's identity selection (PR #91,
+        settings.identity_route): 'faceid' or 'pulid'; None keeps
+        the historical default (FaceID when a reference rides, no
+        identity route without one). The routes are mutually
+        exclusive per job, structurally and parametrically: a
+        pulid job builds faceid=False, and each route refuses
+        the other's parameters by name. pulid_weight/pulid_start/
+        pulid_end are the PuLID knobs (studio_pulid.validate_
+        pulid_params owns their defaults and ranges, including
+        the combined-strength guidance when a LoRA rides: PuLID
+        0.85 and LoRA 0.8 by default, never both at full). The
+        effective spec is recorded on self.pulid_used.
         """
         if not self.ready(self.loaded):
             raise SwapError('SDXL generate called with no resident '
@@ -1575,6 +1925,71 @@ class SdxlAdapter:
                 'lora_scale was supplied without a LoRA; a scale '
                 'with nothing to weight is a stated failure, not '
                 'a silent no-op')
+        # Identity route selection (PR #91): resolved BEFORE the
+        # build, because the route is a build input (a pulid job
+        # builds faceid=False) and a parameter input (each route
+        # refuses the other's knobs). See the PR #91 section.
+        route = identity_route
+        if route is None:
+            route = 'faceid' if reference_image is not None \
+                else None
+        elif route not in ('faceid', 'pulid'):
+            raise SwapError(
+                "unknown identity_route %r (a job selects "
+                "'faceid' or 'pulid'; omitting it keeps the "
+                'historical FaceID default)' % (identity_route,))
+        pulid_spec = None
+        self.pulid_used = None
+        if route == 'pulid':
+            if reference_image is None:
+                raise SwapError(
+                    'PuLID identity was selected but the job '
+                    'supplies no reference image; PuLID identity '
+                    'cannot be computed (a stated failure, never '
+                    'a silent identity-less generation)')
+            if ip_adapter_scale is not None:
+                raise SwapError(
+                    'ip_adapter_scale was supplied on a PuLID '
+                    'job; that knob belongs to the FaceID route '
+                    'and has nothing to weight here -- the '
+                    'routes are mutually exclusive per job')
+            if not self._pulid_installed():
+                raise SwapError(
+                    'PuLID identity was selected but the PuLID '
+                    'weights are not installed for this '
+                    "checkpoint (catalog 'image-sdxl-pulid') -- "
+                    'install them in Settings → Models; a PuLID '
+                    'job never falls back to FaceID')
+            if not self._pulid_eva_installed():
+                raise SwapError(
+                    'PuLID identity was selected but the '
+                    'EVA-CLIP encoder is not installed for this '
+                    "checkpoint (catalog "
+                    "'image-sdxl-pulid-eva-clip') -- install it "
+                    'in Settings → Models')
+            import studio_pulid
+            try:
+                pulid_spec = studio_pulid.validate_pulid_params(
+                    pulid_weight, pulid_start, pulid_end,
+                    lora_rides=lora is not None)
+            except studio_pulid.PulidError as exc:
+                raise SwapError(str(exc))
+            if lora is not None and lora_scale is None:
+                # Combined-strength guidance (study 4.4/4.8):
+                # an explicitly scaled LoRA is the job's own
+                # choice; an unscaled one takes the stack scale
+                # so the pair never runs both at full by default.
+                lora = dict(lora, scale=studio_pulid.
+                            LORA_STACK_LORA_SCALE)
+        elif pulid_weight is not None or pulid_start is not None \
+                or pulid_end is not None:
+            raise SwapError(
+                'PuLID parameters (pulid_weight/pulid_start/'
+                'pulid_end) were supplied on a %s job; they '
+                'belong to the PuLID route and have nothing to '
+                'weight here -- the routes are mutually '
+                'exclusive per job'
+                % (route or 'reference-less'))
         # The build is a per-job contract, on both dimensions.
         # Pipeline class: the ControlNet class REQUIRES a
         # conditioning `image` on every call (check_inputs in
@@ -1596,7 +2011,8 @@ class SdxlAdapter:
                             'checkpoint')
         self._ensure_variant(
             'controlnet' if pose_image is not None else 'plain',
-            faceid=reference_image is not None
+            faceid=route == 'faceid'
+            and reference_image is not None
             and self._faceid_installed(),
             lora=lora)
         # The build in force IS the LoRA usage: stamp it for the
@@ -1618,7 +2034,7 @@ class SdxlAdapter:
                       height=height)
         if self.clip_skip:
             kwargs['clip_skip'] = int(self.clip_skip)
-        if reference_image is not None:
+        if reference_image is not None and route == 'faceid':
             if not self.ip_loaded:
                 raise SwapError('reference image supplied but the '
                                 'IP-Adapter FaceID weights are not '
@@ -1656,6 +2072,32 @@ class SdxlAdapter:
             import torch
             kwargs['generator'] = torch.Generator(
                 device='cpu').manual_seed(int(seed))
+        if pulid_spec is not None:
+            # PuLID is call state (PR #91): arm the processors,
+            # advance the window state from the pipeline's own
+            # step callback, and restore the pipe in a finally --
+            # a failed PuLID job leaves no processor armed for
+            # the next job on this resident build.
+            restore, state = self._arm_pulid(
+                reference_image, pulid_spec, steps)
+            self.pulid_used = {
+                'method': pulid_spec['method'],
+                'weight': pulid_spec['weight'],
+                'start': pulid_spec['start'],
+                'end': pulid_spec['end']}
+
+            def _pulid_step(pipe, step_index, timestep,
+                            callback_kwargs, _state=state,
+                            _steps=steps):
+                _state.advance(step_index, _steps)
+                return callback_kwargs
+            kwargs['callback_on_step_end'] = _pulid_step
+            kwargs['callback_on_step_end_tensor_inputs'] = \
+                ['latents']
+            try:
+                return self.pipe(**kwargs).images[0]
+            finally:
+                restore()
         return self.pipe(**kwargs).images[0]
 
 
