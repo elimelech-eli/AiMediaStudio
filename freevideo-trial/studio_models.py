@@ -227,7 +227,24 @@ CATALOG={
  # allocation) into every Wan job record, success and failure
  # alike, so the acceptance job's report is a filed number,
  # not an impression.
- 'video-wan22-ti2v-5b':dict(engine='video-wan',name='Wan 2.2 TI2V · 5B · official bf16 (fp8 storage-only)',repo='Wan-AI/Wan2.2-TI2V-5B-Diffusers',revision='b8fff7315c768468a5333511427288870b2e9635',files=['model_index.json','scheduler/scheduler_config.json','text_encoder/config.json','text_encoder/model-00001-of-00003.safetensors','text_encoder/model-00002-of-00003.safetensors','text_encoder/model-00003-of-00003.safetensors','text_encoder/model.safetensors.index.json','tokenizer/special_tokens_map.json','tokenizer/spiece.model','tokenizer/tokenizer.json','tokenizer/tokenizer_config.json','transformer/config.json','transformer/diffusion_pytorch_model-00001-of-00005.safetensors','transformer/diffusion_pytorch_model-00002-of-00005.safetensors','transformer/diffusion_pytorch_model-00003-of-00005.safetensors','transformer/diffusion_pytorch_model-00004-of-00005.safetensors','transformer/diffusion_pytorch_model-00005-of-00005.safetensors','transformer/diffusion_pytorch_model.safetensors.index.json','vae/config.json','vae/diffusion_pytorch_model.safetensors'],license='Apache 2.0',gpu_mib=6800,kind='video',adapter='wan-diffusers',precision='bf16+fp8-e4m3-storage',loader={'offload':'sequential-cpu-offload','text_encoders':'cpu','transformer_dtype':'fp8-e4m3','vae_tiling':True,'vae_slicing':True},component='checkpoint',prompt_styles=['natural']),
+ # safety_mib 512 (Eli's ruling through the loop, 2026-12-27):
+ # the residency-wide 1024 margin makes this row's swap gate
+ # 7824 MiB -- all but 368 MiB of the card, which a live
+ # Windows desktop (400-550 MiB of shell and idle backend)
+ # cannot reliably give: the 2026-12-26/27 refire attempts
+ # read 7574 / 7785 / 7646 MiB free and all failed, one by
+ # 39 MiB, while the model's true footprint is the 6800 below
+ # and a completed generation already ran inside it (attempt
+ # 7, 2026-12-26). At 512 the gate is 7312 and every one of
+ # those readings passes with headroom. The 512 is not zero:
+ # gpu_mib is an admission estimate, not a measurement, and
+ # the margin still guards the probe-to-load gap (an
+ # nvidia-smi read is stale the moment it lands),
+ # fragmentation, and desktop jitter. Only this row declares
+ # it; every other row keeps the global margin, side by side
+ # -- the SDXL rows (7524 with it) pass in practice and stay
+ # untouched.
+ 'video-wan22-ti2v-5b':dict(engine='video-wan',name='Wan 2.2 TI2V · 5B · official bf16 (fp8 storage-only)',repo='Wan-AI/Wan2.2-TI2V-5B-Diffusers',revision='b8fff7315c768468a5333511427288870b2e9635',files=['model_index.json','scheduler/scheduler_config.json','text_encoder/config.json','text_encoder/model-00001-of-00003.safetensors','text_encoder/model-00002-of-00003.safetensors','text_encoder/model-00003-of-00003.safetensors','text_encoder/model.safetensors.index.json','tokenizer/special_tokens_map.json','tokenizer/spiece.model','tokenizer/tokenizer.json','tokenizer/tokenizer_config.json','transformer/config.json','transformer/diffusion_pytorch_model-00001-of-00005.safetensors','transformer/diffusion_pytorch_model-00002-of-00005.safetensors','transformer/diffusion_pytorch_model-00003-of-00005.safetensors','transformer/diffusion_pytorch_model-00004-of-00005.safetensors','transformer/diffusion_pytorch_model-00005-of-00005.safetensors','transformer/diffusion_pytorch_model.safetensors.index.json','vae/config.json','vae/diffusion_pytorch_model.safetensors'],license='Apache 2.0',gpu_mib=6800,safety_mib=512,kind='video',adapter='wan-diffusers',precision='bf16+fp8-e4m3-storage',loader={'offload':'sequential-cpu-offload','text_encoders':'cpu','transformer_dtype':'fp8-e4m3','vae_tiling':True,'vae_slicing':True},component='checkpoint',prompt_styles=['natural']),
  # --- Auditor semantic stage VLM (Pluggable Models PR 3) ---
  # A small quantized VLM that answers the per-character audit
  # checklist (studio_audit_semantic) as the PC auditor's semantic
@@ -286,7 +303,7 @@ def registry_entry(id,entry=None):
  for cid,centry in CATALOG.items():
   if centry.get('engine')==entry.get('engine') and centry.get('component') and centry.get('component')!='checkpoint':
    components[centry['component']]=cid
- return dict(id=id,kind=entry.get('kind') or ENGINE_KIND.get(entry['engine'],'writing'),engine=entry['engine'],adapter=entry.get('adapter') or entry['engine'],role=entry.get('role'),paths=paths,components=components,vram_mib=entry.get('vram_mib',entry.get('gpu_mib')),gpu_mib=entry.get('gpu_mib'),precision=_precision(entry),loader=entry.get('loader') or {'offload':'managed' if entry.get('managed') else 'none'},prompt_styles=entry.get('prompt_styles') or ['natural'],prompt_defaults=entry.get('prompt_defaults'),unsupported=entry.get('unsupported'))
+ return dict(id=id,kind=entry.get('kind') or ENGINE_KIND.get(entry['engine'],'writing'),engine=entry['engine'],adapter=entry.get('adapter') or entry['engine'],role=entry.get('role'),paths=paths,components=components,vram_mib=entry.get('vram_mib',entry.get('gpu_mib')),gpu_mib=entry.get('gpu_mib'),safety_mib=entry.get('safety_mib'),precision=_precision(entry),loader=entry.get('loader') or {'offload':'managed' if entry.get('managed') else 'none'},prompt_styles=entry.get('prompt_styles') or ['natural'],prompt_defaults=entry.get('prompt_defaults'),unsupported=entry.get('unsupported'))
 def registry():
  return [registry_entry(id) for id in CATALOG]
 DEFAULTS={'writing':'hermes-q4','voice-read':'voice-base-06','voice-design':'voice-design-17','image':'image-qwen','video':'video-h3'}

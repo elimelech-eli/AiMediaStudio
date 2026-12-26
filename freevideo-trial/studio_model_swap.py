@@ -12,7 +12,9 @@ and only that model -- is resident:
   2. If a different model is resident, unload it.
   3. Probe free VRAM (nvidia-smi, the same discipline as
      studio_queue.available_gpu) and require footprint + safety
-     margin. The unload is never assumed to have worked: if the VRAM
+     margin (the residency-wide SAFETY_MIB, or the row's own
+     safety_mib where the catalog declares one). The unload is
+     never assumed to have worked: if the VRAM
      did not come back, the job fails clean here, before any load.
   4. Load the requested model through its engine adapter.
   5. Cheap readiness check. A model that loads but is not ready is
@@ -2954,13 +2956,23 @@ class ModelResidency:
             self.resident = None
             self._resident_adapter = None
         needed = int(entry.get('vram_mib') or entry.get('gpu_mib') or 0)
+        # Per-row safety margin: a catalog row may declare its
+        # own safety_mib, resolved through registry_entry; the
+        # residency-wide margin is the default for every row
+        # that does not. The Wan row declares 512 (see its
+        # catalog comment): footprint 6800 + the global 1024
+        # demanded all but 368 MiB of the card, which a live
+        # desktop cannot reliably give, while 512 still guards
+        # the probe-to-load gap the margin exists for.
+        safety = entry.get('safety_mib')
+        safety = self.safety_mib if safety is None else int(safety)
         free = self.probe()
-        if needed and free < needed + self.safety_mib:
+        if needed and free < needed + safety:
             raise SwapError(
                 'insufficient free VRAM for %s after unload: need '
                 '%d MiB (footprint %d + safety %d), have %d MiB'
-                % (model_id, needed + self.safety_mib, needed,
-                   self.safety_mib, free))
+                % (model_id, needed + safety, needed,
+                   safety, free))
         adapter = self._adapter(entry)
         try:
             adapter.load(model_id, entry)
