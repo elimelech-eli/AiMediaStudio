@@ -96,10 +96,20 @@ METHOD_PRESETS = {
 }
 DEFAULT_METHOD = 'fidelity'
 DEFAULT_WEIGHT = 1.0
-# The job-facing weight window (brief + study section 4.4: the
-# node's calibrated range for SDXL checkpoints is 0.8-1.2; the
-# node's raw -1..5 range is NOT exposed to jobs).
-WEIGHT_RANGE = (0.8, 1.2)
+# The job-facing weight window, re-decided in PR #99 against
+# the reference implementation's id_scale semantics: the
+# official SDXL recommendation is 0.8 (demo schema range
+# 0-5) and documented LoRA-stack recipes run PuLID at
+# 0.65-0.8. The original 0.8 floor was calibrated against
+# this port's own defective (pre-projection) addition scale
+# and forbade the documented band outright -- a floor that
+# bans the recipe is a defect, not a guardrail. With the
+# addition routed through to_out (PR #99) the weight means
+# what the reference's means: floor 0.4 (below the stack
+# band, above the near-zero zone where the term is noise),
+# ceiling 1.2 (headroom over the 1.0 default; no documented
+# job recipe runs higher).
+WEIGHT_RANGE = (0.4, 1.2)
 # Combined-strength guidance (study sections 4.4/4.8): when a
 # trained LoRA rides with PuLID, neither runs at full by default.
 LORA_STACK_PULID_WEIGHT = 0.85
@@ -466,9 +476,24 @@ class PulidAttnProcessor:
         q = attn.to_q(hidden_states)
         q = q.view(batch, -1, attn.heads, attn_head_dim(attn))
         q = q.transpose(1, 2)
-        return out + pulid_attention_addition(
+        addition = pulid_attention_addition(
             q, ip_k, ip_v, out, self.state.weight,
             self.state.projection, torch)
+        # The reference mechanism adds this term in attention
+        # space, BEFORE the attention's output projection, so
+        # to_out contracts it together with the base term. The
+        # base processor's `out` here is already post-to_out;
+        # adding the raw term beside it skipped the contraction
+        # (measured gain ~0.35 on SDXL attn2) and tripled the
+        # term's effective size -- weight-1.0 production
+        # generates collapsed to static while a 1-step canary
+        # cell passed (PR #99). to_out is linear at inference,
+        # so projecting the term alone is exactly the
+        # reference placement: to_out(base + ip) equals
+        # to_out(base) + to_out(ip).
+        for layer in attn.to_out:
+            addition = layer(addition)
+        return out + addition
 
     @staticmethod
     def _align(kv_cond, kv_uncond, batch):
