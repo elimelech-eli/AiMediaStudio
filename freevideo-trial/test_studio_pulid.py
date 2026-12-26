@@ -1380,6 +1380,67 @@ class PulidCanaryLegTests(unittest.TestCase):
                 float(np.linalg.norm(faceid)), 1.0, places=3)
         self._run(setup, subject)
 
+    def _assert_stacked_image_healthy(self, adapter, image,
+                                      label):
+        """The two mechanical signatures of the PR #99
+        collapse family. (1) Pixel-scale static: high-
+        frequency energy (mean absolute neighbour difference,
+        grayscale) measured 11.6-17.1 on fully collapsed
+        frames and 5.8-8.3 on healthy ones -- asserted
+        hf < 10. (2) The mosaic shape (field cell B2: the
+        scene survived but the oversized identity term tiled
+        the person in crystalline confetti and dissolved the
+        face; its global hf read a healthy-looking 6.71, so
+        hf alone cannot see it): the production recognizer
+        must find a face in the frame -- B2's own job audit
+        recorded NO_FACE. Both asserted, always together."""
+        import numpy as np
+        grey = np.asarray(image.convert('L'), dtype=np.float64)
+        hf = float(np.abs(np.diff(grey, axis=0)).mean()
+                   + np.abs(np.diff(grey, axis=1)).mean())
+        self.assertLess(
+            hf, 10.0,
+            '%s reads as collapsed static (hf energy %.2f; '
+            'healthy band 5.8-8.3, collapsed band 11.6-17.1)'
+            % (label, hf))
+        import tempfile
+        with tempfile.NamedTemporaryFile(
+                suffix='.png', delete=False) as tmp:
+            path = tmp.name
+        try:
+            image.save(path)
+            face = adapter._largest_face('antelopev2', path)
+        finally:
+            import os
+            os.unlink(path)
+        self.assertIsNotNone(
+            face,
+            '%s: no face detected -- the mosaic failure '
+            'shape (field cell B2) is present' % label)
+
+    def _stacked_setup(self):
+        adapter, variant = self._canary_adapter()
+        _e, _w, reference = self._canary_paths()
+        lora_file = (HERE.parent / 'data' / 'media-workspaces'
+                     / 'lora-training' / 'loras'
+                     / 'nyxieprime-sdxl-700.safetensors')
+        if not lora_file.is_file():
+            self.skipTest('promoted nyxieprime-sdxl-700 LoRA '
+                          'not present on this machine '
+                          '(deploy-canary leg)')
+        import hashlib
+        sha = hashlib.sha256(lora_file.read_bytes()).hexdigest()
+        return adapter, variant, reference, lora_file, sha
+
+    _STACKED_PROMPT = (
+        'nyxieprime, portrait of a woman laughing in a '
+        'bright kitchen, holding a mug with both hands, '
+        'chest-up framing, window daylight, photorealistic, '
+        'natural skin texture')
+    _STACKED_NEGATIVE = ('blurry, deformed, extra fingers, '
+                         'bad anatomy, cartoon, anime, '
+                         'painting')
+
     def test_leg5_stacked_generate_quality(self):
         """PR #99: the combination the widened canary missed.
         Leg 2 arms PuLID at 1 step / 512px with no quality
@@ -1392,39 +1453,17 @@ class PulidCanaryLegTests(unittest.TestCase):
         recipe (25 steps, 832x1216, LoRA 0.8, PuLID weight
         1.0; the canary's standing close-up reference stands
         in for the field's full-body one, the collapse having
-        been measured reference-independent) -- and asserts
-        the output is mechanically an image: across the
-        hunt's runs a collapsed frame's high-frequency energy
-        (mean absolute neighbour difference, grayscale)
-        measured 11.6-17.1 and a healthy frame's 6.8-8.3;
-        the leg asserts hf < 10. Skips honestly where the
-        promoted LoRA is absent."""
+        been measured reference-independent) -- under both
+        mechanical health assertions. Skips honestly where
+        the promoted LoRA is absent."""
         def setup():
-            adapter, variant = self._canary_adapter()
-            _e, _w, reference = self._canary_paths()
-            lora_file = (HERE.parent / 'data'
-                         / 'media-workspaces' / 'lora-training'
-                         / 'loras'
-                         / 'nyxieprime-sdxl-700.safetensors')
-            if not lora_file.is_file():
-                self.skipTest('promoted nyxieprime-sdxl-700 '
-                              'LoRA not present on this '
-                              'machine (deploy-canary leg)')
-            import hashlib
-            sha = hashlib.sha256(
-                lora_file.read_bytes()).hexdigest()
-            return adapter, variant, reference, lora_file, sha
+            return self._stacked_setup()
 
         def subject(ctx):
             adapter, variant, reference, lora_file, sha = ctx
             image = adapter.generate(
-                'nyxieprime, portrait of a woman laughing in '
-                'a bright kitchen, holding a mug with both '
-                'hands, chest-up framing, window daylight, '
-                'photorealistic, natural skin texture',
-                negative_prompt='blurry, deformed, extra '
-                                'fingers, bad anatomy, '
-                                'cartoon, anime, painting',
+                self._STACKED_PROMPT,
+                negative_prompt=self._STACKED_NEGATIVE,
                 reference_image=str(reference),
                 identity_route='pulid', pulid_weight=1.0,
                 steps=25, seed=424242, width=832, height=1216,
@@ -1434,16 +1473,41 @@ class PulidCanaryLegTests(unittest.TestCase):
             self.assertIsNotNone(image)
             self.assertEqual(adapter.pulid_used['method'],
                              'fidelity')
-            import numpy as np
-            grey = np.asarray(image.convert('L'),
-                              dtype=np.float64)
-            hf = float(np.abs(np.diff(grey, axis=0)).mean()
-                       + np.abs(np.diff(grey, axis=1)).mean())
-            self.assertLess(
-                hf, 10.0,
-                'stacked generate reads as collapsed static '
-                '(hf energy %.2f; healthy band 6.8-8.3, '
-                'collapsed band 11.6-17.1)' % hf)
+            self._assert_stacked_image_healthy(
+                adapter, image, 'leg 5 (stacked w1.0)')
+        self._run(setup, subject)
+
+    def test_leg5b_b2_recipe_quality(self):
+        """PR #99, field cell B2 (Nyxie's corrected-recipe
+        rerun, job 2d44e35d): PuLID 0.8, window 0.1-0.75,
+        LoRA 0.6, tight close-up reference. On the broken
+        code the scene survived but the person was tiled in
+        crystalline mosaic and the face dissolved (the job's
+        audit recorded NO_FACE) -- the same oversized-term
+        defect at a partial dose, in a shape the global hf
+        statistic cannot see (6.71, inside the healthy band).
+        This leg runs B2's recipe (the canary's standing
+        close-up reference IS B2's reference class) under
+        both health assertions, the face check being the one
+        that convicts this shape."""
+        def setup():
+            return self._stacked_setup()
+
+        def subject(ctx):
+            adapter, variant, reference, lora_file, sha = ctx
+            image = adapter.generate(
+                self._STACKED_PROMPT,
+                negative_prompt=self._STACKED_NEGATIVE,
+                reference_image=str(reference),
+                identity_route='pulid', pulid_weight=0.8,
+                pulid_start=0.1, pulid_end=0.75,
+                steps=25, seed=424242, width=832, height=1216,
+                lora_id='nyxieprime-sdxl-700',
+                lora_path=str(lora_file), lora_sha256=sha,
+                lora_scale=0.6)
+            self.assertIsNotNone(image)
+            self._assert_stacked_image_healthy(
+                adapter, image, 'leg 5b (B2 recipe)')
         self._run(setup, subject)
 
 
