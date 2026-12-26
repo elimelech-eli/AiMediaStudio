@@ -31,27 +31,40 @@ the processors installed on the UNet hold only the precomputed
 K/V (and are removed again when the job's call returns).
 
 Deviations from the reference port, stated once here and in the
-fixture -- never hidden:
-  * The ArcFace half comes from the house's buffalo_l plumbing
-    (SdxlAdapter._face_embedding, per the PR brief: the SAME
-    reference plumbing the FaceID route uses). PuLID was trained
-    with antelopev2's glintr100 embedding. Both are 512-float
-    ArcFace-family normed embeddings; whether buffalo_l's vector
-    is close enough is a canary/A-B question, and the pack is a
-    parameter of the plumbing, not a rewrite, if it is not.
+fixture -- never hidden. PR #92 closed the three that the PR #91
+deploy canary proved were defects, not questions (research plan:
+~/workspace/pr92-pulid-fix/PLAN.md):
+  * The ArcFace half is antelopev2's glintr100 embedding, RAW
+    (face.embedding, NOT normed_embedding), exactly as both
+    references feed it -- PR #91's buffalo_l + normed vector was
+    wrong twice (wrong pack, wrong normalization: the IDEncoder
+    was trained on the raw glintr100 scale). The PuLID route has
+    its own entry point on the adapter (SdxlAdapter.
+    _pulid_embedding) with NO buffalo_l fallback, ever; FaceID
+    and the auditor keep buffalo_l untouched (side-by-side).
+    CLOSED in PR #92.
+  * The EVA tower is the EVA-CLIP repo's own
+    EVAVisionTransformer, VENDORED (pulid_eva/ package) --
+    PR #91's Studio transcription was the wrong architecture
+    family (fused qkv, LayerScale, custom RoPE) and the real
+    checkpoint refused its strict load at the canary. The
+    vendored class strict-loads the real file; its hidden-state
+    taps are the reference's own forward_features captures
+    (outputs of blocks 3, 7, 11, 15, 19). CLOSED in PR #92.
   * The reference port aligns the EVA crop with facexlib and
-    grays the background with a BiSeNet parse. facexlib is not in
-    the pinned stack and auto-downloads its own models at first
+    grays the background with a BiSeNet parse (background ->
+    white, everything else grayscale). facexlib is not in the
+    pinned stack and auto-downloads its own models at first
     use, which house discipline forbids at job time. The crop
     here is aligned with InsightFace's own 5-point landmarks
-    (face_align.norm_crop2 at 512px, the embedder the house
-    already runs) and the parsing/gray step is omitted.
-  * The EVA tower below is a Studio transcription of the
-    EVA02-CLIP-L architecture (RoPE attention, SwiGLU MLP,
-    LayerScale), constructed FROM the checkpoint's own tensor
-    shapes and strict-loaded; its 5 hidden-state tap layers are
-    recorded in the fixture as reference-derived and UNVERIFIED
-    until the deploy canary runs the real file.
+    (face_align.norm_crop2 at 512px, from the SAME antelopev2
+    analysis as the embedding) and, since PR #92, converted to
+    GRAYSCALE over the whole crop before EVA -- the face region
+    then matches the reference exactly; the background stays
+    natural-gray instead of white. Full BiSeNet parity is a
+    NAMED FOLLOW-UP (needs its own catalog component + Eli's
+    download approval); it is recorded in the fixture, not
+    smuggled in here.
 
 All heavy imports are lazy: this module imports clean on machines
 (and CI) with no torch installed. Pure-Python surfaces (parameter
@@ -94,16 +107,19 @@ LORA_STACK_LORA_SCALE = 0.8
 
 # EVA02-CLIP-L-14-336 constants (the pinned checkpoint's own
 # architecture, QuanSun/EVA-CLIP): vision width 1024, depth 24,
-# patch 14, image 336, pooled embed 768. The 5 hidden-state taps
-# the IDEncoder's mapping_i blocks consume: every 5th block,
-# ending at the final block -- recorded in the fixture as
-# reference-derived, UNVERIFIED until the canary.
+# patch 14, image 336, pooled embed 768. The 5 hidden states the
+# IDEncoder's mapping_i blocks consume are the vendored
+# reference's own forward_features captures: it appends the
+# block INPUT at loop indices {4, 8, 12, 16, 20} (0 < idx <= 20
+# and idx % 4 == 0), i.e. the OUTPUTS of blocks 3, 7, 11, 15,
+# 19 (0-based) -- PR #91's (3, 8, 13, 18, 23) tapped wrong
+# depths and a final block the reference never taps (PLAN T1).
 EVA_IMAGE_SIZE = 336
 EVA_PATCH_SIZE = 14
 EVA_WIDTH = 1024
 EVA_DEPTH = 24
 EVA_EMBED_DIM = 768
-EVA_HIDDEN_LAYERS = (3, 8, 13, 18, 23)
+EVA_HIDDEN_LAYERS = (3, 7, 11, 15, 19)
 # EVA-CLIP normalizes with the OpenAI CLIP constants (cubiq's
 # eva_clip.constants OPENAI_DATASET_MEAN/STD).
 EVA_MEAN = (0.48145466, 0.4578275, 0.40821073)
@@ -255,10 +271,25 @@ class PulidApplyState:
     docstring). cond/uncond are kept separate: the processor
     aligns them to the pipeline's CFG batch layout
     ([uncond rows..., cond rows...]) at call time.
-    fraction is the sampling progress the pipeline callback
-    reports after each step (step i runs at fraction i/steps);
-    the window [start, end] gates exactly like the reference
-    port's sigma window (percent_to_sigma(start_at/end_at)).
+
+    The window [start, end] gates on SIGMA (PR #92, PLAN T5.4):
+    the pipeline callback reports each step's sigma, read from
+    the resident scheduler's own sigma table, and start/end are
+    mapped onto that table by fraction of index -- the window
+    in sigma space is [table[round(end*(n-1))],
+    table[round(start*(n-1))]] (the table descends). For the
+    default 0.0/1.0 window this is the whole table, identical
+    to PR #91's behavior. The reference port gates on sigma
+    too, but maps start/end through the TRAINING sampling
+    curve's percent_to_sigma; ours is the job-relative sigma
+    window -- arguably more correct for a job-facing control,
+    with the equivalence to the reference mapping recorded as
+    INFERRED in the fixture, not claimed. (PR #91 gated on step
+    fraction while its docstring claimed sigma equivalence --
+    the wording was false; the mechanism now matches the
+    words.) When no sigma table is reachable (a pipe double in
+    tests), advance() keeps the fraction updated and active()
+    falls back to it, so the state is never gate-dead.
     """
 
     def __init__(self, spec, kv_cond, kv_uncond):
@@ -271,15 +302,55 @@ class PulidApplyState:
         self.kv_uncond = kv_uncond
         self.fraction = 0.0
         self.enabled = True
+        # Sigma gating (PR #92): the scheduler table the
+        # callback first reports, this step's sigma, and the
+        # [lo, hi] sigma window mapped from [start, end].
+        self.sigmas = None
+        self.sigma = None
+        self._sigma_window = None
+
+    def set_sigmas(self, sigmas):
+        """Record the resident scheduler's sigma table (a
+        descending sequence of floats) and map the [start, end]
+        window onto it by fraction of index. Called by the
+        adapter's step callback with the table the scheduler
+        built for THIS call; a later table replaces an earlier
+        one only when it is the same length (a mid-call table
+        swap would move the window under a running job)."""
+        table = [float(s) for s in sigmas]
+        if not table:
+            return
+        if self.sigmas is not None \
+                and len(table) != len(self.sigmas):
+            return
+        self.sigmas = table
+        last = len(table) - 1
+        hi = table[int(round(self.start * last))]
+        lo = table[int(round(self.end * last))]
+        self._sigma_window = (lo, hi)
 
     def active(self):
-        return self.enabled and self.start <= self.fraction \
-            <= self.end
+        if not self.enabled:
+            return False
+        if self._sigma_window is not None:
+            if self.sigma is None:
+                return False
+            lo, hi = self._sigma_window
+            return lo <= self.sigma <= hi
+        return self.start <= self.fraction <= self.end
 
-    def advance(self, step_index, steps):
+    def advance(self, step_index, steps, sigma=None, sigmas=None):
         if steps:
             self.fraction = min(1.0, float(step_index + 1)
                                 / float(steps))
+        if sigmas is not None:
+            self.set_sigmas(sigmas)
+        if sigma is not None:
+            self.sigma = float(sigma)
+        elif self.sigmas is not None:
+            index = min(max(int(step_index), 0),
+                        len(self.sigmas) - 1)
+            self.sigma = self.sigmas[index]
 
 
 # ------------------------------------------------------------------
@@ -570,36 +641,117 @@ def load_pulid_model(path, torch):
 
 
 # ------------------------------------------------------------------
-# EVA02-CLIP-L vision tower (torch): Studio transcription of the
-# EVA-CLIP reference architecture, constructed from the pinned
-# checkpoint's own shapes and strict-loaded. UNPROVEN until the
-# deploy canary constructs it from the real file (the real-stack
-# tests below the adapter's suite are its gate).
+# EVA02-CLIP-L vision tower (torch): the EVA-CLIP repo's own
+# EVAVisionTransformer, VENDORED in the pulid_eva package (PR
+# #92, PLAN T1) -- PR #91's Studio transcription of this tower
+# was the wrong architecture family and the real checkpoint
+# refused its strict load at the deploy canary. What lives here
+# is only the construction GLUE: the exact argument set
+# EVA-CLIP's _build_vision_tower (eva_clip/model.py) passes for
+# the EVA02-CLIP-L-14-336 config (the model's own config JSON
+# values + the CLIPVisionCfg dataclass defaults for the fields
+# the JSON does not carry), a strict load, and a callable
+# wrapper matching the surface the adapter already consumes.
+# strict=True is non-negotiable: a strict=False "fix" would
+# silently zero-init the missing pieces and convert a loud
+# failure into silent identity garbage.
 
-def _eva_block_spec(sd, index, width):
-    """(mlp_kind, mlp_hidden) for one block, read off its own
-    tensor names: EVA02's SwiGLU (w1/w2/w3) or a plain fc1/fc2."""
-    prefix = 'blocks.%d.mlp.' % index
-    if prefix + 'w1.weight' in sd:
-        return 'swiglu', sd[prefix + 'w1.weight'].shape[0]
-    if prefix + 'fc1.weight' in sd:
-        return 'fc', sd[prefix + 'fc1.weight'].shape[0]
-    raise PulidError(
-        'EVA checkpoint block %d carries neither an SwiGLU '
-        '(w1/w2/w3) nor an fc1/fc2 MLP; the file does not fit '
-        'the EVA02 vision architecture' % index)
+# The pinned config (eva_clip/model_configs/
+# EVA02-CLIP-L-14-336.json + CLIPVisionCfg defaults):
+EVA_VISION_CFG = {
+    'image_size': 336,          # vision_cfg.image_size
+    'patch_size': 14,           # vision_cfg.patch_size
+    'embed_dim': 1024,          # vision_cfg.width
+    'depth': 24,                # vision_cfg.layers
+    'head_width': 64,           # vision_cfg.head_width
+    'mlp_ratio': 2.6667,        # vision_cfg.mlp_ratio
+    'drop_path_rate': 0,        # vision_cfg.drop_path_rate
+    'pt_hw_seq_len': 16,        # vision_cfg.pt_hw_seq_len
+    'intp_freq': True,          # vision_cfg.intp_freq
+    'naiveswiglu': True,        # vision_cfg.naiveswiglu
+    'subln': True,              # vision_cfg.subln
+    # CLIPVisionCfg defaults the JSON does not carry:
+    'qkv_bias': True,           # dataclass default True
+    'ls_init_value': None,      # -> no LayerScale gammas
+    'patch_dropout': 0.0,       # -> nn.Identity
+    'global_average_pool': False,   # -> use_mean_pooling False
+    'postnorm': False,
+    'fusedLN': True,            # vision_cfg.fusedLN (see glue)
+    'xattn': True,              # config value; inert -- the
+                                # vendored copy drops xformers
+                                # and forces it off, exactly as
+                                # the reference does when
+                                # xformers is unavailable
+}
+
+
+def _vendored_eva_tower(torch):
+    """Construct the bare vendored EVAVisionTransformer with
+    the pinned config's exact argument set (no weights loaded).
+    norm_layer is partial(EVA-CLIP transformer.LayerNorm,
+    eps=1e-6): _build_vision_tower passes FusedLayerNorm with
+    eps=1e-6 for this config, and EVA-CLIP's own fallback when
+    Nvidia APEX is absent (the pinned stack has none) is that
+    LayerNorm subclass."""
+    from functools import partial
+    from pulid_eva.eva_vit_model import EVAVisionTransformer
+    from pulid_eva.transformer import LayerNorm
+    cfg = EVA_VISION_CFG
+    return EVAVisionTransformer(
+        img_size=cfg['image_size'],
+        patch_size=cfg['patch_size'],
+        num_classes=EVA_EMBED_DIM,
+        embed_dim=cfg['embed_dim'],
+        depth=cfg['depth'],
+        num_heads=cfg['embed_dim'] // cfg['head_width'],
+        mlp_ratio=cfg['mlp_ratio'],
+        qkv_bias=cfg['qkv_bias'],
+        drop_path_rate=cfg['drop_path_rate'],
+        norm_layer=partial(LayerNorm, eps=1e-6),
+        init_values=cfg['ls_init_value'],
+        patch_dropout=cfg['patch_dropout'],
+        use_abs_pos_emb=True,
+        use_mean_pooling=cfg['global_average_pool'],
+        xattn=False,
+        postnorm=cfg['postnorm'],
+        rope=True,
+        pt_hw_seq_len=cfg['pt_hw_seq_len'],
+        intp_freq=cfg['intp_freq'],
+        naiveswiglu=cfg['naiveswiglu'],
+        subln=cfg['subln'])
+
+
+class _EvaTower:
+    """The loaded vendored tower behind the surface the
+    adapter consumes: tower(image) -> (pooled [B, 768], [the 5
+    hidden states]) -- EVAVisionTransformer.forward with
+    return_hidden=True, whose pooled half is head(norm(CLS))
+    and whose hidden half is forward_features' own captures
+    (outputs of blocks 3, 7, 11, 15, 19)."""
+
+    def __init__(self, visual):
+        self.visual = visual
+
+    def __call__(self, image):
+        pooled, hidden = self.visual(
+            image, return_all_features=False, return_hidden=True,
+            shuffle=False)
+        return pooled, hidden
 
 
 def build_eva_vision(checkpoint, torch):
-    """Build the EVA02-CLIP-L visual tower from the pinned
-    checkpoint (the full CLIP .pt; only its visual.* tensors are
-    consumed). Returns (module, report) where the module's
+    """Build the EVA02-CLIP-L visual tower for the pinned
+    checkpoint (the full CLIP .pt; only its visual.* tensors
+    are consumed) by strict-loading it into the vendored
+    reference class. Returns (module, report): the module's
     forward(image) -> (pooled [B,768], [5 hidden states]) and
-    the report names the geometry the shapes declared."""
-    import torch.nn as nn
+    the report names the geometry the shapes declared. The
+    checkpoint's declared geometry is verified BEFORE the
+    load, so a file that is not the pinned EVA02-CLIP-L fails
+    with its own name, not a load dump."""
     sd = checkpoint
-    if 'state_dict' in sd and isinstance(sd.get('state_dict'),
-                                         dict):
+    if isinstance(sd, dict) and 'state_dict' in sd \
+            and isinstance(sd.get('state_dict'), dict):
         sd = sd['state_dict']
     visual = {}
     for key, value in sd.items():
@@ -618,170 +770,20 @@ def build_eva_vision(checkpoint, torch):
             'EVA checkpoint geometry is width=%d depth=%d; the '
             'pinned EVA02-CLIP-L is width=%d depth=%d'
             % (width, depth, EVA_WIDTH, EVA_DEPTH))
-    has_pos = 'pos_embed' in visual
-    mlp_kind, mlp_hidden = _eva_block_spec(visual, 0, width)
-    head_dim = 64
-    heads = width // head_dim
-
-    class EvaAttention(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.qkv = nn.Linear(width, width * 3)
-            self.proj = nn.Linear(width, width)
-
-        def forward(self, x, rope):
-            batch, seq, _ = x.shape
-            qkv = self.qkv(x).reshape(batch, seq, 3, heads,
-                                      head_dim)
-            qkv = qkv.permute(2, 0, 3, 1, 4)
-            q, k, v = qkv[0], qkv[1], qkv[2]
-            if rope is not None:
-                q, k = rope(q, k)
-            out = torch.nn.functional.scaled_dot_product_attention(
-                q, k, v)
-            out = out.transpose(1, 2).reshape(batch, seq, width)
-            return self.proj(out)
-
-    class EvaRope(nn.Module):
-        """EVA02 rotary position embedding over the patch grid
-        (the class token is never rotated): each patch token's
-        head_dim is split in two halves, one rotated by its grid
-        row, one by its grid column, at the standard 10000-base
-        frequencies. Buffers are [tokens, head_dim//2] (cos, sin)
-        over the native 24x24 grid at 336px."""
-
-        def __init__(self):
-            super().__init__()
-            grid = EVA_IMAGE_SIZE // EVA_PATCH_SIZE
-            pairs = head_dim // 4
-            freqs = 1.0 / (10000.0 ** (
-                torch.arange(0, pairs).float() / (head_dim // 2)))
-            rows = torch.arange(grid).float()
-            angle_r = torch.einsum('i,j->ij',
-                                   rows.repeat_interleave(grid),
-                                   freqs)
-            angle_c = torch.einsum('i,j->ij', rows.repeat(grid),
-                                   freqs)
-            angles = torch.cat([angle_r, angle_c], dim=-1)
-            # Non-persistent: the checkpoint carries no RoPE
-            # tables (they are pure functions of the grid), and
-            # a persistent buffer would make the strict load
-            # demand keys that do not exist (smoke-caught,
-            # PR #91 fix pass).
-            self.register_buffer('cos', angles.cos(),
-                                 persistent=False)
-            self.register_buffer('sin', angles.sin(),
-                                 persistent=False)
-
-        def forward(self, q, k):
-            # q/k: [B, heads, seq, head_dim]; seq = 1 + grid^2.
-            def rotate(t):
-                patches = t[:, :, 1:]
-                pairs = patches.reshape(
-                    patches.shape[0], patches.shape[1],
-                    patches.shape[2], head_dim // 2, 2)
-                x1, x2 = pairs[..., 0], pairs[..., 1]
-                cos = self.cos.to(patches.dtype)[None, None]
-                sin = self.sin.to(patches.dtype)[None, None]
-                rot = torch.stack([x1 * cos - x2 * sin,
-                                   x1 * sin + x2 * cos], dim=-1)
-                rot = rot.reshape(patches.shape)
-                return torch.cat([t[:, :, :1], rot], dim=2)
-            return rotate(q), rotate(k)
-
-    class EvaBlock(nn.Module):
-        def __init__(self, index):
-            super().__init__()
-            self.norm1 = nn.LayerNorm(width)
-            self.attn = EvaAttention()
-            self.ls1 = nn.Parameter(torch.ones(width))
-            self.norm2 = nn.LayerNorm(width)
-            self.ls2 = nn.Parameter(torch.ones(width))
-            # The MLP lives under 'mlp' in the checkpoint's own
-            # names (blocks.N.mlp.w1/w2/w3 for EVA02's SwiGLU,
-            # blocks.N.mlp.fc1/fc2 otherwise) -- mirror them.
-            mlp = nn.Module()
-            if mlp_kind == 'swiglu':
-                mlp.w1 = nn.Linear(width, mlp_hidden)
-                mlp.w2 = nn.Linear(mlp_hidden, width)
-                mlp.w3 = nn.Linear(width, mlp_hidden)
-            else:
-                mlp.fc1 = nn.Linear(width, mlp_hidden)
-                mlp.fc2 = nn.Linear(mlp_hidden, width)
-            self.mlp = mlp
-
-        def run_mlp(self, x):
-            if mlp_kind == 'swiglu':
-                return self.mlp.w2(torch.nn.functional.silu(
-                    self.mlp.w1(x)) * self.mlp.w3(x))
-            return self.mlp.fc2(torch.nn.functional.gelu(
-                self.mlp.fc1(x)))
-
-        def forward(self, x, rope):
-            x = x + self.ls1 * self.attn(self.norm1(x), rope)
-            x = x + self.ls2 * self.run_mlp(self.norm2(x))
-            return x
-
-    class EvaVision(nn.Module):
-        def __init__(self):
-            super().__init__()
-            # The checkpoint names the conv patch_embed.proj
-            # (EVA's PatchEmbed submodule) -- mirror it, or the
-            # strict load refuses the real file (smoke-caught,
-            # PR #91 fix pass).
-            patch = nn.Module()
-            patch.proj = nn.Conv2d(3, width, EVA_PATCH_SIZE,
-                                   EVA_PATCH_SIZE)
-            self.patch_embed = patch
-            self.cls_token = nn.Parameter(torch.zeros(1, 1, width))
-            if has_pos:
-                self.pos_embed = nn.Parameter(torch.zeros(
-                    1, (EVA_IMAGE_SIZE // EVA_PATCH_SIZE) ** 2 + 1,
-                    width))
-            self.rope = EvaRope() if not has_pos else None
-            self.blocks = nn.ModuleList(
-                [EvaBlock(i) for i in range(depth)])
-            self.norm = nn.LayerNorm(width)
-            self.proj = nn.Parameter(torch.zeros(EVA_EMBED_DIM,
-                                                 width))
-
-        def forward(self, image):
-            x = self.patch_embed.proj(image)
-            x = x.flatten(2).transpose(1, 2)
-            cls = self.cls_token.expand(image.shape[0], -1, -1)
-            x = torch.cat([cls, x], dim=1)
-            if has_pos:
-                x = x + self.pos_embed
-            hidden = []
-            for i, block in enumerate(self.blocks):
-                x = block(x, self.rope)
-                if i in EVA_HIDDEN_LAYERS:
-                    hidden.append(x)
-            x = self.norm(x)
-            pooled = x[:, 0] @ self.proj.t()
-            return pooled, hidden
-
-    tower = EvaVision()
-    # Name mapping: the module mirrors the checkpoint's names,
-    # with one normalization -- LayerScale vectors arrive as
-    # 'ls1.gamma'/'ls2.gamma' when the checkpoint's LayerScale
-    # is a module; the tower holds them as bare parameters.
-    mapped = {}
-    for key, value in visual.items():
-        mapped[key.replace('.ls1.gamma', '.ls1')
-                  .replace('.ls2.gamma', '.ls2')] = value
+    tower = _vendored_eva_tower(torch)
     try:
-        tower.load_state_dict(mapped, strict=True)
+        tower.load_state_dict(visual, strict=True)
     except Exception as exc:
         raise PulidError(
             'EVA checkpoint does not strict-load into the '
-            'EVA02 vision tower: %s' % exc)
+            'vendored EVA02 vision tower: %s' % exc)
     tower.eval()
     report = {'width': width, 'depth': depth,
-              'positions': 'pos_embed' if has_pos else 'rope',
-              'mlp': mlp_kind, 'mlp_hidden': mlp_hidden,
-              'hidden_layers': list(EVA_HIDDEN_LAYERS)}
-    return tower, report
+              'tower': 'vendored EVA-CLIP EVAVisionTransformer '
+                       '(pulid_eva)',
+              'hidden_layers': list(EVA_HIDDEN_LAYERS),
+              'hidden_source_blocks': list(EVA_HIDDEN_LAYERS)}
+    return _EvaTower(tower), report
 
 
 def load_eva_vision(path, torch):
@@ -796,6 +798,73 @@ def load_eva_vision(path, torch):
             'EVA-CLIP checkpoint could not be read as a plain '
             'tensor state dict (weights_only load): %s' % exc)
     return build_eva_vision(checkpoint, torch)
+
+
+# ------------------------------------------------------------------
+# The layer-enumeration contract's SHAPE SEQUENCE (PR #92, PLAN
+# T5.5): the count check in the adapter cannot detect a
+# same-dimension permutation between the weights' index order
+# and diffusers' processor order, so arming ALSO asserts, in
+# order, that each weights index's to_k/to_v output dim equals
+# the resident attn2 module's own inner dim (its to_q output
+# dim). A residual same-dim permutation risk is inherent to
+# the file format and shared by every implementation of this
+# route; it is named in the fixture, not hidden.
+
+def unet_attn2_inner_dims(unet):
+    """[inner dim per attn2 module] in the UNet's own
+    attn_processors enumeration order (down -> mid -> up, the
+    order the adapter arms by), read from each module's to_q
+    weight. Returns None when the modules cannot be
+    introspected (a test double without get_submodule) -- the
+    caller treats None as 'unverifiable here', never as a
+    pass; a real diffusers UNet always introspects."""
+    processors = getattr(unet, 'attn_processors', None)
+    get_submodule = getattr(unet, 'get_submodule', None)
+    if processors is None or get_submodule is None:
+        return None
+    dims = []
+    for name in processors:
+        if not name.endswith('attn2.processor'):
+            continue
+        module = get_submodule(name[:-len('.processor')])
+        dims.append(int(module.to_q.weight.shape[0]))
+    return dims
+
+
+def pulid_shape_problems(to_kv_shapes, unet_dims):
+    """[] when the PuLID projections' shape sequence matches
+    the UNet's attn2 sequence. to_kv_shapes maps '<n>_to_k_ip'
+    / '<n>_to_v_ip' -> tensor shape (the loaded To_KV linears'
+    weight shapes); unet_dims is unet_attn2_inner_dims' list.
+    The comparison runs in ASCENDING weights-index order --
+    the same order the adapter zips processors by."""
+    def index_of(name):
+        return int(name.split('_')[0])
+    problems = []
+    indices = sorted({index_of(name) for name in to_kv_shapes})
+    if len(indices) != len(unet_dims):
+        problems.append(
+            'PuLID weights carry %d ip layers but the resident '
+            'UNet exposes %d cross-attention modules'
+            % (len(indices), len(unet_dims)))
+        return problems
+    for position, index in enumerate(indices):
+        want = unet_dims[position]
+        for kind in ('to_k_ip', 'to_v_ip'):
+            shape = to_kv_shapes.get('%d_%s' % (index, kind))
+            if shape is None:
+                problems.append(
+                    'PuLID layer %d is missing its %s projection'
+                    % (index, kind))
+            elif int(shape[0]) != want:
+                problems.append(
+                    'PuLID layer %d %s outputs %d dims but the '
+                    'resident UNet attn2 module at position %d '
+                    'has inner dim %d -- the layer-enumeration '
+                    'shape sequence does not hold for this build'
+                    % (index, kind, int(shape[0]), position, want))
+    return problems
 
 
 # ------------------------------------------------------------------
@@ -828,4 +897,15 @@ def pinned_problems(fixture_path=None):
     if eva.get('image_size') != EVA_IMAGE_SIZE:
         problems.append('EVA image size drifted from the pinned '
                         'record')
+    vendored = eva.get('vendored_files') or {}
+    for name, blob in (
+            ('eva_vit_model.py',
+             '51db88cf0c7b5d7a43f2be80bc59abb6c859c4b4'),
+            ('rope.py',
+             '69030c35ea7b6b4f298daebbee5717f3fa1254ab')):
+        entry = vendored.get(name) or {}
+        if entry.get('source_blob_sha') != blob:
+            problems.append(
+                'vendored %s source blob record drifted from '
+                'the pinned record' % name)
     return problems

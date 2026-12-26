@@ -19,6 +19,8 @@ from unittest import mock
 
 from PIL import Image
 
+HERE = Path(__file__).resolve().parent
+
 import studio_pulid
 from studio_pulid import (PulidError, ip_layer_indices,
                           split_pulid_state_dict,
@@ -287,7 +289,7 @@ def pulid_adapter(with_weights=True):
     if with_weights:
         adapter._pulid_model = FakePulidModel()
         adapter._eva_clip = object()
-    adapter._face_embedding = lambda reference: [0.1] * 512
+    adapter._pulid_embedding = lambda reference: [0.1] * 512
     adapter._pulid_eva_features = \
         lambda reference: ([0.2] * 768, ['hidden'] * 5)
     return adapter
@@ -594,41 +596,617 @@ class PulidRealStackTests(unittest.TestCase):
             q, k, k, out, 1.0, 'ortho_v2', torch)
         self.assertEqual(tuple(add.shape), (1, 16, 1280))
 
-    def test_eva_tower_builds_from_synthetic_checkpoint(self):
+    def test_eva_tower_strict_loads_reference_grammar(self):
+        """PR #92 (PLAN T1): the synthetic checkpoint is built
+        from the committed MANIFEST of the real checkpoint's
+        names+shapes in the REFERENCE grammar (the vendored
+        EVA-CLIP class's own state dict) -- never from our own
+        construction code's imagination. PR #91's version of
+        this test generated its fixture in the transcription's
+        own key grammar and passed a tower the real file then
+        refused at the canary; the manifest is the oracle now.
+        """
+        import json
         import torch
-        width, depth = 1024, 24
-        sd = {'visual.patch_embed.proj.weight':
-              torch.zeros(width, 3, 14, 14),
-              'visual.patch_embed.proj.bias': torch.zeros(width),
-              'visual.cls_token': torch.zeros(1, 1, width),
-              'visual.norm.weight': torch.ones(width),
-              'visual.norm.bias': torch.zeros(width),
-              'visual.proj': torch.zeros(768, width)}
-        for i in range(depth):
-            p = 'visual.blocks.%d.' % i
-            sd[p + 'norm1.weight'] = torch.ones(width)
-            sd[p + 'norm1.bias'] = torch.zeros(width)
-            sd[p + 'attn.qkv.weight'] = torch.zeros(width * 3,
-                                                    width)
-            sd[p + 'attn.qkv.bias'] = torch.zeros(width * 3)
-            sd[p + 'attn.proj.weight'] = torch.zeros(width, width)
-            sd[p + 'attn.proj.bias'] = torch.zeros(width)
-            sd[p + 'ls1'] = torch.ones(width)
-            sd[p + 'ls2'] = torch.ones(width)
-            sd[p + 'norm2.weight'] = torch.ones(width)
-            sd[p + 'norm2.bias'] = torch.zeros(width)
-            sd[p + 'mlp.w1.weight'] = torch.zeros(2730, width)
-            sd[p + 'mlp.w1.bias'] = torch.zeros(2730)
-            sd[p + 'mlp.w2.weight'] = torch.zeros(width, 2730)
-            sd[p + 'mlp.w2.bias'] = torch.zeros(width)
-            sd[p + 'mlp.w3.weight'] = torch.zeros(2730, width)
-            sd[p + 'mlp.w3.bias'] = torch.zeros(2730)
-        tower, report = studio_pulid.build_eva_vision(sd, torch)
-        self.assertEqual(report['mlp'], 'swiglu')
+        manifest = json.loads(
+            (HERE / 'pulid_eva_checkpoint_manifest.json')
+            .read_text(encoding='utf-8'))['tensors']
+        torch.manual_seed(11)
+        checkpoint = {
+            name: torch.randn(*shape) * 0.02
+            for name, shape in manifest.items()}
+        tower, report = studio_pulid.build_eva_vision(
+            checkpoint, torch)
+        self.assertEqual(report['hidden_layers'],
+                         [3, 7, 11, 15, 19])
         pooled, hidden = tower(torch.zeros(1, 3, 336, 336))
         self.assertEqual(tuple(pooled.shape), (1, 768))
         self.assertEqual(len(hidden), 5)
-        self.assertEqual(tuple(hidden[0].shape), (1, 577, 1024))
+        for state in hidden:
+            self.assertEqual(tuple(state.shape), (1, 577, 1024))
+
+    def test_eva_tower_refuses_wrong_grammar(self):
+        """Negative (PR #92 fix pass, Kavya NOTE 3): a state
+        dict written in PR #91's hand-transcribed grammar --
+        fused attn.qkv, ls1/ls2 layer scales, mlp.fc1/fc2, a
+        proj head instead of head.* -- must be refused by
+        build_eva_vision as the NAMED PulidError strict-load
+        failure, never silently absorbed. The dict carries
+        just enough correct scaffolding (patch_embed.proj and
+        24 blocks' norm1) to pass the geometry pre-check, so
+        the refusal under test is the strict load itself."""
+        import torch
+        sd = {'visual.patch_embed.proj.weight':
+              torch.zeros(1024, 3, 14, 14),
+              'visual.patch_embed.proj.bias': torch.zeros(1024),
+              'visual.pos_embed': torch.zeros(1, 577, 1024),
+              'visual.cls_token': torch.zeros(1, 1, 1024),
+              'visual.proj.weight': torch.zeros(768, 1024),
+              'visual.norm.weight': torch.zeros(1024),
+              'visual.norm.bias': torch.zeros(1024)}
+        for i in range(24):
+            p = 'visual.blocks.%d.' % i
+            sd[p + 'norm1.weight'] = torch.zeros(1024)
+            sd[p + 'norm1.bias'] = torch.zeros(1024)
+            sd[p + 'attn.qkv.weight'] = torch.zeros(3072, 1024)
+            sd[p + 'attn.qkv.bias'] = torch.zeros(3072)
+            sd[p + 'attn.proj.weight'] = torch.zeros(1024, 1024)
+            sd[p + 'attn.proj.bias'] = torch.zeros(1024)
+            sd[p + 'ls1'] = torch.ones(1024)
+            sd[p + 'norm2.weight'] = torch.zeros(1024)
+            sd[p + 'norm2.bias'] = torch.zeros(1024)
+            sd[p + 'mlp.fc1.weight'] = torch.zeros(4096, 1024)
+            sd[p + 'mlp.fc1.bias'] = torch.zeros(4096)
+            sd[p + 'mlp.fc2.weight'] = torch.zeros(1024, 4096)
+            sd[p + 'mlp.fc2.bias'] = torch.zeros(1024)
+            sd[p + 'ls2'] = torch.ones(1024)
+        with self.assertRaisesRegex(PulidError, 'strict-load'):
+            studio_pulid.build_eva_vision(sd, torch)
+
+    def test_eva_manifest_matches_vendored_construction(self):
+        """The manifest and the vendored construction cannot
+        drift apart silently: the vendored tower's own state
+        dict IS the manifest's key set and shapes."""
+        import json
+        import torch
+        manifest = json.loads(
+            (HERE / 'pulid_eva_checkpoint_manifest.json')
+            .read_text(encoding='utf-8'))['tensors']
+        tower = studio_pulid._vendored_eva_tower(torch)
+        live = {'visual.' + k: list(v.shape)
+                for k, v in tower.state_dict().items()}
+        self.assertEqual(live, manifest)
+
+    def test_eva_real_file_construction(self):
+        """House real-API rule: where the pinned EVA checkpoint
+        actually exists, strict-load the REAL file and run one
+        forward; where it does not (CI, this VM), skip honestly
+        instead of simulating it. The deploy canary (leg 1)
+        runs this same construction on the PC."""
+        import torch
+        path = _pinned_component_path('image-sdxl-pulid-eva-clip')
+        if path is None:
+            self.skipTest(
+                'pinned EVA checkpoint not present on this '
+                'machine (real-stack test; runs at the deploy '
+                'canary)')
+        module, _report = studio_pulid.load_eva_vision(path, torch)
+        pooled, hidden = module(torch.zeros(1, 3, 336, 336))
+        self.assertEqual(tuple(pooled.shape), (1, 768))
+        self.assertEqual(len(hidden), 5)
+
+
+def _pinned_component_path(row_id):
+    """Locate an installed pinned catalog component (the EVA
+    checkpoint / the PuLID safetensors) on THIS machine, or
+    None. Env override first (the deploy canary sets it), then
+    the repo-relative data dir the PC layout mirrors."""
+    import os
+    env = {'image-sdxl-pulid-eva-clip': 'STUDIO_PULID_EVA',
+           'image-sdxl-pulid': 'STUDIO_PULID_WEIGHTS'}[row_id]
+    override = os.environ.get(env)
+    if override and Path(override).is_file():
+        return Path(override)
+    folder = (HERE.parent / 'data' / 'media-workspaces'
+              / 'models' / row_id)
+    if folder.is_dir():
+        for child in sorted(folder.rglob('*')):
+            if child.is_file():
+                return child
+    return None
+
+
+
+
+# ------------------------------------------------------------------
+# PR #92: sigma window, shape sequence, embedding provenance,
+# the crop tuple, and the detailer re-key.
+
+class SigmaWindowTests(unittest.TestCase):
+    def _state(self, start=0.0, end=1.0):
+        import studio_pulid
+        spec = {'method': 'fidelity', 'projection': 'ortho_v2',
+                'weight': 1.0, 'start': start, 'end': end}
+        return studio_pulid.PulidApplyState(spec, {}, {})
+
+    def test_default_window_covers_whole_table(self):
+        state = self._state()
+        table = [14.6, 10.0, 5.0, 1.0, 0.1]
+        for i, sigma in enumerate(table):
+            state.advance(i, 5, sigma=sigma, sigmas=table)
+            self.assertTrue(state.active(), (i, sigma))
+
+    def test_window_maps_by_fraction_of_index(self):
+        state = self._state(start=0.25, end=0.75)
+        table = [10.0, 8.0, 6.0, 4.0, 2.0]
+        # window = [table[round(.75*4)], table[round(.25*4)]]
+        #        = [table[3], table[1]] = [4.0, 8.0]
+        state.advance(0, 5, sigma=10.0, sigmas=table)
+        self.assertFalse(state.active())
+        state.advance(2, 5, sigma=6.0, sigmas=table)
+        self.assertTrue(state.active())
+        state.advance(4, 5, sigma=2.0, sigmas=table)
+        self.assertFalse(state.active())
+
+    def test_fraction_fallback_without_table(self):
+        state = self._state(start=0.5, end=1.0)
+        state.advance(0, 4)
+        self.assertFalse(state.active())
+        state.advance(3, 4)
+        self.assertTrue(state.active())
+
+
+class ShapeSequenceTests(unittest.TestCase):
+    def _shapes(self, dims):
+        shapes = {}
+        for i, dim in enumerate(dims):
+            shapes['%d_to_k_ip' % i] = (dim, 1280)
+            shapes['%d_to_v_ip' % i] = (dim, 1280)
+        return shapes
+
+    def test_matching_sequence_passes(self):
+        import studio_pulid
+        self.assertEqual(
+            studio_pulid.pulid_shape_problems(
+                self._shapes([1280, 640, 1280]), [1280, 640, 1280]),
+            [])
+
+    def test_permuted_sequence_refused(self):
+        import studio_pulid
+        problems = studio_pulid.pulid_shape_problems(
+            self._shapes([640, 1280]), [1280, 640])
+        self.assertEqual(len(problems), 4)
+        self.assertIn('shape sequence', problems[0])
+
+    def test_count_mismatch_refused(self):
+        import studio_pulid
+        problems = studio_pulid.pulid_shape_problems(
+            self._shapes([1280]), [1280, 1280])
+        self.assertEqual(len(problems), 1)
+
+    def test_unet_dims_none_for_doubles(self):
+        import studio_pulid
+        self.assertIsNone(
+            studio_pulid.unet_attn2_inner_dims(SimpleNamespace()))
+
+
+class _FakeFace:
+    def __init__(self):
+        # antelopev2-style RAW embedding: norm >> 1 by design.
+        self.embedding = [3.0, 4.0] + [0.0] * 510
+        self.normed_embedding = [1.0] + [0.0] * 511
+        self.bbox = [0.0, 0.0, 100.0, 100.0]
+        self.kps = [[0.0, 0.0]] * 5
+
+
+class EmbeddingProvenanceTests(unittest.TestCase):
+    def _adapter(self):
+        adapter = SdxlAdapter()
+        adapter._reference_file = lambda reference: (
+            'ref-key', Path('ref.png'), False)
+        return adapter
+
+    def test_pulid_embedding_is_raw_antelopev2(self):
+        adapter = self._adapter()
+        seen = {}
+
+        def largest(pack, path):
+            seen['pack'] = pack
+            return _FakeFace()
+        adapter._largest_face = largest
+        vector = adapter._pulid_embedding('ref')
+        self.assertEqual(seen['pack'], 'antelopev2')
+        self.assertEqual(vector[:2], [3.0, 4.0])
+        import math
+        self.assertAlmostEqual(
+            math.sqrt(sum(v * v for v in vector)), 5.0)
+
+    def test_pulid_embedding_never_falls_back(self):
+        adapter = self._adapter()
+
+        def boom(pack, path):
+            raise RuntimeError('antelopev2 pack not installed')
+        adapter._largest_face = boom
+        with self.assertRaises(SwapError) as caught:
+            adapter._pulid_embedding('ref')
+        self.assertIn('never falls back', str(caught.exception))
+
+    def test_cache_keys_separate_the_routes(self):
+        adapter = self._adapter()
+        adapter._largest_face = lambda pack, path: _FakeFace()
+        adapter._embedding_inprocess = (
+            lambda path: [1.0] + [0.0] * 511)
+        pulid = adapter._pulid_embedding('ref')
+        faceid = adapter._face_embedding('ref')
+        self.assertEqual(pulid[0], 3.0)
+        self.assertEqual(faceid[0], 1.0)
+        keys = set(adapter._embedding_cache)
+        self.assertIn(('ref-key', 'antelopev2', 'raw'), keys)
+        self.assertIn(('ref-key', 'buffalo_l', 'normed'), keys)
+
+
+class AlignedCropTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import cv2  # noqa: F401
+            import numpy  # noqa: F401
+        except Exception:
+            self.skipTest('cv2/numpy absent (bare CI posture); '
+                          'the crop runs at the deploy canary')
+
+    def _adapter(self, norm_crop2):
+        import sys
+        import types
+        adapter = SdxlAdapter()
+        face = _FakeFace()
+        app = SimpleNamespace(get=lambda image: [face])
+        seen = {}
+
+        def insightface_app(pack):
+            seen['pack'] = pack
+            return app
+        adapter._insightface_app = insightface_app
+        face_align = types.ModuleType('insightface.utils.face_align')
+        face_align.norm_crop2 = norm_crop2
+        utils = types.ModuleType('insightface.utils')
+        utils.face_align = face_align
+        package = types.ModuleType('insightface')
+        package.utils = utils
+        self._modules = mock.patch.dict(sys.modules, {
+            'insightface': package,
+            'insightface.utils': utils,
+            'insightface.utils.face_align': face_align})
+        self._modules.start()
+        self.addCleanup(self._modules.stop)
+        import tempfile
+        handle = tempfile.NamedTemporaryFile(
+            suffix='.png', delete=False)
+        handle.close()
+        Image.new('RGB', (64, 64)).save(handle.name)
+        self.addCleanup(lambda: Path(handle.name).unlink())
+        return adapter, handle.name, seen
+
+    def test_tuple_unpacked_and_stamped(self):
+        import numpy as np
+
+        def norm_crop2(image, landmark=None, image_size=512):
+            return np.zeros((512, 512, 3), dtype=np.uint8), None
+        adapter, path, seen = self._adapter(norm_crop2)
+        result = adapter._aligned_face_crop(
+            path, pack='antelopev2')
+        self.assertEqual(seen['pack'], 'antelopev2')
+        image, alignment = result
+        self.assertEqual(alignment, 'norm_crop2')
+        self.assertEqual(image.size, (512, 512))
+        self.assertEqual(image.mode, 'RGB')
+
+    def test_fallback_is_stamped_not_silent(self):
+        def norm_crop2(image, landmark=None, image_size=512):
+            raise RuntimeError('alignment exploded')
+        adapter, path, _seen = self._adapter(norm_crop2)
+        with self.assertLogs(level='WARNING'):
+            image, alignment = adapter._aligned_face_crop(path)
+        self.assertEqual(alignment, 'bbox_fallback')
+        self.assertIsNotNone(image)
+
+
+class DetailerRekeyTests(unittest.TestCase):
+    def _adapter(self, faceid_build):
+        adapter = SdxlAdapter()
+        adapter.pipe = object()
+        adapter._load_ctx = {}
+        adapter.pipe_variant = 'image-sdxl-realvis'
+        adapter._build_faceid = faceid_build
+        adapter._build_lora = ('some-lora', 0.8) \
+            if faceid_build else None
+        adapter._job_lora = {'id': 'some-lora'} \
+            if faceid_build else None
+        calls = []
+
+        def ensure(variant, faceid=False, lora=None):
+            calls.append((variant, faceid, lora))
+            adapter._build_faceid = faceid
+            return True
+        adapter._ensure_variant = ensure
+        return adapter, calls
+
+    def test_faceid_build_rekeys_before_redraw(self):
+        adapter, calls = self._adapter(faceid_build=True)
+        with mock.patch.object(
+                detailer, 'detail_faces',
+                lambda image, redraw, prompt, **kw: (
+                    image, {'status': 'no_face', 'faces': []})):
+            _image, report = adapter.detail_faces(
+                Image.new('RGB', (64, 64)))
+        self.assertEqual(report['status'], 'no_face')
+        self.assertEqual(
+            calls, [('image-sdxl-realvis', False,
+                     {'id': 'some-lora'})])
+
+    def test_plain_build_is_not_rebuilt(self):
+        adapter, calls = self._adapter(faceid_build=False)
+        with mock.patch.object(
+                detailer, 'detail_faces',
+                lambda image, redraw, prompt, **kw: (
+                    image, {'status': 'no_face', 'faces': []})):
+            adapter.detail_faces(Image.new('RGB', (64, 64)))
+        self.assertEqual(calls, [])
+
+    def test_rekey_without_lora_record_is_stated(self):
+        adapter, _calls = self._adapter(faceid_build=True)
+        adapter._job_lora = None
+        with self.assertRaises(SwapError):
+            adapter.detail_faces(Image.new('RGB', (64, 64)))
+
+
+# ------------------------------------------------------------------
+# The hardened deploy canary, committed (PR #92): legs 0-4 as
+# real-stack tests with THREE-VALUED outcomes. A leg's setup
+# raising is a HARNESS-ERROR; the subject call raising (or an
+# assertion inside it) is a SUBJECT-FAIL; neither may wear the
+# other's name (the PR #91 canary's leg 2 wore a production bug
+# as a harness bug for a full review cycle). Legs skip honestly
+# where the canary environment (pinned files, packs, reference)
+# is absent -- CI never runs them; the deploy canary does.
+
+def _leg_outcome(setup, subject):
+    import traceback
+    try:
+        ctx = setup()
+    except unittest.SkipTest:
+        raise
+    except Exception:
+        return 'HARNESS-ERROR', traceback.format_exc()
+    try:
+        subject(ctx)
+    except Exception:
+        return 'SUBJECT-FAIL', traceback.format_exc()
+    return 'PASS', ''
+
+
+class PulidCanaryLegTests(unittest.TestCase):
+    def _run(self, setup, subject):
+        outcome, detail = _leg_outcome(setup, subject)
+        self.assertEqual(outcome, 'PASS',
+                         'canary leg outcome %s\n%s'
+                         % (outcome, detail))
+
+    def _canary_paths(self):
+        eva = _pinned_component_path('image-sdxl-pulid-eva-clip')
+        weights = _pinned_component_path('image-sdxl-pulid')
+        if eva is None or weights is None:
+            self.skipTest('pinned PuLID components not present '
+                          'on this machine (deploy-canary leg)')
+        import os
+        reference = os.environ.get('STUDIO_CANARY_REFERENCE')
+        if not reference or not Path(reference).is_file():
+            self.skipTest('STUDIO_CANARY_REFERENCE not set to '
+                          'an existing reference image')
+        return eva, weights, Path(reference)
+
+    def test_leg0_preflight(self):
+        def setup():
+            eva, weights, reference = self._canary_paths()
+            import json
+            record = json.loads(
+                (HERE / 'pulid_pinned_api.json')
+                .read_text(encoding='utf-8'))
+            sizes = record['residency']['file_bytes']
+            return eva, weights, reference, sizes
+
+        def subject(ctx):
+            eva, weights, reference, sizes = ctx
+            self.assertEqual(
+                eva.stat().st_size,
+                sizes['image-sdxl-pulid-eva-clip'])
+            self.assertEqual(
+                weights.stat().st_size,
+                sizes['image-sdxl-pulid'])
+            Image.open(reference).load()
+            import cv2
+            self.assertIsNotNone(cv2.imread(str(reference)))
+            from studio_model_swap import auditor_root
+            root = auditor_root()
+            self.assertTrue(
+                (root / 'models' / 'buffalo_l').is_dir())
+            self.assertTrue(
+                (root / 'models' / 'antelopev2').is_dir())
+        self._run(setup, subject)
+
+    def test_leg1_eva_real_file(self):
+        def setup():
+            eva, _w, reference = self._canary_paths()
+            return eva, reference
+
+        def subject(ctx):
+            eva, reference = ctx
+            import torch
+            import studio_pulid
+            module, report = studio_pulid.load_eva_vision(
+                eva, torch)
+            self.assertEqual(report['hidden_layers'],
+                             [3, 7, 11, 15, 19])
+            adapter = SdxlAdapter()
+            aligned = adapter._aligned_face_crop(
+                reference, pack='antelopev2')
+            self.assertIsNotNone(aligned)
+            crop, alignment = aligned
+            self.assertEqual(alignment, 'norm_crop2')
+            import numpy as np
+            import studio_pulid
+            resized = crop.resize((336, 336), Image.BICUBIC)
+            resized = resized.convert('L').convert('RGB')
+            array = (np.asarray(resized, dtype=np.float32)
+                     / 255.0)
+            mean = np.array(studio_pulid.EVA_MEAN,
+                            dtype=np.float32)
+            std = np.array(studio_pulid.EVA_STD,
+                           dtype=np.float32)
+            tensor = torch.from_numpy(
+                ((array - mean) / std)
+                .transpose(2, 0, 1)[None])
+            with torch.no_grad():
+                pooled, hidden = module(tensor)
+            self.assertEqual(tuple(pooled.shape), (1, 768))
+            self.assertEqual(len(hidden), 5)
+        self._run(setup, subject)
+
+    def test_leg1b_pulid_weights_real_file(self):
+        def setup():
+            eva, weights, reference = self._canary_paths()
+            return eva, weights
+
+        def subject(ctx):
+            eva, weights = ctx
+            import torch
+            import studio_pulid
+            module, _report = studio_pulid.load_eva_vision(
+                eva, torch)
+            model = studio_pulid.load_pulid_model(weights, torch)
+            with torch.no_grad():
+                pooled, hidden = module(
+                    torch.zeros(1, 3, 336, 336))
+                id_cond = torch.cat(
+                    [torch.zeros(1, 512), pooled], dim=-1)
+                tokens = model.image_embeds(id_cond, hidden)
+                kv = model.project(tokens)
+            self.assertEqual(tokens.dim(), 3)
+            self.assertEqual(tuple(tokens.shape)[0], 1)
+            self.assertEqual(tuple(tokens.shape)[2], 2048)
+            # The probe-verified count for the real pairing.
+            self.assertEqual(len(model.layer_indices), 70)
+            self.assertEqual(len(kv), 70)
+        self._run(setup, subject)
+
+    def _canary_adapter(self):
+        """A production adapter loaded with the canary variant
+        (env STUDIO_CANARY_VARIANT, e.g. image-sdxl-realvis).
+        Legs 2-3 need a real resident pipe; they run only where
+        the deploy canary sets the variant."""
+        import os
+        variant = os.environ.get('STUDIO_CANARY_VARIANT')
+        if not variant:
+            self.skipTest('STUDIO_CANARY_VARIANT not set '
+                          '(deploy-canary leg)')
+        self._canary_paths()
+        adapter = SdxlAdapter()
+        adapter.load(variant)
+        self.addCleanup(adapter.unload)
+        return adapter, variant
+
+    def test_leg2_arming_end_to_end(self):
+        def setup():
+            adapter, variant = self._canary_adapter()
+            _e, _w, reference = self._canary_paths()
+            return adapter, variant, reference
+
+        def subject(ctx):
+            adapter, variant, reference = ctx
+            # The production entry point: a generate-shaped
+            # PuLID call. Arming asserts the count contract AND
+            # the shape sequence against the resident UNet
+            # before any processor is patched; a contract
+            # failure raises out of generate() and lands here
+            # as SUBJECT-FAIL, never a partial arm.
+            image = adapter.generate(
+                'canary portrait', reference_image=str(reference),
+                identity_route='pulid', steps=1, seed=7,
+                width=512, height=512)
+            self.assertIsNotNone(image)
+            self.assertEqual(adapter.pulid_used['method'],
+                             'fidelity')
+            self.assertEqual(adapter.pulid_used['alignment'],
+                             'norm_crop2')
+            import studio_pulid
+            dims = studio_pulid.unet_attn2_inner_dims(
+                adapter.pipe.unet)
+            self.assertIsNotNone(dims)
+            model = adapter._get_pulid_model()
+            shapes = {name: tuple(linear.weight.shape)
+                      for name, linear in model.to_kvs.items()}
+            self.assertEqual(
+                studio_pulid.pulid_shape_problems(shapes, dims),
+                [])
+        self._run(setup, subject)
+
+    def test_leg3_detailer_against_both_builds(self):
+        def setup():
+            adapter, variant = self._canary_adapter()
+            _e, _w, reference = self._canary_paths()
+            return adapter, variant, reference
+
+        def subject(ctx):
+            adapter, variant, reference = ctx
+            target = Image.open(reference).convert('RGB')
+            # (a) the plain build the load produced.
+            _img, report = adapter.detail_faces(target)
+            self.assertEqual(report['status'], 'detailed')
+            # (b) a FaceID build: the redraw must re-key to a
+            # clean faceid=False build of the same LoRA instead
+            # of dying on the UNet's ip_image_proj config (the
+            # PR #91 canary's leg 3 failure).
+            adapter._ensure_variant(variant, faceid=True,
+                                    lora=None)
+            self.assertTrue(adapter._build_faceid)
+            _img, report = adapter.detail_faces(target)
+            self.assertEqual(report['status'], 'detailed')
+            self.assertFalse(adapter._build_faceid)
+        self._run(setup, subject)
+
+    def test_leg4_recognizer_provenance(self):
+        def setup():
+            _e, _w, reference = self._canary_paths()
+            import insightface  # noqa: F401
+            from studio_model_swap import auditor_root
+            return reference, auditor_root()
+
+        def subject(ctx):
+            reference, root = ctx
+            import insightface
+            import numpy as np
+            app = insightface.app.FaceAnalysis(
+                name='antelopev2', root=str(root),
+                providers=['CPUExecutionProvider'])
+            app.prepare(ctx_id=-1, det_size=(640, 640))
+            import cv2
+            faces = app.get(cv2.imread(str(reference)))
+            self.assertTrue(faces)
+            face = max(faces, key=lambda f: (
+                f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+            adapter = SdxlAdapter()
+            vector = adapter._pulid_embedding(reference)
+            self.assertTrue(np.allclose(
+                vector, [float(v) for v in face.embedding],
+                atol=1e-5))
+            # The raw vector is NOT unit-norm (that is the
+            # point); and the FaceID route still serves its own
+            # buffalo_l normed vector, untouched.
+            norm = float(np.linalg.norm(vector))
+            self.assertGreater(abs(norm - 1.0), 0.5)
+            faceid = adapter._face_embedding(reference)
+            self.assertAlmostEqual(
+                float(np.linalg.norm(faceid)), 1.0, places=3)
+        self._run(setup, subject)
 
 
 if __name__ == '__main__':
