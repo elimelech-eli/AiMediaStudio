@@ -14,6 +14,54 @@ class QueueTests(unittest.TestCase):
   self.hub.studio=lambda w:st;self.queue=JobQueue(self.hub);self.queue.available_gpu=lambda row:True
  def submit(self,engine='video'):
   return self.queue.enqueue(self.w,engine,dict(prompt='Original prompt',text='Original script',model_spec={'id':'original'},context_snapshot={'revision':2}))
+ def _settle_order_events(self):
+  # Shared recorder for the emit-order pins: wraps the
+  # diagnostics record and the queue save with markers on one
+  # timeline. Returns (events, patchers) -- start the
+  # patchers, run the settle, stop them, read the timeline.
+  from unittest import mock
+  from studio_diagnostics import LOG
+  events=[]
+  def record(*a,**kw):
+   events.append(('record',a[2] if len(a)>2 else kw.get('message','')))
+   return 'event-id'
+  def save():
+   events.append(('save',''))
+  return events,[mock.patch.object(LOG,'record',record),mock.patch.object(self.queue,'save',save)]
+ def test_direct_settle_records_before_it_saves(self):
+  # The emit-order defect (Wan hardening): settle_terminal
+  # saved the row terminal and only then recorded its
+  # diagnostics line, so a reader could observe the settle
+  # while its evidence was still in flight -- the window
+  # the Wan settle test caught under load. LOG.record
+  # appends synchronously; recorded first, the line is a
+  # precondition of the observable settle. Pin the order:
+  # the record lands immediately before the save.
+  self.submit();self.queue.tick()
+  row=self.queue.doc['jobs'][0];self.assertEqual(row['status'],'running')
+  events,patchers=self._settle_order_events()
+  for p in patchers:p.start()
+  try:self.assertTrue(self.queue.settle_terminal(row['id'],'failed','boom'))
+  finally:
+   for p in patchers:p.stop()
+  kinds=[kind for kind,_ in events]
+  self.assertEqual(kinds,['record','save'])
+  self.assertIn('settled directly',events[0][1])
+ def test_poll_settle_records_before_it_saves(self):
+  # The same inversion lived in tick's poll settle (the
+  # backstop every non-Wan finish relies on): save first,
+  # record after. Same pin, driven through the poll: the
+  # 'settled from the job file' record lands immediately
+  # before the save that makes the settle observable.
+  self.submit();self.queue.tick()
+  events,patchers=self._settle_order_events()
+  for p in patchers:p.start()
+  try:self.queue.tick()
+  finally:
+   for p in patchers:p.stop()
+  hits=[i for i,(kind,msg) in enumerate(events) if kind=='record' and 'settled from the job file' in msg]
+  self.assertEqual(len(hits),1)
+  self.assertEqual(events[hits[0]+1][0],'save')
  def test_snapshots_fifo_and_one_running(self):
   a=self.submit();b=self.submit('voice');self.assertEqual(a['status'],'queued');self.queue.tick();self.assertEqual(len(self.launched),1);self.queue.tick();self.assertEqual(len(self.launched),1);self.queue.tick();self.assertEqual(len(self.launched),2);self.assertEqual(self.launched[1][0],'voice');self.assertEqual(self.launched[0][1]['_queued_id'],a['id'])
  def _deny_job_reads(self,job_file,denials):

@@ -92,11 +92,21 @@ class JobQueue:
   with self.lock:
    row=next((j for j in self.doc['jobs'] if j['id']==job_id),None)
    if row is None or row['status'] not in ('running','cancelling','pausing'):return False
+   # Emit BEFORE the settle becomes observable (the emit-order
+   # defect, Wan hardening): this saved the row first and
+   # recorded after, so a reader could watch the row land
+   # terminal while its diagnostics line was still in flight
+   # -- the window the Wan settle test caught under load.
+   # LOG.record appends synchronously, so recording first
+   # makes the line a precondition of the observable settle.
+   # If the save then fails, the finish path's own failed-
+   # settle record keeps the line from standing alone, and
+   # the poll remains the backstop.
+   from studio_diagnostics import LOG
+   LOG.record('info','queue','Queue row settled directly by the finish path (%s)' % status,workspace=row['workspace'],job=job_id,details=message or None)
    row.update(status=status,finished=time.time(),message=message,phase='')
    if elapsed is not None:row['elapsed']=elapsed
    self.save()
-   from studio_diagnostics import LOG
-   LOG.record('info','queue','Queue row settled directly by the finish path (%s)' % status,workspace=row['workspace'],job=job_id,details=message or None)
    return True
  def _drain_finished_image(self,row,actual):
   """Drain a finished image job's record from its producer
@@ -532,16 +542,20 @@ class JobQueue:
        if media:actual['media']=media;atomic(self.file(running),actual)
       if media:running['media']=media
      if self.thermal_job==running['id'] and actual['status']=='paused':running.update(phase=self._cooling_phase(thermal),message='Checkpoint saved; GPU released while cooling')
-     self.save()
      # The polled settle speaks (PR #86): this mirror used to be
      # the ONLY settle for thread-side finishes and it logged
      # nothing, so a stale downstream read of a settled job
      # could not be refuted from the log. Every settle -- this
      # one and the finish paths' direct settle -- now leaves a
-     # line under the job's action GUID.
+     # line under the job's action GUID. The line is recorded
+     # BEFORE the save below, for the direct settle's reason
+     # (the emit-order defect, Wan hardening): the evidence
+     # is a precondition of the observable settle, never a
+     # consequence racing behind it.
      from studio_diagnostics import LOG,action_scope
      with action_scope(running.get('action')):
       LOG.record('info','queue','Queue row settled from the job file (%s)' % actual['status'],workspace=running['workspace'],job=running['id'],details=actual.get('message') or None)
+     self.save()
     else:
      stage,progress=actual.get('phase'),actual.get('progress')
      if running['engine']=='video' and not stage:
