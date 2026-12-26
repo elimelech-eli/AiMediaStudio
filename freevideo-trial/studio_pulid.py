@@ -405,6 +405,25 @@ def pulid_attention_addition(q, ip_k, ip_v, out, weight,
     return out_ip.to(out.dtype)
 
 
+def attn_head_dim(attn):
+    """Per-head width of a diffusers Attention module. The
+    PuLID reference port reads attn.head_dim because the
+    ComfyUI attention classes it was written against carry
+    that attribute; the vendored diffusers 0.40 Attention
+    does NOT (verified against the real class on the unified
+    stack, 2026-12-26: it exposes heads and inner_dim, and
+    hasattr(attn, 'head_dim') is False -- the ported read
+    killed the PR #93 deploy canary's leg 2 mid-generate
+    with AttributeError). Honor an explicit head_dim when a
+    class provides one; otherwise derive inner_dim // heads,
+    which is exactly the width the q projection's view
+    requires (to_q emits inner_dim columns across heads)."""
+    head_dim = getattr(attn, 'head_dim', None)
+    if head_dim:
+        return int(head_dim)
+    return int(attn.inner_dim) // int(attn.heads)
+
+
 class PulidAttnProcessor:
     """Wraps one cross-attention (attn2) processor with the
     PuLID addition for one layer index. Installed per job by
@@ -434,7 +453,7 @@ class PulidAttnProcessor:
         kv_uncond = self.state.kv_uncond[self.layer_index]
         ip_k, ip_v = self._align(kv_cond, kv_uncond, batch)
         q = attn.to_q(hidden_states)
-        q = q.view(batch, -1, attn.heads, attn.head_dim)
+        q = q.view(batch, -1, attn.heads, attn_head_dim(attn))
         q = q.transpose(1, 2)
         return out + pulid_attention_addition(
             q, ip_k, ip_v, out, self.state.weight,

@@ -38,6 +38,22 @@ def shape(*dims):
 # Part A: the job contract (parameters, presets, guidance)
 
 class PulidParamTests(unittest.TestCase):
+    def test_unload_signature_requires_the_model_id(self):
+        """PR #94 contract pin (CI-runnable half of the
+        canary teardown fix): SdxlAdapter.unload must keep
+        requiring exactly the model_id the canary helper
+        passes to its cleanup registration. If this
+        signature ever grows a default or changes shape,
+        the teardown contract is re-decided here, in the
+        PR -- not discovered in a canary teardown."""
+        import inspect
+        params = list(inspect.signature(
+            SdxlAdapter.unload).parameters.values())
+        self.assertEqual([p.name for p in params],
+                         ['self', 'model_id'])
+        self.assertIs(params[1].default,
+                      inspect.Parameter.empty)
+
     def test_defaults_are_the_briefs(self):
         spec = validate_pulid_params()
         self.assertEqual(spec['method'], 'fidelity')
@@ -596,6 +612,51 @@ class PulidRealStackTests(unittest.TestCase):
             q, k, k, out, 1.0, 'ortho_v2', torch)
         self.assertEqual(tuple(add.shape), (1, 16, 1280))
 
+    def test_processor_runs_on_real_diffusers_attention(self):
+        """PR #94 (PR #93 canary leg-2 SUBJECT-FAIL): the
+        PuLID processor must run against the REAL diffusers
+        Attention class from the vendored stack, not a
+        stand-in grown to carry whatever attributes the
+        processor reads. Every fake in this suite's history
+        had a head_dim because the ported code asked for
+        one; the real vendored Attention has none (heads +
+        inner_dim only), so the first real generate died
+        with AttributeError inside the canary. Construct
+        the real class, wrap its real processor, and call
+        the PuLID processor end to end on CPU tensors."""
+        import torch
+        from diffusers.models.attention_processor import \
+            Attention
+        attn = Attention(query_dim=32, cross_attention_dim=32,
+                         heads=4, dim_head=8)
+        self.assertFalse(hasattr(attn, 'head_dim'))
+        self.assertEqual(studio_pulid.attn_head_dim(attn), 8)
+        spec = validate_pulid_params()
+        kv = [(torch.randn(1, 3, 32), torch.randn(1, 3, 32))]
+        state = studio_pulid.PulidApplyState(spec, kv, kv)
+        self.assertTrue(state.active())
+        processor = studio_pulid.PulidAttnProcessor(
+            attn.processor, state, 0, torch)
+        hidden = torch.randn(2, 5, 32)
+        encoder = torch.randn(2, 7, 32)
+        out = processor(attn, hidden,
+                        encoder_hidden_states=encoder)
+        self.assertEqual(tuple(out.shape), (2, 5, 32))
+
+    def test_real_adapter_unload_takes_the_model_id(self):
+        """PR #94 (PR #93 canary legs 2/3 HARNESS-ERROR):
+        the canary helper registered adapter.unload as a
+        bare cleanup while the real SdxlAdapter.unload
+        requires the model id, so teardown died with
+        TypeError after the subjects ran. Exercise the
+        exact call the fixed helper now registers, against
+        the real adapter class: unload with the variant id
+        on a never-loaded adapter is a clean no-op sweep."""
+        adapter = SdxlAdapter()
+        adapter.unload('image-sdxl-realvis')
+        self.assertIsNone(adapter.pipe)
+        self.assertIsNone(adapter.loaded)
+
     def test_eva_tower_strict_loads_reference_grammar(self):
         """PR #92 (PLAN T1): the synthetic checkpoint is built
         from the committed MANIFEST of the real checkpoint's
@@ -1128,7 +1189,12 @@ class PulidCanaryLegTests(unittest.TestCase):
         entry = Models(root).resolved_entry(variant)
         adapter = SdxlAdapter()
         adapter.load(variant, entry)
-        self.addCleanup(adapter.unload)
+        # PR #94: SdxlAdapter.unload requires the model id;
+        # registering the bare method made every leg's
+        # teardown call unload() with no argument and die
+        # with TypeError AFTER the subject had run (PR #93
+        # deploy canary, legs 2 and 3). Pass the variant.
+        self.addCleanup(adapter.unload, variant)
         return adapter, variant
 
     def test_leg2_arming_end_to_end(self):
