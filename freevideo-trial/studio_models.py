@@ -113,6 +113,47 @@ CATALOG={
  # literal; its real footprint is system RAM (fp32 weights),
  # declared ram_mib.
  'image-sdxl-faceid-clip-vith':dict(engine='image-sdxl',name='SDXL · FaceID Plus CLIP ViT-H/14 image encoder (deluxe identity)',repo='h94/IP-Adapter',revision='018e402774aeeddd60609b4ecdb7e298259dc729',file='models/image_encoder/model.safetensors',files=['models/image_encoder/config.json','models/image_encoder/model.safetensors'],license='Apache 2.0 (adapter code); checkpoint terms per model card',gpu_mib=0,ram_mib=3072,kind='image',adapter='sdxl-diffusers',precision='fp32',loader={'offload':'cpu','runtime':'clip-image-encoder'},component='faceid-clip-encoder',optional=True,clip_config={'hidden_size':1280,'image_size':224,'patch_size':14,'num_hidden_layers':32,'projection_dim':1024}),
+ # --- PuLID identity (PR #91, 2026-12-26): the SECOND SDXL
+ # identity route, added beside FaceID under Eli's side-by-side
+ # law -- FaceID's rows and paths are untouched, a job selects
+ # exactly one route (settings.identity_route), and the study
+ # behind the choice is research_notes/sdxl-proper-use-study-
+ # 20261226-1103/report.md section 4.4 (PuLID: top-tier identity
+ # with the least collateral damage of the tuning-free routes;
+ # method 'fidelity', weight 1.0, window 0.0-1.0). Both rows are
+ # OPTIONAL components (the deluxe FaceID CLIP precedent above):
+ # SDXL jobs resolve and run without them, and a job that
+ # SELECTS PuLID without them installed gets the adapter's
+ # named 'not installed' refusal at job time -- never a crash,
+ # never a silent fallback to FaceID. Both run CPU-side and
+ # short-lived per job (the residency story is studio_pulid's
+ # docstring), so gpu_mib=0 is literal, like the CLIP row; the
+ # real footprints are system RAM, declared as ram_mib.
+ # The adapter weights are the huchenlei conversion of the
+ # official PuLID SDXL release into IP-Adapter format (the file
+ # the reference port, cubiq/PuLID_ComfyUI, loads). SOURCE
+ # VERIFIED against the repo's own HF API listing on
+ # 2026-12-26: huchenlei/ipadapter_pulid @ 810eab2a, exactly one
+ # weights file, ip-adapter_pulid_sdxl_fp16.safetensors,
+ # 791,372,856 bytes, sha256 b258a5cd2c0c7d35f4d3e59909d764
+ # 8498686afae4d0c74917e9c47d7704fbf5, license Apache 2.0 (the
+ # repo's own cardData). plan() re-pins size+SHA from that same
+ # listing at install time, as for every row.
+ 'image-sdxl-pulid':dict(engine='image-sdxl',name='SDXL · PuLID identity adapter (fidelity)',repo='huchenlei/ipadapter_pulid',revision='810eab2a6746efb73ed7f2502bf46b1c453d5cf1',file='ip-adapter_pulid_sdxl_fp16.safetensors',files=['ip-adapter_pulid_sdxl_fp16.safetensors'],license='Apache 2.0',gpu_mib=0,ram_mib=1024,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'cpu','runtime':'pulid-id-encoder'},component='pulid',optional=True),
+ # The EVA-CLIP half of PuLID's encoder pair: EVA02-CLIP-L-14-
+ # 336's vision tower produces the pooled feature and the 5
+ # intermediate hidden states the IDEncoder consumes. SOURCE
+ # VERIFIED against the repo's own HF API listing on
+ # 2026-12-26: QuanSun/EVA-CLIP @ 11afd202, file
+ # EVA02_CLIP_L_336_psz14_s6B.pt, 856,461,210 bytes, sha256
+ # 84c3a17a228c567a155259b2245b0b59072bf7da510260a0a02ec54
+ # de6d50b05, license MIT (the repo's cardData). The .pt is a
+ # plain tensor state dict; the adapter loads it weights_only
+ # (studio_pulid.load_eva_vision) -- arbitrary pickle execution
+ # is never accepted. eva_config declares the architecture the
+ # adapter asserts at construction (width/depth/embed from the
+ # checkpoint's own shapes; a mismatch fails named there).
+ 'image-sdxl-pulid-eva-clip':dict(engine='image-sdxl',name='SDXL · PuLID EVA-CLIP L-14-336 image encoder',repo='QuanSun/EVA-CLIP',revision='11afd202f2ae80869d6cef18b1ec775e79bd8d12',file='EVA02_CLIP_L_336_psz14_s6B.pt',files=['EVA02_CLIP_L_336_psz14_s6B.pt'],license='MIT',gpu_mib=0,ram_mib=2048,kind='image',adapter='sdxl-diffusers',precision='fp32',loader={'offload':'cpu','runtime':'pulid-eva-clip'},component='pulid-eva-clip',optional=True,eva_config={'image_size':336,'patch_size':14,'width':1024,'depth':24,'embed_dim':768}),
  # A diffusers folder model: 'files' pins exactly the pair
  # ControlNetModel.from_pretrained consumes (config.json + the
  # weights bin) out of the repo's several weight files.
