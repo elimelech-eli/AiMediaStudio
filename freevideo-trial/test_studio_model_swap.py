@@ -53,8 +53,10 @@ class FakeAdapter:
         return self.ready_after_load and self.loaded == model_id
 
 
-def entry(adapter='fake', vram=2000):
-    return {'adapter': adapter, 'vram_mib': vram, 'gpu_mib': vram}
+def entry(adapter='fake', vram=2000, **kw):
+    row = {'adapter': adapter, 'vram_mib': vram, 'gpu_mib': vram}
+    row.update(kw)
+    return row
 
 
 class RegistryTests(unittest.TestCase):
@@ -68,6 +70,15 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(row['vram_mib'], row['gpu_mib'], row['id'])
             self.assertIn(row['kind'], ('image', 'video', 'voice',
                                          'vision', 'writing'))
+
+    def test_wan_row_declares_its_own_safety_margin(self):
+        # The per-row margin must survive registry resolution --
+        # the queue's ensure() reads the RESOLVED entry, so a
+        # catalog field that normalization drops would be a
+        # silent no-op (the exact failure shape this pins).
+        row = registry_entry('video-wan22-ti2v-5b')
+        self.assertEqual(row['safety_mib'], 512)
+        self.assertIsNone(registry_entry('hermes-q4')['safety_mib'])
 
     def test_legacy_entries_keep_consumers_shape(self):
         row = registry_entry('hermes-q4')
@@ -169,6 +180,32 @@ class SwapProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(SwapError, 'insufficient'):
             residency.ensure('a', entry(vram=2000))  # 2000+1024 > 2900
         self.assertEqual(adapter.loads, [])
+
+    def test_entry_safety_mib_overrides_the_global_margin(self):
+        # The Wan disease (2026-12-27): footprint 6800 + the
+        # global 1024 = 7824 -- all but 368 MiB of an 8 GB card,
+        # which a live desktop cannot reliably give (measured
+        # gate failures at 7574 / 7785 / 7646 MiB free, one by
+        # 39 MiB). A row declaring its own safety_mib is gated
+        # on THAT margin, and the refusal names it.
+        residency, adapter = self.make(free=6800 + 512 - 1)
+        with self.assertRaisesRegex(SwapError, 'safety 512'):
+            residency.ensure('a', entry(vram=6800, safety_mib=512))
+        self.assertEqual(adapter.loads, [])
+        residency, adapter = self.make(free=6800 + 512)
+        residency.ensure('a', entry(vram=6800, safety_mib=512))
+        self.assertEqual(adapter.loads, ['a'])
+
+    def test_entry_without_safety_mib_keeps_the_global_margin(self):
+        # Side by side: a row declaring nothing is gated on the
+        # residency-wide 1024 exactly as before this change.
+        residency, adapter = self.make(free=2000 + 1024 - 1)
+        with self.assertRaisesRegex(SwapError, 'insufficient'):
+            residency.ensure('a', entry(vram=2000))
+        self.assertEqual(adapter.loads, [])
+        residency, adapter = self.make(free=2000 + 1024)
+        residency.ensure('a', entry(vram=2000))
+        self.assertEqual(adapter.loads, ['a'])
 
     def test_load_failure_fails_clean(self):
         residency, adapter = self.make(fail_load='boom')
