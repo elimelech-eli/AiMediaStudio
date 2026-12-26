@@ -294,16 +294,20 @@ FACEID_PROJECTION_NONE = 'none (no reference)'
 #
 # Residency (the 8GB story, studio_pulid's docstring carries the
 # full account): the PuLID encoders are CPU-resident and
-# short-lived per job -- InsightFace through the SAME buffalo_l
-# plumbing _face_embedding already runs (the brief's explicit
-# directive; PuLID was trained on antelopev2, and the fixture
-# records that substitution as a canary question, not a secret),
-# the EVA tower + IDEncoder + To_KV on CPU computing the job's
-# per-layer K/V once; only those K/V tensors ride the card
-# during sampling. The components are OPTIONAL catalog rows
-# (the deluxe-CLIP precedent): a job that selects PuLID without
-# them installed gets the house-standard refusal at job time --
-# named, never a crash, never a silent fallback to FaceID.
+# short-lived per job -- InsightFace through the route's OWN
+# antelopev2 entry point (PR #92: PR #91 ran PuLID's ArcFace
+# half through FaceID's buffalo_l plumbing and fed the NORMED
+# vector; both were wrong -- PuLID was trained on antelopev2's
+# RAW glintr100 embedding, and the two packs' spaces are
+# unrelated, cross-space cosine 0.0071 at the PR #91 canary.
+# The PuLID entry point never falls back to buffalo_l; FaceID
+# keeps buffalo_l untouched), the EVA tower + IDEncoder + To_KV
+# on CPU computing the job's per-layer K/V once; only those K/V
+# tensors ride the card during sampling. The components are
+# OPTIONAL catalog rows (the deluxe-CLIP precedent): a job that
+# selects PuLID without them installed gets the house-standard
+# refusal at job time -- named, never a crash, never a silent
+# fallback to FaceID.
 
 PULID_COMPONENT = 'pulid'
 PULID_EVA_COMPONENT = 'pulid-eva-clip'
@@ -716,7 +720,26 @@ class SdxlAdapter:
         self._controlnet_installed = False
         self.variant_switches = []    # stated record of every switch
         self._face_app = None
+        # Per-pack InsightFace apps (PR #92): FaceID's buffalo_l
+        # and PuLID's antelopev2 are separate FaceAnalysis
+        # instances, cached apart -- one pack's app must never
+        # serve the other route. _face_app above stays as the
+        # historical attribute (the buffalo_l app, when built).
+        self._face_apps = {}
+        # Embedding cache keys carry (reference, pack, kind)
+        # since PR #92: a PuLID job (antelopev2, raw) and a
+        # FaceID job (buffalo_l, normed) sharing one reference
+        # must never read each other's vector.
         self._embedding_cache = {}
+        # The full LoRA dict of the most recent generate() (PR
+        # #92): the detailer re-keys to a faceid=False build of
+        # the SAME job LoRA, and the triple (path/SHA) lives
+        # only in the job's dict, not in the build key.
+        self._job_lora = None
+        # Which alignment path produced the latest PuLID EVA
+        # crop ('norm_crop2' | 'bbox_fallback'; PR #92) --
+        # stamped onto the job record via pulid_used.
+        self._pulid_alignment = None
         # FaceID projection state, readable off the adapter (the
         # job record's window onto the swap): None until a build
         # decides, FACEID_PROJECTION_NONE on a reference-less
@@ -1430,32 +1453,55 @@ class SdxlAdapter:
             'reference image must be a file path or a PIL image, '
             'got %s' % type(reference).__name__)
 
-    def _embedding_inprocess(self, image_path):
-        """buffalo_l normed_embedding of the largest face, or None
-        when no face is detected. Raises when the stack or the
-        pack is unavailable in this process."""
+    def _insightface_app(self, pack_name):
+        """The cached FaceAnalysis for one InsightFace pack
+        under the auditor root (PR #92: per-pack cache -- the
+        PuLID route's antelopev2 app and FaceID's buffalo_l app
+        are separate instances; neither serves the other route).
+        Raises when the pack is not installed."""
+        app = self._face_apps.get(pack_name)
+        if app is not None:
+            return app
         root = auditor_root()
-        pack = root / 'models' / 'buffalo_l'
+        pack = root / 'models' / pack_name
         if not pack.is_dir():
             raise RuntimeError(
-                'buffalo_l pack not installed under the auditor '
-                'root: %s' % pack)
-        import cv2
+                '%s pack not installed under the auditor root: %s'
+                % (pack_name, pack))
         import insightface
-        if self._face_app is None:
-            self._face_app = insightface.app.FaceAnalysis(
-                name='buffalo_l', root=str(root),
-                providers=['CPUExecutionProvider'])
-            self._face_app.prepare(ctx_id=-1, det_size=(640, 640))
+        app = insightface.app.FaceAnalysis(
+            name=pack_name, root=str(root),
+            providers=['CPUExecutionProvider'])
+        app.prepare(ctx_id=-1, det_size=(640, 640))
+        self._face_apps[pack_name] = app
+        if pack_name == 'buffalo_l':
+            self._face_app = app
+        return app
+
+    def _largest_face(self, pack_name, image_path):
+        """The largest detected face of one image under one
+        pack's analysis, or None when no face is detected.
+        Raises when the stack, the pack, or the image is
+        unavailable."""
+        import cv2
+        app = self._insightface_app(pack_name)
         image = cv2.imread(str(image_path))
         if image is None:
             raise RuntimeError('reference image unreadable: %s'
                                % image_path)
-        faces = self._face_app.get(image)
+        faces = app.get(image)
         if not faces:
             return None
-        face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0])
+        return max(faces, key=lambda f: (f.bbox[2] - f.bbox[0])
                    * (f.bbox[3] - f.bbox[1]))
+
+    def _embedding_inprocess(self, image_path):
+        """buffalo_l normed_embedding of the largest face, or None
+        when no face is detected. Raises when the stack or the
+        pack is unavailable in this process."""
+        face = self._largest_face('buffalo_l', image_path)
+        if face is None:
+            return None
         return [float(v) for v in face.normed_embedding]
 
     def _embedding_subprocess(self, image_path):
@@ -1496,13 +1542,14 @@ class SdxlAdapter:
 
     def _face_embedding(self, reference):
         """The reference face's buffalo_l normed_embedding (512
-        floats), cached per reference. In-process first, auditor
-        venv subprocess on failure; both failing, or no face in
-        the reference, is a stated SwapError."""
+        floats), cached per (reference, pack, kind). In-process
+        first, auditor venv subprocess on failure; both failing,
+        or no face in the reference, is a stated SwapError."""
         key, image_path, is_temp = self._reference_file(reference)
+        cache_key = (key, 'buffalo_l', 'normed')
         try:
-            if key in self._embedding_cache:
-                return self._embedding_cache[key]
+            if cache_key in self._embedding_cache:
+                return self._embedding_cache[cache_key]
             errors = []
             pos = None
             try:
@@ -1528,7 +1575,59 @@ class SdxlAdapter:
                 raise SwapError(
                     'FaceID embedding must be 512 floats (buffalo_l '
                     'normed_embedding), got %d' % len(pos))
-            self._embedding_cache[key] = pos
+            self._embedding_cache[cache_key] = pos
+            return pos
+        finally:
+            if is_temp:
+                try:
+                    image_path.unlink()
+                except OSError:
+                    pass
+
+    def _pulid_embedding(self, reference):
+        """The PuLID route's ArcFace half (PR #92): the largest
+        face's RAW antelopev2 embedding (face.embedding, NOT
+        normed_embedding), cached per (reference, pack, kind).
+
+        PuLID was trained on exactly this vector: both reference
+        implementations feed `face.embedding` from an
+        antelopev2 FaceAnalysis (official pulid/pipeline.py,
+        cubiq pulid.py), and only the EVA half is normalized
+        before the concat. PR #91 fed buffalo_l's normed vector
+        instead -- wrong pack AND wrong scale, an
+        out-of-distribution input by construction (the packs'
+        spaces are unrelated; the PR #91 canary measured a
+        cross-space cosine of 0.0071, which is what unrelated
+        bases produce and carries no identity information).
+
+        In-process ONLY, and NO buffalo_l fallback, ever: the
+        fallback is precisely the bug class this entry point
+        exists to close. A missing pack, a failed analysis, or
+        no face in the reference is a stated SwapError."""
+        key, image_path, is_temp = self._reference_file(reference)
+        cache_key = (key, 'antelopev2', 'raw')
+        try:
+            if cache_key in self._embedding_cache:
+                return self._embedding_cache[cache_key]
+            try:
+                face = self._largest_face('antelopev2', image_path)
+            except Exception as exc:
+                raise SwapError(
+                    'PuLID antelopev2 embedding failed for the '
+                    'reference image (%s); the PuLID route never '
+                    'falls back to buffalo_l' % exc)
+            if face is None:
+                raise SwapError(
+                    'no face found in the reference image; PuLID '
+                    'identity cannot be computed (a reference with '
+                    'no detectable face is a stated failure, never '
+                    'a silent identity-less generation)')
+            pos = [float(v) for v in face.embedding]
+            if len(pos) != 512:
+                raise SwapError(
+                    'PuLID embedding must be 512 floats '
+                    '(antelopev2 raw embedding), got %d' % len(pos))
+            self._embedding_cache[cache_key] = pos
             return pos
         finally:
             if is_temp:
@@ -1589,31 +1688,35 @@ class SdxlAdapter:
                 raise SwapError(str(exc))
         return self._eva_clip
 
-    def _aligned_face_crop(self, image_path):
-        """The largest face's 512px landmark-aligned crop (PIL
-        RGB), or None when no face is detected. Uses the SAME
-        auditor-root buffalo_l FaceAnalysis the FaceID embedding
-        path builds (cached on self._face_app); alignment is
-        InsightFace's own norm_crop2 -- see studio_pulid's
-        docstring for the stated facexlib deviation."""
-        root = auditor_root()
-        pack = root / 'models' / 'buffalo_l'
-        if not pack.is_dir():
-            raise RuntimeError(
-                'buffalo_l pack not installed under the auditor '
-                'root: %s' % pack)
+    def _aligned_face_crop(self, image_path, pack='buffalo_l'):
+        """The largest face's 512px landmark-aligned crop as
+        (PIL RGB image, alignment), or None when no face is
+        detected. alignment names the path that produced the
+        crop: 'norm_crop2' (InsightFace's own landmark
+        alignment) or 'bbox_fallback' (the margin crop) -- the
+        caller stamps it on the job record, because a silent
+        alignment downgrade is the same landmine family as a
+        silent pack fallback (PR #92, PLAN T4).
+
+        The pack selects the analysis the landmarks come from:
+        the PuLID route passes 'antelopev2' so its crop and its
+        embedding come from the SAME analysis (the references
+        align from antelopev2 detection); the default keeps the
+        historical buffalo_l behavior for any other caller.
+
+        PR #92 fix: the pinned insightface's face_align.
+        norm_crop2 returns a TUPLE (warped, M) -- PR #91 passed
+        the return value straight into cv2.cvtColor and every
+        PuLID job would have died on it (the PR #91 canary's
+        leg 2 found it in production code, not in its harness).
+        """
         import cv2
-        import insightface
-        if self._face_app is None:
-            self._face_app = insightface.app.FaceAnalysis(
-                name='buffalo_l', root=str(root),
-                providers=['CPUExecutionProvider'])
-            self._face_app.prepare(ctx_id=-1, det_size=(640, 640))
+        app = self._insightface_app(pack)
         image = cv2.imread(str(image_path))
         if image is None:
             raise RuntimeError('reference image unreadable: %s'
                                % image_path)
-        faces = self._face_app.get(image)
+        faces = app.get(image)
         if not faces:
             return None
         face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0])
@@ -1621,15 +1724,21 @@ class SdxlAdapter:
         from PIL import Image
         try:
             from insightface.utils import face_align
-            crop = face_align.norm_crop2(
+            crop, _matrix = face_align.norm_crop2(
                 image, landmark=face.kps, image_size=512)
-        except Exception:
+            alignment = 'norm_crop2'
+        except Exception as exc:
+            LOG.warning(
+                'face alignment via norm_crop2 failed (%s); '
+                'falling back to the bbox margin crop -- the '
+                'downgrade is stamped on the job record', exc)
             x1, y1, x2, y2 = (int(v) for v in face.bbox)
             margin = int(0.35 * max(x2 - x1, y2 - y1))
             crop = image[max(0, y1 - margin):y2 + margin,
                          max(0, x1 - margin):x2 + margin]
+            alignment = 'bbox_fallback'
         return Image.fromarray(
-            cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+            cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)), alignment
 
     def _pulid_eva_features(self, reference):
         """The reference's EVA-CLIP features: (pooled, hidden) --
@@ -1641,14 +1750,25 @@ class SdxlAdapter:
         try:
             if key in self._pulid_feature_cache:
                 return self._pulid_feature_cache[key]
-            crop = self._aligned_face_crop(image_path)
-            if crop is None:
+            aligned = self._aligned_face_crop(
+                image_path, pack='antelopev2')
+            if aligned is None:
                 raise SwapError(
                     'no face found in the reference image; '
                     'PuLID identity cannot be computed (a '
                     'reference with no detectable face is a '
                     'stated failure, never a silent identity-'
                     'less generation)')
+            crop, alignment = aligned
+            # The alignment path is part of the record (PLAN
+            # T4): stamped on the adapter for generate() to
+            # copy onto pulid_used, and logged when it is the
+            # fallback -- never a silent downgrade.
+            self._pulid_alignment = alignment
+            if alignment != 'norm_crop2':
+                LOG.warning(
+                    'PuLID EVA crop for %s used alignment %s',
+                    image_path, alignment)
             import numpy as np
             import torch
             import studio_pulid
@@ -1657,6 +1777,17 @@ class SdxlAdapter:
             resized = crop.resize(
                 (studio_pulid.EVA_IMAGE_SIZE,
                  studio_pulid.EVA_IMAGE_SIZE), _Image.BICUBIC)
+            # Whole-crop GRAYSCALE before EVA (PR #92, PLAN
+            # T5.1): both references feed EVA a grayscale face
+            # (their BiSeNet parse whites the background and
+            # grays everything else, and the IDEncoder was
+            # trained on features of exactly that input). The
+            # face region of an aligned crop -- the semantically
+            # dominant region -- now matches the reference
+            # exactly; the background stays natural-gray instead
+            # of white (full BiSeNet parity is the named
+            # follow-up in the fixture, not this PR).
+            resized = resized.convert('L').convert('RGB')
             array = np.asarray(resized).astype('float32') / 255.0
             tensor = torch.from_numpy(array).permute(
                 2, 0, 1).unsqueeze(0)
@@ -1688,7 +1819,7 @@ class SdxlAdapter:
         import torch
         import studio_pulid
         model = self._get_pulid_model()
-        arcface = self._face_embedding(reference_image)
+        arcface = self._pulid_embedding(reference_image)
         pooled, hidden = self._pulid_eva_features(reference_image)
         id_cond = torch.tensor([list(arcface) + list(pooled)],
                                dtype=torch.float32)
@@ -1725,6 +1856,28 @@ class SdxlAdapter:
                 'pulid_pinned_api.json does not hold for this '
                 'build, so no processor was armed'
                 % (len(indices), len(names)))
+        # The SHAPE SEQUENCE rides the count (PR #92, PLAN
+        # T5.5): count equality cannot detect a same-dimension
+        # permutation between the weights' index order and the
+        # UNet's processor order, so each weights index's
+        # projection output dim must equal the resident attn2
+        # module's inner dim, in order. Unverifiable only
+        # against a test double (no get_submodule); a real
+        # diffusers UNet always introspects.
+        unet_dims = studio_pulid.unet_attn2_inner_dims(
+            self.pipe.unet)
+        if unet_dims is not None:
+            shapes = {
+                name: tuple(linear.weight.shape)
+                for name, linear in model.to_kvs.items()}
+            problems = studio_pulid.pulid_shape_problems(
+                shapes, unet_dims)
+            if problems:
+                raise SwapError(
+                    'the PuLID layer-enumeration shape sequence '
+                    'does not hold for this build, so no '
+                    'processor was armed: %s'
+                    % '; '.join(problems))
         state = studio_pulid.PulidApplyState(spec, kv_cond,
                                              kv_uncond)
         armed = dict(processors)
@@ -1747,6 +1900,51 @@ class SdxlAdapter:
     # studio_face_detailer (PIL core, house detector); the redraw
     # is the resident SDXL route's img2img form.
 
+    def _ensure_detailer_build(self):
+        """Make the resident build the one the detailer may
+        redraw through (PR #92, PLAN T3): the SAME variant and
+        the SAME job LoRA, with faceid=False.
+
+        Why: attaching FaceID flips the UNet's config to
+        encoder_hid_dim_type='ip_image_proj', and ANY later
+        call through that UNet without image_embeds raises
+        (diffusers' process_encoder_hidden_states check; the
+        PR #91 canary's leg 3 died on exactly this, calling the
+        detailer on the load-default faceid build). A FaceID
+        job that asks for the detailer hits the same wall in
+        production (the finish path runs the pass AFTER the
+        job's own generate(), on the job's build). The redraw
+        must not inherit that UNet state: the detailer is
+        conceptually base model + job LoRA + trigger prompt
+        with NO identity adapter (ADetailer's own model -- a
+        dedicated base-model pass), so re-keying through the
+        same funnel generate() uses is the semantically correct
+        build, not just the safe one. The two alternatives stay
+        rejected for the plan's stated reasons: dummy embeds
+        (the FaceID projection of a zero vector is not zero --
+        phantom identity conditioning in a neutral pass) and
+        unload_ip_adapter around the pass (mutates the resident
+        build's wiring amid the PR #69/#77 state).
+
+        Cost: one rebuild, only when the resident build is a
+        faceid build, and only after the job's own generate()
+        has produced its image -- nothing in flight is
+        disturbed, and the next generate() re-keys for itself
+        anyway. A plain build is NOT rebuilt (no-op path)."""
+        if self.pipe is None or self._load_ctx is None:
+            return
+        if not self._build_faceid:
+            return
+        if self._build_lora is not None \
+                and self._job_lora is None:
+            raise SwapError(
+                'face detailer cannot re-key: the resident '
+                'build carries LoRA %r but the job that '
+                'produced this image left no LoRA record to '
+                'rebuild it with' % (self._build_lora,))
+        self._ensure_variant(self.pipe_variant, faceid=False,
+                             lora=self._job_lora)
+
     def detail_faces(self, image, trigger=None, prompt=None,
                      denoise=None, seed=None, steps=None):
         """Redraw each detected face of a finished generation
@@ -1755,6 +1953,7 @@ class SdxlAdapter:
         self.face_detail_report for the job record. A no-face
         image comes back untouched with status 'no_face'."""
         import studio_face_detailer as detailer
+        self._ensure_detailer_build()
         if denoise is None:
             denoise = detailer.DEFAULT_DENOISE
         text = detailer.detail_prompt(trigger=trigger,
@@ -1816,6 +2015,9 @@ class SdxlAdapter:
         self._load_ctx = None
         self._controlnet_installed = False
         self._face_app = None
+        self._face_apps = {}
+        self._job_lora = None
+        self._pulid_alignment = None
         self.ip_loaded = False
         self.faceid_projection = None
         self._deluxe_available = False
@@ -1925,6 +2127,10 @@ class SdxlAdapter:
                 'lora_scale was supplied without a LoRA; a scale '
                 'with nothing to weight is a stated failure, not '
                 'a silent no-op')
+        # The detailer's re-key (PR #92) needs THIS job's full
+        # LoRA dict after the job completes; the build key only
+        # retains (id, scale). Stated per job, like lora_used.
+        self._job_lora = lora
         # Identity route selection (PR #91): resolved BEFORE the
         # build, because the route is a build input (a pulid job
         # builds faceid=False) and a parameter input (each route
@@ -2085,11 +2291,32 @@ class SdxlAdapter:
                 'weight': pulid_spec['weight'],
                 'start': pulid_spec['start'],
                 'end': pulid_spec['end']}
+            if self._pulid_alignment is not None:
+                # Which alignment produced the EVA crop is part
+                # of what ran (PR #92, PLAN T4).
+                self.pulid_used['alignment'] = \
+                    self._pulid_alignment
 
             def _pulid_step(pipe, step_index, timestep,
                             callback_kwargs, _state=state,
                             _steps=steps):
-                _state.advance(step_index, _steps)
+                # Sigma gating (PR #92): read THIS step's sigma
+                # from the resident scheduler's own table (set
+                # for this call by the time the callback fires);
+                # a pipe double without a scheduler leaves the
+                # state on its fraction fallback.
+                table = None
+                scheduler = getattr(pipe, 'scheduler', None)
+                sigmas = getattr(scheduler, 'sigmas', None) \
+                    if scheduler is not None else None
+                if sigmas is not None and len(sigmas):
+                    table = [float(s) for s in sigmas]
+                sigma = None
+                if table is not None \
+                        and step_index < len(table):
+                    sigma = table[step_index]
+                _state.advance(step_index, _steps, sigma=sigma,
+                               sigmas=table)
                 return callback_kwargs
             kwargs['callback_on_step_end'] = _pulid_step
             kwargs['callback_on_step_end_tensor_inputs'] = \

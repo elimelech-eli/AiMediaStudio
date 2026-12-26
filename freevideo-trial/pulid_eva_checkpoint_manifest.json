@@ -1,0 +1,1918 @@
+{
+ "purpose": "Names+shapes manifest of the pinned EVA02_CLIP_L_336_psz14_s6B.pt checkpoint's visual.* tensors, in the REFERENCE grammar (the vendored EVA-CLIP EVAVisionTransformer's own state dict, pulid_eva/). PR #92: the committed EVA test builds a synthetic checkpoint with exactly these keys/shapes and strict-loads it through the vendored tower -- the test oracle is the reference grammar, never a Studio transcription (PR #91's synthetic fixture was written in its own tower's grammar and tested the transcription against itself; the real file refused it at the canary). PROVENANCE: this manifest was generated from the vendored construction and corroborated against the PR #92 plan's enumeration of the real file's keys/shapes -- it was NOT extracted from the installed real checkpoint file. Leg 1 at the deploy canary (strict-loading the real file) remains the real-file oracle. Regenerate ONLY from the vendored tower (studio_pulid._vendored_eva_tower) alongside a vendored-source change.",
+ "source": "generated 2026-12-26 from pulid_eva EVAVisionTransformer constructed with studio_pulid.EVA_VISION_CFG (EVA02-CLIP-L-14-336 config + CLIPVisionCfg defaults), corroborated against the PR #92 plan's real-file key/shape enumeration; NOT extracted from the installed real checkpoint file -- leg 1 at the deploy canary, which strict-loads the real file into this same construction, remains the real-file oracle",
+ "tensors": {
+  "visual.blocks.0.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.0.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.0.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.0.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.0.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.0.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.0.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.0.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.0.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.0.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.0.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.0.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.0.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.0.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.0.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.0.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.0.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.0.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.0.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.0.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.0.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.0.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.0.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.1.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.1.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.1.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.1.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.1.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.1.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.1.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.1.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.1.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.1.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.1.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.1.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.1.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.1.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.1.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.1.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.1.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.1.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.1.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.1.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.1.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.1.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.1.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.10.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.10.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.10.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.10.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.10.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.10.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.10.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.10.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.10.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.10.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.10.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.10.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.10.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.10.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.10.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.10.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.10.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.10.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.10.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.10.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.10.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.10.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.10.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.11.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.11.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.11.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.11.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.11.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.11.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.11.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.11.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.11.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.11.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.11.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.11.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.11.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.11.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.11.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.11.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.11.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.11.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.11.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.11.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.11.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.11.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.11.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.12.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.12.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.12.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.12.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.12.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.12.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.12.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.12.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.12.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.12.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.12.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.12.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.12.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.12.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.12.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.12.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.12.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.12.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.12.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.12.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.12.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.12.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.12.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.13.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.13.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.13.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.13.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.13.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.13.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.13.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.13.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.13.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.13.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.13.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.13.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.13.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.13.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.13.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.13.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.13.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.13.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.13.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.13.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.13.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.13.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.13.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.14.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.14.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.14.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.14.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.14.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.14.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.14.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.14.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.14.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.14.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.14.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.14.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.14.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.14.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.14.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.14.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.14.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.14.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.14.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.14.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.14.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.14.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.14.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.15.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.15.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.15.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.15.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.15.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.15.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.15.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.15.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.15.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.15.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.15.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.15.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.15.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.15.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.15.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.15.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.15.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.15.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.15.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.15.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.15.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.15.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.15.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.16.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.16.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.16.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.16.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.16.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.16.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.16.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.16.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.16.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.16.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.16.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.16.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.16.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.16.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.16.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.16.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.16.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.16.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.16.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.16.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.16.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.16.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.16.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.17.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.17.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.17.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.17.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.17.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.17.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.17.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.17.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.17.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.17.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.17.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.17.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.17.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.17.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.17.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.17.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.17.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.17.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.17.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.17.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.17.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.17.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.17.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.18.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.18.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.18.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.18.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.18.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.18.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.18.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.18.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.18.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.18.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.18.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.18.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.18.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.18.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.18.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.18.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.18.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.18.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.18.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.18.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.18.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.18.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.18.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.19.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.19.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.19.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.19.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.19.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.19.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.19.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.19.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.19.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.19.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.19.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.19.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.19.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.19.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.19.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.19.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.19.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.19.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.19.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.19.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.19.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.19.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.19.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.2.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.2.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.2.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.2.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.2.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.2.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.2.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.2.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.2.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.2.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.2.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.2.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.2.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.2.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.2.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.2.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.2.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.2.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.2.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.2.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.2.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.2.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.2.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.20.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.20.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.20.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.20.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.20.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.20.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.20.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.20.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.20.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.20.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.20.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.20.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.20.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.20.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.20.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.20.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.20.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.20.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.20.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.20.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.20.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.20.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.20.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.21.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.21.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.21.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.21.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.21.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.21.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.21.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.21.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.21.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.21.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.21.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.21.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.21.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.21.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.21.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.21.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.21.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.21.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.21.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.21.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.21.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.21.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.21.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.22.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.22.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.22.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.22.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.22.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.22.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.22.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.22.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.22.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.22.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.22.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.22.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.22.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.22.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.22.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.22.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.22.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.22.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.22.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.22.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.22.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.22.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.22.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.23.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.23.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.23.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.23.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.23.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.23.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.23.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.23.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.23.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.23.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.23.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.23.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.23.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.23.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.23.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.23.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.23.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.23.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.23.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.23.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.23.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.23.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.23.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.3.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.3.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.3.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.3.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.3.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.3.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.3.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.3.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.3.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.3.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.3.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.3.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.3.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.3.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.3.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.3.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.3.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.3.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.3.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.3.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.3.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.3.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.3.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.4.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.4.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.4.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.4.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.4.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.4.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.4.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.4.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.4.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.4.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.4.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.4.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.4.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.4.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.4.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.4.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.4.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.4.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.4.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.4.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.4.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.4.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.4.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.5.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.5.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.5.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.5.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.5.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.5.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.5.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.5.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.5.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.5.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.5.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.5.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.5.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.5.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.5.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.5.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.5.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.5.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.5.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.5.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.5.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.5.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.5.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.6.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.6.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.6.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.6.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.6.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.6.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.6.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.6.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.6.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.6.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.6.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.6.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.6.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.6.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.6.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.6.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.6.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.6.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.6.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.6.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.6.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.6.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.6.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.7.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.7.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.7.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.7.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.7.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.7.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.7.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.7.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.7.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.7.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.7.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.7.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.7.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.7.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.7.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.7.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.7.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.7.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.7.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.7.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.7.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.7.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.7.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.8.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.8.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.8.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.8.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.8.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.8.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.8.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.8.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.8.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.8.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.8.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.8.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.8.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.8.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.8.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.8.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.8.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.8.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.8.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.8.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.8.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.8.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.8.norm2.weight": [
+   1024
+  ],
+  "visual.blocks.9.attn.inner_attn_ln.bias": [
+   1024
+  ],
+  "visual.blocks.9.attn.inner_attn_ln.weight": [
+   1024
+  ],
+  "visual.blocks.9.attn.k_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.9.attn.proj.bias": [
+   1024
+  ],
+  "visual.blocks.9.attn.proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.9.attn.q_bias": [
+   1024
+  ],
+  "visual.blocks.9.attn.q_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.9.attn.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.blocks.9.attn.rope.freqs_sin": [
+   576,
+   64
+  ],
+  "visual.blocks.9.attn.v_bias": [
+   1024
+  ],
+  "visual.blocks.9.attn.v_proj.weight": [
+   1024,
+   1024
+  ],
+  "visual.blocks.9.mlp.ffn_ln.bias": [
+   2730
+  ],
+  "visual.blocks.9.mlp.ffn_ln.weight": [
+   2730
+  ],
+  "visual.blocks.9.mlp.w1.bias": [
+   2730
+  ],
+  "visual.blocks.9.mlp.w1.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.9.mlp.w2.bias": [
+   2730
+  ],
+  "visual.blocks.9.mlp.w2.weight": [
+   2730,
+   1024
+  ],
+  "visual.blocks.9.mlp.w3.bias": [
+   1024
+  ],
+  "visual.blocks.9.mlp.w3.weight": [
+   1024,
+   2730
+  ],
+  "visual.blocks.9.norm1.bias": [
+   1024
+  ],
+  "visual.blocks.9.norm1.weight": [
+   1024
+  ],
+  "visual.blocks.9.norm2.bias": [
+   1024
+  ],
+  "visual.blocks.9.norm2.weight": [
+   1024
+  ],
+  "visual.cls_token": [
+   1,
+   1,
+   1024
+  ],
+  "visual.head.bias": [
+   768
+  ],
+  "visual.head.weight": [
+   768,
+   1024
+  ],
+  "visual.norm.bias": [
+   1024
+  ],
+  "visual.norm.weight": [
+   1024
+  ],
+  "visual.patch_embed.proj.bias": [
+   1024
+  ],
+  "visual.patch_embed.proj.weight": [
+   1024,
+   3,
+   14,
+   14
+  ],
+  "visual.pos_embed": [
+   1,
+   577,
+   1024
+  ],
+  "visual.rope.freqs_cos": [
+   576,
+   64
+  ],
+  "visual.rope.freqs_sin": [
+   576,
+   64
+  ]
+ }
+}
