@@ -1109,8 +1109,25 @@ class PulidCanaryLegTests(unittest.TestCase):
             self.skipTest('STUDIO_CANARY_VARIANT not set '
                           '(deploy-canary leg)')
         self._canary_paths()
+        # Production loads through ModelResidency.ensure, which
+        # passes the Models hub's resolved entry for the id
+        # (studio_model_swap.py; the entry is produced by
+        # JobQueue._ensure_model in studio_queue.py). The bare
+        # load(variant) this helper used before starved the
+        # adapter of that 'entry' argument and died in setup, so
+        # legs 2-3 classified HARNESS-ERROR at the PR #92 deploy
+        # canary without ever reaching their subjects. Mirror
+        # production: resolve the entry from the same Models root
+        # the backend hub is constructed with (the
+        # media-workspaces models dir whose registry.json carries
+        # this machine's install records -- the same base
+        # _canary_paths reads its component folders from).
+        from studio_models import Models
+        root = (HERE.parent / 'data' / 'media-workspaces'
+                / 'models')
+        entry = Models(root).resolved_entry(variant)
         adapter = SdxlAdapter()
-        adapter.load(variant)
+        adapter.load(variant, entry)
         self.addCleanup(adapter.unload)
         return adapter, variant
 
