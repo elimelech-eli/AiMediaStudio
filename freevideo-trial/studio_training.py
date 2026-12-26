@@ -1023,7 +1023,12 @@ class TrainingService:
             done = max(job['step'], latest_checkpoint_step(job['output']) or 0)
             per_step = elapsed / max(done, 1)
             row['training_report'] = dict(smoke=True, steps_done=done, seconds=round(elapsed, 1),
-                                          sec_per_step=round(per_step, 2), peak_temp_c=job.get('peak_temp'),
+                                          # 4 decimals, not 2 (PR #97): a sub-0.005
+                                          # rate rounded to 2 places files as exactly
+                                          # 0.0 -- the fast-runner smoke failure. Four
+                                          # places keep the zeroing threshold at
+                                          # 50us/step, below any real trainer's life.
+                                          sec_per_step=round(per_step, 4), peak_temp_c=job.get('peak_temp'),
                                           oom='out of memory' in log_text.lower(),
                                           projected_full_seconds=round(per_step * job['params']['full_steps']),
                                           projected_full_steps=job['params']['full_steps'],
