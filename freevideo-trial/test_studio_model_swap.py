@@ -3220,6 +3220,13 @@ class SdxlLastHopTests(unittest.TestCase):
         self.app = studio.Studio()
         self.adapter = FakeSdxlAdapter()
         self.app.swap_residency = sdxl_residency(self.adapter)
+        # PR #95 (the shared teardown contract, studio_test_support):
+        # this Studio's roots are patched INTO the temp tree, so
+        # its finish threads write there too. Registered after the
+        # patch-stop cleanup, so LIFO drains the threads first,
+        # then unpatches, then the tree is removed.
+        from studio_test_support import arm_studio_teardown
+        arm_studio_teardown(self, lambda: self.app)
 
     def wait_done(self):
         for _ in range(500):
@@ -3373,6 +3380,13 @@ class SdxlQueueHopTests(unittest.TestCase):
         Image.new('RGB', (20, 10), (0, 0, 255)).save(
             folder / 'uploads' / 'anchor.png')
         self.folder = folder
+        # PR #95 (the shared teardown contract, studio_test_support):
+        # a completed hop leaves the Studio's finish_auto_audit
+        # thread writing into this tree; drain it before the
+        # TemporaryDirectory is removed (this suite wore the
+        # WinError 145 form of the flake in PR #93's CI).
+        from studio_test_support import arm_studio_teardown
+        arm_studio_teardown(self, lambda: self.app)
 
     def test_queue_dispatched_sdxl_job_completes_via_adapter(self):
         row = self.queue.enqueue(self.w, 'image', dict(
@@ -3805,6 +3819,13 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
             '  arch: sdxl\n', encoding='utf-8')
         self.entry = tr.promote(self.queue.training.root,
                                 str(source), 'nyxie-sdxl-500')
+        # PR #95 (the shared teardown contract, studio_test_support):
+        # a completed hop leaves the Studio's finish_auto_audit
+        # thread writing into this tree; drain it before the
+        # TemporaryDirectory is removed (this suite wore the
+        # WinError 32 form of the flake in PR #94's CI).
+        from studio_test_support import arm_studio_teardown
+        arm_studio_teardown(self, lambda: self.app)
 
     def dispatch(self, settings):
         row = self.queue.enqueue(self.w, 'image', settings)

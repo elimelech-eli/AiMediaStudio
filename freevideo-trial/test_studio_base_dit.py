@@ -487,19 +487,12 @@ def _job_source(base, arch=None, name='ckpt_000000500.safetensors',
     return source
 
 
-def _drain_studio(app):
-    # PR #89 (Item 3) teardown discipline, same as the dit-record
-    # suites: join the Studio's background writers (finish +
-    # auto-audit threads) BEFORE the TemporaryDirectory is
-    # removed -- registered after temp.cleanup, so LIFO runs the
-    # drain first. Caught in this suite's own verification runs:
-    # test_resume_reattaches_the_base_dit errored in cleanup with
-    # Errno 39 (Directory not empty), the POSIX form of the
-    # dit-record suites' WinError 145, while an audit writer was
-    # still live in the tree.
-    if not app.drain_job_threads(timeout=120):
-        raise AssertionError(
-            'Studio job threads still alive at teardown')
+# PR #95: the PR #89 teardown drain now lives in ONE shared
+# home (studio_test_support); this suite's call sites keep the
+# local name. The contract is unchanged: join the Studio's
+# background writers BEFORE the TemporaryDirectory is removed,
+# registered after temp.cleanup so LIFO drains first.
+from studio_test_support import drain_studio as _drain_studio  # noqa: E402
 
 
 class QueueDitTests(unittest.TestCase):

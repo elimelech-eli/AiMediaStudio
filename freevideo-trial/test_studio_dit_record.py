@@ -464,21 +464,12 @@ def _engine_stub_modules():
             'freevideo_engine.image_gen.chroma_refine': chroma}
 
 
-def _drain_studio(app):
-    # PR #89 (Item 3) teardown discipline: join the Studio's
-    # background writers (the finish threads and their auto-audit
-    # tails) BEFORE the suite's TemporaryDirectory is removed.
-    # Suites register this with addCleanup AFTER temp.cleanup, so
-    # LIFO runs the drain first. A writer still holding files
-    # inside the tree while Windows removes it was this suite's
-    # WinError 145 (ERROR_DIR_NOT_EMPTY) in the PR #83/#85 CI
-    # runs. The drain is deterministic -- it joins the tracked
-    # threads, it does not wait a fixed time -- and a writer that
-    # outlives it fails the teardown loudly here instead of
-    # corrupting the cleanup.
-    if not app.drain_job_threads(timeout=120):
-        raise AssertionError(
-            'Studio job threads still alive at teardown')
+# PR #95: the PR #89 teardown drain now lives in ONE shared
+# home (studio_test_support); this suite's call sites keep the
+# local name. The contract is unchanged: join the Studio's
+# background writers BEFORE the TemporaryDirectory is removed,
+# registered after temp.cleanup so LIFO drains first.
+from studio_test_support import drain_studio as _drain_studio  # noqa: E402
 
 
 class StudioFinishDitRecordTests(unittest.TestCase):

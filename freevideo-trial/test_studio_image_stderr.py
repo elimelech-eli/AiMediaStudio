@@ -375,6 +375,16 @@ class FinishImageRecordTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=HERE / 'tmp')
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        # PR #95 (the shared teardown contract, studio_test_support):
+        # finish_image spawns the tracked finish_auto_audit thread,
+        # which merges the audit into job.json AFTER the test's
+        # assertions -- this suite's WinError 145 teardown flake
+        # (PRs #93/#94) was that writer still holding the tree when
+        # cleanup removed it. Registered after tmp.cleanup, so LIFO
+        # drains the Studio's threads first; _app records each
+        # per-method Studio on self.app for the resolver.
+        from studio_test_support import arm_studio_teardown
+        arm_studio_teardown(self, lambda: getattr(self, 'app', None))
 
     def _app(self, status_rows):
         app = studio.Studio.__new__(studio.Studio)
@@ -385,6 +395,7 @@ class FinishImageRecordTests(unittest.TestCase):
         app.image_service = mock.Mock()
         app.image_service.status.side_effect = status_rows
         app.image_service.busy.return_value = False
+        self.app = app
         return app
 
     def _run(self, app, row):
