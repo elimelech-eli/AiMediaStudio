@@ -364,6 +364,13 @@ class QwenQueueLoraTests(unittest.TestCase):
                            name='nyxieprime-sdxl_000000500.safetensors',
                            body=b'sdxl-lora-bytes')
         self.sdxl_entry = tr.promote(root, str(sdxl), 'nyxie-sdxl-500')
+        # PR #95 (the shared teardown contract, studio_test_support):
+        # a completed hop leaves the Studio's finish_auto_audit
+        # thread writing into this tree; drain it before the
+        # TemporaryDirectory is removed (this suite wore the
+        # WinError 32 form of the flake in PR #94's CI).
+        from studio_test_support import arm_studio_teardown
+        arm_studio_teardown(self, lambda: self.app)
 
     def dispatch(self, settings, engine='image'):
         with mock.patch.dict(sys.modules, _engine_stub_modules()):

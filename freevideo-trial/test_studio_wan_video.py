@@ -290,6 +290,13 @@ class WanVideoCase(unittest.TestCase):
 
     def tearDown(self):
         self.gpu_patch.stop()
+        # PR #95 (the shared teardown contract, studio_test_support):
+        # this case tears down by hand (no addCleanup), so the
+        # drain is called in line: a finished Wan job leaves the
+        # Studio's tracked finish/auto-audit threads writing into
+        # this tree, and they must be joined BEFORE it is removed.
+        from studio_test_support import drain_studio
+        drain_studio(self.app)
         self.temp.cleanup()
 
     def wait_job(self, job_id, timeout=15):
