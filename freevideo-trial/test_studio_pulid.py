@@ -612,6 +612,35 @@ class PulidRealStackTests(unittest.TestCase):
             q, k, k, out, 1.0, 'ortho_v2', torch)
         self.assertEqual(tuple(add.shape), (1, 16, 1280))
 
+    def test_attention_addition_aligns_kv_to_q_device(self):
+        """PR #98 (PR #94 deploy canary, leg 2 SUBJECT-FAIL):
+        the stored PuLID K/V pair is computed once per job
+        from the ID embeds, on the embeds' device (CPU when
+        the apply state was built off-GPU), while q rides the
+        UNet's device -- the widened canary's first real
+        generate died inside pulid_attention_addition with q
+        on cuda:0 and ip_k/ip_v on cpu, because nothing moved
+        the pair before scaled_dot_product_attention. The
+        addition is the choke point every caller passes
+        through, so it aligns the pair to q's device/dtype
+        itself. The meta device stands in for 'a device that
+        is not the KV pair's': on the unfixed code SDPA
+        refuses the mixed pair outright; on the fixed code
+        the result lives on q's device with q's shape."""
+        import torch
+        ip = {'1.to_k_ip.weight': torch.randn(1280, 2048),
+              '1.to_v_ip.weight': torch.randn(1280, 2048)}
+        kv = studio_pulid.build_to_kv(ip, torch)
+        tokens = torch.randn(1, 13, 2048)
+        k = kv['1_to_k_ip'](tokens)
+        self.assertEqual(k.device.type, 'cpu')
+        q = torch.randn(1, 8, 16, 160, device='meta')
+        out = torch.randn(1, 16, 1280, device='meta')
+        add = studio_pulid.pulid_attention_addition(
+            q, k, k, out, 1.0, 'ortho_v2', torch)
+        self.assertEqual(tuple(add.shape), (1, 16, 1280))
+        self.assertEqual(add.device.type, 'meta')
+
     def test_processor_runs_on_real_diffusers_attention(self):
         """PR #94 (PR #93 canary leg-2 SUBJECT-FAIL): the
         PuLID processor must run against the REAL diffusers

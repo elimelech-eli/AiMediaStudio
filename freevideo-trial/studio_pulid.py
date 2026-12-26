@@ -376,6 +376,17 @@ def pulid_attention_addition(q, ip_k, ip_v, out, weight,
     import torch.nn.functional as F
     heads = q.shape[1]
     head_dim = q.shape[3]
+    # The stored K/V pair is computed once per job from the
+    # ID embeds, on whatever device they live on (CPU when
+    # the apply state was built off-GPU); q rides the UNet's
+    # device. Align the pair to q's device AND dtype before
+    # any math -- SDPA and the ortho_v2 matmul both refuse
+    # mixed devices (PR #98: the #94 deploy canary's leg 2
+    # died here with q on cuda:0 and ip_k/ip_v on cpu). This
+    # function is the choke point: every PuLID addition,
+    # from every caller, passes through it.
+    ip_k = ip_k.to(device=q.device, dtype=q.dtype)
+    ip_v = ip_v.to(device=q.device, dtype=q.dtype)
     ip_k = ip_k.view(ip_k.shape[0], ip_k.shape[1], heads,
                      head_dim).transpose(1, 2)
     ip_v = ip_v.view(ip_v.shape[0], ip_v.shape[1], heads,
