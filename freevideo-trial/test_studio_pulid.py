@@ -83,9 +83,22 @@ class PulidParamTests(unittest.TestCase):
         self.assertEqual(spec['weight'], 1.1)
 
     def test_weight_outside_the_job_window_refused(self):
-        for bad in (0.5, 0.79, 1.21, 2.0, -1.0):
+        for bad in (0.39, 0.2, 0.0, 1.21, 2.0, -1.0):
             with self.assertRaisesRegex(PulidError, 'weight'):
                 validate_pulid_params(weight=bad)
+
+    def test_documented_stack_band_is_reachable(self):
+        """PR #99 (the WEIGHT_RANGE re-decision): the
+        documented LoRA-stack band (PuLID 0.65-0.8 under a
+        LoRA) sat largely BELOW this port's original 0.8
+        floor, which had been calibrated against the port's
+        own defective addition scale -- Nyxie's first
+        stacked job could not have been run at the
+        recommended settings at any knowledge. The band is
+        job-reachable now."""
+        for good in (0.4, 0.5, 0.65, 0.8):
+            spec = validate_pulid_params(weight=good)
+            self.assertEqual(spec['weight'], good)
 
     def test_window_must_be_a_real_window(self):
         for start, end in ((0.5, 0.5), (0.9, 0.1), (-0.1, 1.0),
@@ -671,6 +684,53 @@ class PulidRealStackTests(unittest.TestCase):
         out = processor(attn, hidden,
                         encoder_hidden_states=encoder)
         self.assertEqual(tuple(out.shape), (2, 5, 32))
+
+    def test_processor_routes_addition_through_to_out(self):
+        """PR #99 (the production collapse): the PuLID term
+        is computed in attention space, where the reference
+        mechanism adds it BEFORE the attention's output
+        projection; the base processor's output is already
+        post-projection, so adding the raw term beside it
+        skipped to_out's contraction (measured ~0.35 gain)
+        and tripled the term's effective size -- weight-1.0
+        generates at production steps/resolution collapsed
+        to crystalline static. Pin the placement: with
+        to_out set to a known 0.5x identity, the processor's
+        output must be the base output plus HALF the raw
+        addition, exactly. On the unfixed code the raw term
+        lands whole and this fails."""
+        import torch
+        from diffusers.models.attention_processor import \
+            Attention
+        attn = Attention(query_dim=32, cross_attention_dim=32,
+                         heads=4, dim_head=8)
+        attn.eval()
+        with torch.no_grad():
+            attn.to_out[0].weight.copy_(
+                0.5 * torch.eye(32))
+            attn.to_out[0].bias.zero_()
+        spec = validate_pulid_params()
+        kv = [(torch.randn(1, 3, 32), torch.randn(1, 3, 32))]
+        state = studio_pulid.PulidApplyState(spec, kv, kv)
+        base = attn.processor
+        processor = studio_pulid.PulidAttnProcessor(
+            base, state, 0, torch)
+        hidden = torch.randn(2, 5, 32)
+        encoder = torch.randn(2, 7, 32)
+        expected_base = base(attn, hidden,
+                             encoder_hidden_states=encoder)
+        q = attn.to_q(hidden)
+        q = q.view(2, -1, attn.heads,
+                   studio_pulid.attn_head_dim(attn))
+        q = q.transpose(1, 2)
+        ip_k, ip_v = processor._align(kv[0], kv[0], 2)
+        raw = studio_pulid.pulid_attention_addition(
+            q, ip_k, ip_v, expected_base, state.weight,
+            state.projection, torch)
+        out = processor(attn, hidden,
+                        encoder_hidden_states=encoder)
+        self.assertTrue(torch.allclose(
+            out, expected_base + 0.5 * raw, atol=1e-5))
 
     def test_real_adapter_unload_takes_the_model_id(self):
         """PR #94 (PR #93 canary legs 2/3 HARNESS-ERROR):
@@ -1318,6 +1378,72 @@ class PulidCanaryLegTests(unittest.TestCase):
             faceid = adapter._face_embedding(reference)
             self.assertAlmostEqual(
                 float(np.linalg.norm(faceid)), 1.0, places=3)
+        self._run(setup, subject)
+
+    def test_leg5_stacked_generate_quality(self):
+        """PR #99: the combination the widened canary missed.
+        Leg 2 arms PuLID at 1 step / 512px with no quality
+        assertion; Nyxie's first real A/B then collapsed to
+        crystalline static in the STACKED configuration
+        (LoRA + PuLID, production steps and resolution)
+        because the port added the identity term after the
+        output projection at ~3x its intended size. This leg
+        runs that configuration -- the field failure's own
+        recipe (25 steps, 832x1216, LoRA 0.8, PuLID weight
+        1.0; the canary's standing close-up reference stands
+        in for the field's full-body one, the collapse having
+        been measured reference-independent) -- and asserts
+        the output is mechanically an image: across the
+        hunt's runs a collapsed frame's high-frequency energy
+        (mean absolute neighbour difference, grayscale)
+        measured 11.6-17.1 and a healthy frame's 6.8-8.3;
+        the leg asserts hf < 10. Skips honestly where the
+        promoted LoRA is absent."""
+        def setup():
+            adapter, variant = self._canary_adapter()
+            _e, _w, reference = self._canary_paths()
+            lora_file = (HERE.parent / 'data'
+                         / 'media-workspaces' / 'lora-training'
+                         / 'loras'
+                         / 'nyxieprime-sdxl-700.safetensors')
+            if not lora_file.is_file():
+                self.skipTest('promoted nyxieprime-sdxl-700 '
+                              'LoRA not present on this '
+                              'machine (deploy-canary leg)')
+            import hashlib
+            sha = hashlib.sha256(
+                lora_file.read_bytes()).hexdigest()
+            return adapter, variant, reference, lora_file, sha
+
+        def subject(ctx):
+            adapter, variant, reference, lora_file, sha = ctx
+            image = adapter.generate(
+                'nyxieprime, portrait of a woman laughing in '
+                'a bright kitchen, holding a mug with both '
+                'hands, chest-up framing, window daylight, '
+                'photorealistic, natural skin texture',
+                negative_prompt='blurry, deformed, extra '
+                                'fingers, bad anatomy, '
+                                'cartoon, anime, painting',
+                reference_image=str(reference),
+                identity_route='pulid', pulid_weight=1.0,
+                steps=25, seed=424242, width=832, height=1216,
+                lora_id='nyxieprime-sdxl-700',
+                lora_path=str(lora_file), lora_sha256=sha,
+                lora_scale=0.8)
+            self.assertIsNotNone(image)
+            self.assertEqual(adapter.pulid_used['method'],
+                             'fidelity')
+            import numpy as np
+            grey = np.asarray(image.convert('L'),
+                              dtype=np.float64)
+            hf = float(np.abs(np.diff(grey, axis=0)).mean()
+                       + np.abs(np.diff(grey, axis=1)).mean())
+            self.assertLess(
+                hf, 10.0,
+                'stacked generate reads as collapsed static '
+                '(hf energy %.2f; healthy band 6.8-8.3, '
+                'collapsed band 11.6-17.1)' % hf)
         self._run(setup, subject)
 
 
