@@ -90,9 +90,8 @@ class StudioTests(unittest.TestCase):
         app=studio.Studio()
         with self.assertRaises(ValueError):app.attach({'clips':[{'kind':'job','id':'../outside'},{'kind':'job','id':'second'}]})
         row=app.attach({'clips':[{'kind':'job','id':'first','chain':True},{'kind':'job','id':'second'}]})
-        for _ in range(500):
-            if not app.current:break
-            time.sleep(.02)
+        from studio_test_support import wait_for_job
+        wait_for_job(app)
         saved=json.loads((studio.JOBS/row['id']/'job.json').read_text());self.assertEqual(saved['status'],'completed',saved.get('message'))
         self.assertEqual(saved['settings']['resolution'],[32,32]);self.assertAlmostEqual(saved['settings']['seconds'],2,delta=.2)
         self.assertEqual(saved['settings']['appearance'],'Keep identity.')
@@ -160,9 +159,8 @@ class StudioTests(unittest.TestCase):
         with self.assertRaises(ValueError):app.start_image(dict(prompt='x',images=[]))
         app.current=None
         row=app.start_image(dict(prompt='A green teapot',images=[],width=768,height=768,seed=None))
-        for _ in range(100):
-            if not app.image_current:break
-            time.sleep(.01)
+        from studio_test_support import wait_for_job
+        wait_for_job(app)
         saved=json.loads((studio.IMAGE_JOBS/row['id']/'job.json').read_text())
         self.assertEqual(saved['status'],'completed');self.assertEqual(studio.asset(saved['image'],'image').read_bytes(),b'local image')
         _,settings=studio.prepare(self.options(image=saved['image']),studio.JOBS/'from-image')
@@ -177,9 +175,8 @@ class StudioTests(unittest.TestCase):
             return [sys.executable,'-c','from pathlib import Path; Path('+repr(str(folder/'video.mp4'))+').write_bytes(b"test")'],settings
         with patch.object(studio,'prepare',side_effect=fake_prepare):
             row=app.start(self.options())
-            for _ in range(100):
-                if not app.current:break
-                time.sleep(.02)
+            from studio_test_support import wait_for_job
+            wait_for_job(app)
         self.assertIsNone(app.current)
         self.assertEqual(json.loads((studio.JOBS/row['id']/'job.json').read_text())['status'],'completed')
     def test_http_upload_auth_and_video_ranges(self):
