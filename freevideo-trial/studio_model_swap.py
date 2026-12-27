@@ -681,7 +681,7 @@ class SdxlAdapter:
     LoRA the queue resolved + SHA-verified at dispatch, loaded
     under a named adapter at the job's scale and stacked with the
     FaceID companion LoRA when both ride -- see the PR #77 section
-    above and _load_trained_lora.
+    above and _load_trained_loras.
 
     All heavy imports are lazy, inside load(): this module imports
     clean on machines (and CI) with no torch/diffusers installed, and
@@ -716,8 +716,13 @@ class SdxlAdapter:
         # onto the job row by studio.finish_sdxl_image (the
         # faceid_projection precedent -- what was loaded is on
         # the record, not assumed). None on a LoRA-less job.
+        # The two-LoRA stack keeps the same discipline in the
+        # plural: _build_lora is a tuple of (id, scale) pairs
+        # (one pair for a singular job, so the key shape is
+        # uniform), and loras_used is the stack's record list.
         self._build_lora = None
         self.lora_used = None
+        self.loras_used = None
         self._load_ctx = None
         self._controlnet_installed = False
         self.variant_switches = []    # stated record of every switch
@@ -738,6 +743,7 @@ class SdxlAdapter:
         # the SAME job LoRA, and the triple (path/SHA) lives
         # only in the job's dict, not in the build key.
         self._job_lora = None
+        self._job_loras = None
         # Which alignment path produced the latest PuLID EVA
         # crop ('norm_crop2' | 'bbox_fallback'; PR #92) --
         # stamped onto the job record via pulid_used.
@@ -855,16 +861,18 @@ class SdxlAdapter:
         never flips to ip_image_proj, so no call on it can
         require image_embeds -- PR #70). A trained LoRA (PR #77)
         attaches per build the same way, after the FaceID
-        attach, through _load_trained_lora. Sets ip_loaded /
+        attach, through _load_trained_loras. Sets ip_loaded /
         controlnet_loaded / _build_faceid / _build_lora for the
-        pipe actually built. lora is None or the queue-resolved
-        spec dict {id, path, sha256, scale}."""
+        pipe actually built. lora is None, one queue-resolved
+        spec dict {id, path, sha256, scale}, or the stack's
+        list of one or two such specs in composition order."""
         # A (re)build discards the previous pipe's layers, so
         # the previous wiring's alignment hooks (PR #69) die
         # with it -- cleared here, at the one funnel every
         # build passes through; generate() re-wires (and
         # re-registers) per reference job before any call.
         self._clear_deluxe_hooks()
+        specs = [lora] if isinstance(lora, dict) else list(lora or [])
         ctx = self._load_ctx or {}
         checkpoint = ctx.get('checkpoint')
         loader = ctx.get('loader') or {}
@@ -944,7 +952,7 @@ class SdxlAdapter:
                 # place named-adapter discipline is required, so
                 # only there is the companion named 'faceid' and
                 # the active set stated via set_adapters (PR #77).
-                if lora:
+                if specs:
                     pipe.load_lora_weights(
                         folder, weight_name=lora_name,
                         adapter_name=FACEID_LORA_ADAPTER)
@@ -954,56 +962,74 @@ class SdxlAdapter:
                                            weight_name=lora_name)
             self.ip_loaded = True
             self._apply_faceid_projection(pipe, ip_path)
-        if lora:
-            self._load_trained_lora(pipe, lora,
-                                    companion_named=companion_named)
+        if specs:
+            self._load_trained_loras(pipe, specs,
+                                     companion_named=companion_named)
         return pipe
 
-    def _load_trained_lora(self, pipe, lora, companion_named=False):
-        """Attach the job's trained LoRA to a fresh build (PR #77).
+    def _load_trained_loras(self, pipe, loras, companion_named=False):
+        """Attach the job's trained LoRAs to a fresh build
+        (PR #77; the two-LoRA stack extends it).
 
-        lora is the queue-resolved spec {id, path, sha256, scale}:
-        the catalog id was resolved to this file and its bytes
-        SHA-verified against the catalog pin at dispatch, so what
-        remains here is build-time honesty -- the file must still
+        loras is the list of queue-resolved specs {id, path,
+        sha256, scale} in composition order -- one entry for a
+        singular job, N for a stack: the catalog ids were
+        resolved to these files and their bytes SHA-verified
+        against the catalog pins at dispatch, so what remains
+        here is build-time honesty -- each file must still
         exist, and its keys must be the kohya dialect diffusers
-        0.40 converts (asserted from the header, once, before the
-        load). The load itself is the existing load_lora_weights
-        path with adapter_name=TRAINED_LORA_ADAPTER; the active
-        adapter set + weights are then stated explicitly via
-        set_adapters -- [trained] at the job's scale alone, or
-        [faceid, trained] at [1.0, scale] when the FaceID
-        companion was named for the stack (the bake-off's third
-        arm: trained LoRA + FaceID at ip_adapter_scale, the two
-        dials independent). Any failure is a stated SwapError
-        BEFORE generation -- never a partial or silent load."""
-        path = Path(lora['path'])
-        if not path.is_file():
-            raise SwapError(
-                'trained LoRA file is missing: %s (catalog id %r '
-                'resolved to it at dispatch; the file vanished '
-                'before the build)' % (path, lora['id']))
-        assert_kohya_lora_dialect(path)
-        try:
-            pipe.load_lora_weights(str(path.parent),
-                                   weight_name=path.name,
-                                   adapter_name=TRAINED_LORA_ADAPTER)
-        except Exception as exc:
-            raise SwapError(
-                'trained LoRA %r (catalog id %r) failed to load '
-                'through load_lora_weights: %s'
-                % (path.name, lora['id'], exc))
-        names = [TRAINED_LORA_ADAPTER]
-        weights = [float(lora['scale'])]
+        0.40 converts (asserted from the header, once, before
+        the load). Each LoRA loads through the existing
+        load_lora_weights path under its own adapter name --
+        TRAINED_LORA_ADAPTER for the first (the historical
+        name a singular job's build carries), '<name>_2' for
+        the second -- and the active adapter set + weights are
+        then stated explicitly via ONE set_adapters call whose
+        parallel lists are built in the same loop, so a name
+        and its weight can never drift out of alignment:
+        [trained] at the job's scale alone, [faceid, trained]
+        at [1.0, scale] when the FaceID companion was named for
+        the stack (the bake-off's third arm: trained LoRA +
+        FaceID at ip_adapter_scale, the two dials independent),
+        or [faceid?, trained, trained_2] for a stack. Any
+        failure is a stated SwapError BEFORE generation --
+        never a partial or silent load."""
+        names = []
+        weights = []
         if companion_named:
-            names = [FACEID_LORA_ADAPTER, TRAINED_LORA_ADAPTER]
-            weights = [1.0, float(lora['scale'])]
+            names.append(FACEID_LORA_ADAPTER)
+            weights.append(1.0)
+        for index, lora in enumerate(loras):
+            adapter_name = TRAINED_LORA_ADAPTER if index == 0 \
+                else '%s_%d' % (TRAINED_LORA_ADAPTER, index + 1)
+            path = Path(lora['path'])
+            if not path.is_file():
+                raise SwapError(
+                    'trained LoRA file is missing: %s (catalog id %r '
+                    'resolved to it at dispatch; the file vanished '
+                    'before the build)' % (path, lora['id']))
+            assert_kohya_lora_dialect(path)
+            try:
+                pipe.load_lora_weights(str(path.parent),
+                                       weight_name=path.name,
+                                       adapter_name=adapter_name)
+            except Exception as exc:
+                raise SwapError(
+                    'trained LoRA %r (catalog id %r) failed to load '
+                    'through load_lora_weights: %s'
+                    % (path.name, lora['id'], exc))
+            names.append(adapter_name)
+            weights.append(float(lora['scale']))
+            LOG.info(
+                'SDXL trained LoRA loaded: catalog id %r from %s '
+                'under adapter %r at weight %s',
+                lora['id'], path, adapter_name, float(lora['scale']))
         pipe.set_adapters(names, adapter_weights=weights)
-        self._build_lora = (lora['id'], float(lora['scale']))
+        self._build_lora = tuple(
+            (lora['id'], float(lora['scale'])) for lora in loras)
         LOG.info(
-            'SDXL trained LoRA loaded: catalog id %r from %s '
-            'under adapter %r, active adapters %s at weights %s',
-            lora['id'], path, TRAINED_LORA_ADAPTER, names, weights)
+            'SDXL trained LoRA set active: adapters %s at '
+            'weights %s', names, weights)
 
     def _faceid_image_proj_state_dict(self, folder, weight_name):
         """The installed FaceID .bin's image_proj state dict,
@@ -1352,7 +1378,8 @@ class SdxlAdapter:
         the third dimension is invisible until it is in force."""
         name = variant + ('+faceid' if faceid else '')
         if lora:
-            name += '+lora[%s@%s]' % (lora[0], '%g' % lora[1])
+            name += '+lora[%s]' % '+'.join(
+                '%s@%s' % (pair[0], '%g' % pair[1]) for pair in lora)
         return name
 
     def _faceid_installed(self):
@@ -1394,8 +1421,14 @@ class SdxlAdapter:
         if faceid is None:
             faceid = self._build_faceid
         faceid = bool(faceid)
-        lora_key = (lora['id'], float(lora['scale'])) \
-            if lora else None
+        # The LoRA dimension accepts the singular spec dict
+        # (legacy callers, the detailer re-key) or the stack's
+        # spec list; the build key is the tuple of (id, scale)
+        # pairs in composition order, None when no LoRA rides.
+        specs = [] if lora is None else \
+            [lora] if isinstance(lora, dict) else list(lora)
+        lora_key = tuple((spec['id'], float(spec['scale']))
+                         for spec in specs) or None
         if self.pipe_variant == needed \
                 and self._build_faceid == faceid \
                 and self._build_lora == lora_key:
@@ -1407,7 +1440,7 @@ class SdxlAdapter:
         self.variant_switches.append(new)
         try:
             new_pipe = self._build_pipe(needed, faceid=faceid,
-                                        lora=lora)
+                                        lora=specs)
         except SwapError:
             raise
         except Exception as exc:
@@ -1938,14 +1971,17 @@ class SdxlAdapter:
         if not self._build_faceid:
             return
         if self._build_lora is not None \
-                and self._job_lora is None:
+                and self._job_lora is None \
+                and self._job_loras is None:
             raise SwapError(
                 'face detailer cannot re-key: the resident '
                 'build carries LoRA %r but the job that '
                 'produced this image left no LoRA record to '
                 'rebuild it with' % (self._build_lora,))
-        self._ensure_variant(self.pipe_variant, faceid=False,
-                             lora=self._job_lora)
+        self._ensure_variant(
+            self.pipe_variant, faceid=False,
+            lora=self._job_loras if self._job_loras is not None
+            else self._job_lora)
 
     def detail_faces(self, image, trigger=None, prompt=None,
                      denoise=None, seed=None, steps=None):
@@ -2009,6 +2045,7 @@ class SdxlAdapter:
         self._build_faceid = False
         self._build_lora = None
         self.lora_used = None
+        self.loras_used = None
         self._pulid_model = None
         self._eva_clip = None
         self._pulid_feature_cache = {}
@@ -2019,6 +2056,7 @@ class SdxlAdapter:
         self._face_app = None
         self._face_apps = {}
         self._job_lora = None
+        self._job_loras = None
         self._pulid_alignment = None
         self.ip_loaded = False
         self.faceid_projection = None
@@ -2045,7 +2083,7 @@ class SdxlAdapter:
                  reference_image=None, pose_image=None, steps=25,
                  seed=None, width=1024, height=1024,
                  ip_adapter_scale=None, lora_id=None, lora_path=None,
-                 lora_sha256=None, lora_scale=None,
+                 lora_sha256=None, lora_scale=None, loras=None,
                  identity_route=None, pulid_weight=None,
                  pulid_start=None, pulid_end=None):
         """One SDXL generation through the resident pipeline.
@@ -2080,6 +2118,14 @@ class SdxlAdapter:
         payload made up. The LoRA is build state (see
         _ensure_variant), and the pair actually in force is
         recorded on self.lora_used for the job record.
+
+        loras is the LoRA stack (settings.loras): a list of
+        complete queue-resolved specs, composed in
+        the order named, each under its own adapter name at its
+        own scale. It is exclusive with the singular triple --
+        both in one call is a stated SwapError -- and the specs
+        actually in force are recorded on self.loras_used for
+        the job record, every entry with its SHA.
 
         identity_route is the job's identity selection (PR #91,
         settings.identity_route): 'faceid' or 'pulid'; None keeps
@@ -2129,10 +2175,65 @@ class SdxlAdapter:
                 'lora_scale was supplied without a LoRA; a scale '
                 'with nothing to weight is a stated failure, not '
                 'a silent no-op')
+        stack = None
+        if loras is not None:
+            # The two-LoRA stack (settings.loras): the queue-
+            # resolved spec list, in the order the job named
+            # them. The surfaces are exclusive -- a job arrives
+            # with the singular triple OR the stack, never both
+            # (the queue refuses the combination at dispatch;
+            # this refusal is the adapter's own backstop for a
+            # direct caller). Every spec arrives complete or
+            # the stack is refused whole: a partial stack is a
+            # stated failure, never a silent single-LoRA job.
+            if lora is not None:
+                raise SwapError(
+                    'a job names its trained LoRAs through the '
+                    'singular triple or the loras stack, never '
+                    'both; the surfaces are exclusive')
+            if not isinstance(loras, list) \
+                    or not 1 <= len(loras) <= 8:
+                raise SwapError(
+                    'the loras stack must be a list of one to '
+                    'eight queue-resolved LoRA specs (the eight '
+                    'is the dispatch payload-sanity bound), got %r'
+                    % (loras,))
+            if self._load_ctx is None:
+                raise SwapError(
+                    'trained LoRA stack %r cannot be applied: '
+                    'the resident pipeline was not built by '
+                    'load(), and LoRA loading is a build-time '
+                    'attach'
+                    % ([spec.get('id') if isinstance(spec, dict)
+                        else spec for spec in loras],))
+            stack = []
+            for spec in loras:
+                if not isinstance(spec, dict) or not (
+                        spec.get('id') and spec.get('path')
+                        and spec.get('sha256')):
+                    raise SwapError(
+                        'every LoRA in the stack must arrive as '
+                        'the queue-resolved spec (catalog id, '
+                        'file path, recorded SHA-256); got %r -- '
+                        'SDXL LoRA jobs resolve settings.loras '
+                        'through the training catalog at dispatch, '
+                        'never by raw path' % (spec,))
+                try:
+                    scale = 1.0 if spec.get('scale') is None \
+                        else float(spec['scale'])
+                except (TypeError, ValueError):
+                    raise SwapError(
+                        'the loras stack scale for %r must be a '
+                        'number, got %r'
+                        % (spec.get('id'), spec.get('scale')))
+                stack.append({'id': spec['id'], 'path': spec['path'],
+                              'sha256': spec['sha256'],
+                              'scale': scale})
         # The detailer's re-key (PR #92) needs THIS job's full
         # LoRA dict after the job completes; the build key only
         # retains (id, scale). Stated per job, like lora_used.
         self._job_lora = lora
+        self._job_loras = stack
         # Identity route selection (PR #91): resolved BEFORE the
         # build, because the route is a build input (a pulid job
         # builds faceid=False) and a parameter input (each route
@@ -2179,7 +2280,7 @@ class SdxlAdapter:
             try:
                 pulid_spec = studio_pulid.validate_pulid_params(
                     pulid_weight, pulid_start, pulid_end,
-                    lora_rides=lora is not None)
+                    lora_rides=lora is not None or stack is not None)
             except studio_pulid.PulidError as exc:
                 raise SwapError(str(exc))
             if lora is not None and lora_scale is None:
@@ -2222,7 +2323,7 @@ class SdxlAdapter:
             faceid=route == 'faceid'
             and reference_image is not None
             and self._faceid_installed(),
-            lora=lora)
+            lora=stack if stack is not None else lora)
         # The build in force IS the LoRA usage: stamp it for the
         # job record (finish_sdxl_image copies it onto the row,
         # the faceid_projection precedent). Stamped after the
@@ -2232,6 +2333,10 @@ class SdxlAdapter:
         self.lora_used = {'id': lora['id'],
                           'scale': float(lora['scale'])} \
             if lora else None
+        self.loras_used = [
+            {'id': spec['id'], 'scale': float(spec['scale']),
+             'sha256': spec['sha256']} for spec in stack] \
+            if stack else None
         prefix = None
         if style is None:
             style = self.prompt_defaults.get('style') or 'natural'

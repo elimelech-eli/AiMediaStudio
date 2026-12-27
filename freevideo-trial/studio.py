@@ -715,6 +715,7 @@ class Studio:
             # its engine value without the LoRA at all, so a named
             # LoRA simply never drove the generation).
             if options.get('lora') and not options.get('_lora_path'):raise ValueError("Qwen LoRA '%s' is not resolved; LoRA jobs must run through the queue so the training-catalog id is resolved and SHA-verified at dispatch first."%options.get('lora'))
+            if options.get('loras') and not options.get('_loras'):raise ValueError("Qwen LoRA stack '%s' is not resolved; stacked LoRA jobs must run through the queue so every training-catalog id is resolved and SHA-verified at dispatch first."%(', '.join(str(entry.get('id')) if isinstance(entry,dict) else str(entry) for entry in options.get('loras') or [])))
             # Per-job Base DiT (PR #82): naming 'image-dit-base'
             # without the queue's dispatch stamp is refused by
             # name, never silently served by the Turbo runner --
@@ -746,6 +747,23 @@ class Studio:
                 scale=1.0 if scale is None else float(scale)
                 value.update(lora=options['lora'],lora_scale=scale,_lora_path=options['_lora_path'],_lora_sha256=options.get('_lora_sha256'))
                 value['_trained_lora']=dict(id=options['lora'],path=options['_lora_path'],sha256=options.get('_lora_sha256'),strength=scale)
+            if options.get('_loras'):
+                # The LoRA stack, minted HERE from the queue's
+                # '_loras' stamp alone, in the order the job
+                # named them -- the same server-side trust
+                # posture as the singular entry above: the
+                # payload's own list is never read for paths, so
+                # it cannot point the engine at arbitrary files.
+                # The stamp itself rides the value (as _lora_path
+                # does for the singular), so it persists in the
+                # row settings: a checkpoint resume rebuilds the
+                # same stack from the saved settings, and the
+                # finish stamp reads it there. The payload list
+                # itself never enters the value -- the engine
+                # Service reads a value 'loras' key as IMAGE PACK
+                # entries, a different catalog entirely.
+                value['_loras']=options['_loras']
+                value['_trained_loras']=[dict(id=spec['id'],path=spec['path'],sha256=spec.get('sha256'),strength=float(spec['scale'])) for spec in options['_loras']]
             if options.get('_dit_mode'):
                 # Per-job Base DiT (PR #82): the engine request's
                 # DiT mode is minted HERE, from the queue's dispatch
@@ -846,6 +864,7 @@ class Studio:
             # report -- on completion and failure alike. A
             # LoRA-less job stamps nothing, exactly as before.
             if row['settings'].get('lora'):row['lora']=dict(id=row['settings']['lora'],scale=row['settings'].get('lora_scale',1.0))
+            if row['settings'].get('_loras'):row['loras']=[dict(id=spec['id'],scale=spec['scale'],sha256=spec.get('sha256')) for spec in row['settings']['_loras']]
             if row.get('status')=='completed' and row.get('image'):
                 from studio_media import probe_media;row['media']=probe_media(uploads_root()/row['image'])
                 from studio_library import index_job_output;index_job_output(row,uploads_root()/row['image'],row.get('media'))
@@ -875,9 +894,10 @@ class Studio:
         adapter=residency.resident_adapter(model_id) if residency is not None else None
         if adapter is None:raise ValueError("SDXL model '%s' is not resident; image jobs naming it must run through the queue so the swap protocol loads and verifies it first."%model_id)
         if options.get('lora') and not options.get('_lora_path'):raise ValueError("SDXL LoRA '%s' is not resolved; LoRA jobs must run through the queue so the training-catalog id is resolved and SHA-verified at dispatch first."%options.get('lora'))
+        if options.get('loras') and not options.get('_loras'):raise ValueError("SDXL LoRA stack '%s' is not resolved; stacked LoRA jobs must run through the queue so every training-catalog id is resolved and SHA-verified at dispatch first."%(', '.join(str(entry.get('id')) if isinstance(entry,dict) else str(entry) for entry in options.get('loras') or [])))
         if options.get('pose_image') is not None:asset(options['pose_image'],'image')
         seed=options.get('seed') if options.get('seed') is not None else secrets.randbelow(2147483647)
-        value=dict(prompt=options.get('prompt'),negative_prompt=options.get('negative_prompt',''),width=options.get('width',768),height=options.get('height',768),images=references,seed=seed,model_id=model_id,steps=options.get('steps'),style=options.get('style'),pose_image=options.get('pose_image'),ip_adapter_scale=options.get('ip_adapter_scale'),lora=options.get('lora'),lora_scale=options.get('lora_scale'),_lora_path=options.get('_lora_path'),_lora_sha256=options.get('_lora_sha256'),identity_route=options.get('identity_route'),pulid_weight=options.get('pulid_weight'),pulid_start=options.get('pulid_start'),pulid_end=options.get('pulid_end'),face_detail=options.get('face_detail'))
+        value=dict(prompt=options.get('prompt'),negative_prompt=options.get('negative_prompt',''),width=options.get('width',768),height=options.get('height',768),images=references,seed=seed,model_id=model_id,steps=options.get('steps'),style=options.get('style'),pose_image=options.get('pose_image'),ip_adapter_scale=options.get('ip_adapter_scale'),lora=options.get('lora'),lora_scale=options.get('lora_scale'),_lora_path=options.get('_lora_path'),_lora_sha256=options.get('_lora_sha256'),_loras=options.get('_loras'),identity_route=options.get('identity_route'),pulid_weight=options.get('pulid_weight'),pulid_start=options.get('pulid_start'),pulid_end=options.get('pulid_end'),face_detail=options.get('face_detail'))
         identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
         folder=image_jobs_root()/identifier;folder.mkdir(parents=True,exist_ok=True)
         # checkpoint_capable=False, honestly: the diffusers adapter
@@ -928,6 +948,13 @@ class Studio:
                 # see SdxlAdapter.generate.
                 call['lora_id']=value['lora'];call['lora_path']=value.get('_lora_path');call['lora_sha256']=value.get('_lora_sha256')
                 if value.get('lora_scale') is not None:call['lora_scale']=value['lora_scale']
+            if value.get('_loras'):
+                # The queue-resolved LoRA stack: the verified
+                # spec list, in the order the job named them. The
+                # adapter takes the list or nothing -- a partial
+                # or unresolved stack never reaches it (the
+                # dispatch and the guard above see to that).
+                call['loras']=value['_loras']
             if value['images']:call['reference_image']=load_reference(value['images'][0])
             if value.get('pose_image'):call['pose_image']=load_reference(value['pose_image'])
             # Per-job stamps start clean (PR #91): the finally
@@ -970,6 +997,8 @@ class Studio:
             # job stamps nothing, exactly as before PR #77.
             lora_used=getattr(adapter,'lora_used',None)
             if lora_used:row['lora']=lora_used
+            loras_used=getattr(adapter,'loras_used',None)
+            if loras_used:row['loras']=loras_used
             # The PuLID spec this job actually ran (PR #91) and
             # the face-detailer report, named on the record by
             # the adapter -- the same precedent as lora above.

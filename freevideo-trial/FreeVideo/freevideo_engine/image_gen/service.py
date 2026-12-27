@@ -259,6 +259,44 @@ class Service:
             resolved_trained = dict(id=trained.get('id'),
                                     strength=float(trained_strength),
                                     path=trained_path)
+        # The LoRA stack (AiMediaStudio, settings.loras)
+        # enters through the sibling internal key '_trained_loras':
+        # a LIST of the same per-entry shape, minted by the
+        # Studio's start_image from the queue's dispatch stamp
+        # alone, in the order the job named them. Same trust
+        # posture as the singular key -- a payload cannot mint
+        # it, and each entry is validated to the same contract;
+        # the resolved list rides its own request key, so the
+        # worker composes the entries in order after the pack
+        # entries and the singular trained entry. The bound is
+        # eight, the same payload-sanity bound the Studio
+        # surface that mints it states -- not a design limit.
+        trained_stack = value.get('_trained_loras')
+        resolved_stack = None
+        if trained_stack is not None and trained is not None:
+            # The surfaces are exclusive (the Studio's queue
+            # refuses the combination at dispatch): a request
+            # carrying both trained channels is refused here
+            # too, so no caller can compose them by accident.
+            raise ValueError('invalid_lora')
+        if trained_stack is not None:
+            if not isinstance(trained_stack, list) \
+                    or not 1 <= len(trained_stack) <= 8:
+                raise ValueError('invalid_lora')
+            resolved_stack = []
+            for trained in trained_stack:
+                if not isinstance(trained, dict):
+                    raise ValueError('invalid_lora')
+                trained_path = trained.get('path')
+                trained_strength = trained.get('strength', 1.0)
+                if (not isinstance(trained_path, str) or not trained_path
+                        or type(trained_strength) not in (int, float)
+                        or not 0 < trained_strength <= 2):
+                    raise ValueError('invalid_lora')
+                resolved_stack.append(dict(
+                    id=trained.get('id'),
+                    strength=float(trained_strength),
+                    path=trained_path))
         # Per-job DiT mode (PR #82): the Studio mints 'dit' from its
         # queue's dispatch stamp when a job names model_id
         # 'image-dit-base'; the value is validated here to the same
@@ -286,6 +324,8 @@ class Service:
                        path=str(output / (uuid.uuid4().hex + '.png')))
         if dit is not None:
             request['dit'] = dit
+        if resolved_stack is not None:
+            request['trained_loras'] = resolved_stack
         return request
 
     def start(self, action, value, *, checkpoint_directory=None):

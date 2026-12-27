@@ -231,6 +231,17 @@ def serve(pack_dir, *, device='cuda', idle_seconds=180., stream=None, output=Non
                             if trained_path is None or not trained_path.is_file():
                                 raise ValueError('Trained LoRA not installed: ' + str(trained.get('id')))
                             loras.append((trained_path, trained['strength']))
+                        # The LoRA stack rides its own key from
+                        # the Service, same discipline per entry:
+                        # absolute queue-verified paths, appended
+                        # in the order the job named them, after
+                        # the singular entry -- the composition
+                        # order IS the list order, end to end.
+                        for trained in value.get('trained_loras') or []:
+                            trained_path = Path(trained['path']) if trained.get('path') else None
+                            if trained_path is None or not trained_path.is_file():
+                                raise ValueError('Trained LoRA not installed: ' + str(trained.get('id')))
+                            loras.append((trained_path, trained['strength']))
                         image = runner.generate(
                             value['prompt'], width=value['width'], height=value['height'],
                             seed=value.get('seed'), reference_images=references, loras=loras,
