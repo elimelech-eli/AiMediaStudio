@@ -825,5 +825,369 @@ class DialectFixtureTests(unittest.TestCase):
         self.assertTrue(torch.allclose(block.attn.to_q(x), base_q))
 
 
+class QwenStackLoraTests(unittest.TestCase):
+    """The two-LoRA stack (settings.loras) on the Qwen route:
+    the full hop through the real queue + real catalog, mirroring
+    QwenQueueLoraTests' harness. The stack composes a character
+    LoRA and a trait LoRA (Eli's nyxiedetail ask) in the order
+    named, each resolved and SHA-verified at dispatch exactly
+    like the singular surface, and the job record names every
+    LoRA dispatched -- id, scale, and SHA."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = WorkspaceStore(Path(self.temp.name) / 'root')
+        self.w = self.store.create('Qwen stack test')['id']
+        self.folder = self.store.folder(self.w)
+        self.app = studio.Studio(self.folder)
+        hub = types.SimpleNamespace(
+            store=self.store, gate=threading.RLock(), reserved=False,
+            instances={}, busy=lambda **kw: False)
+        hub.studio = lambda w: self.app
+        self.queue = JobQueue(hub)
+        self.queue.available_gpu = lambda row: True
+        self.service = FakeImageService(self.folder)
+        self.app.image_service = self.service
+        self.app.image_info = lambda: {'ready': True, 'model': 'qwen',
+                                       'install': {}}
+        root = self.queue.training.root
+        char = _job_source(Path(self.store.root) / 'job-c',
+                           arch='qwen_image_2',
+                           name='nyxieprime-qwen_000000800.safetensors',
+                           body=b'character-lora-bytes')
+        self.char_entry = tr.promote(root, str(char), 'nyxie-qwen-800')
+        trait = _job_source(Path(self.store.root) / 'job-t',
+                            arch='qwen_image_2',
+                            name='nyxiedetail-qwen_000000500.safetensors',
+                            body=b'trait-lora-bytes')
+        self.trait_entry = tr.promote(root, str(trait),
+                                      'nyxie-detail-500')
+        sdxl = _job_source(Path(self.store.root) / 'job-s', arch='sdxl',
+                           name='nyxieprime-sdxl_000000500.safetensors',
+                           body=b'sdxl-lora-bytes')
+        self.sdxl_entry = tr.promote(root, str(sdxl), 'nyxie-sdxl-500')
+        hair = _job_source(Path(self.store.root) / 'job-h',
+                           arch='qwen_image_2',
+                           name='nyxiehair-qwen_000000300.safetensors',
+                           body=b'hair-lora-bytes')
+        self.hair_entry = tr.promote(root, str(hair), 'nyxie-hair-300')
+        from studio_test_support import arm_studio_teardown
+        arm_studio_teardown(self, lambda: self.app)
+
+    def dispatch(self, settings, engine='image'):
+        with mock.patch.dict(sys.modules, _engine_stub_modules()):
+            row = self.queue.enqueue(self.w, engine, settings)
+            self.queue.tick()
+            deadline = _time.time() + 30
+            while _time.time() < deadline:
+                if self.queue_row(row)['status'] == 'failed':
+                    break
+                if not self.app.image_current:
+                    try:
+                        saved = self.saved_job(row)
+                    except (OSError, ValueError):
+                        saved = {}
+                    if saved.get('status') in ('completed', 'failed'):
+                        break
+                _time.sleep(0.01)
+            return row
+
+    def queue_row(self, row):
+        return next(j for j in self.queue.doc['jobs']
+                    if j['id'] == row['id'])
+
+    def saved_job(self, row):
+        return json.loads(
+            (self.folder / 'image-jobs' / row['id'] / 'job.json')
+            .read_text(encoding='utf-8'))
+
+    def stack(self, **over):
+        payload = dict(
+            prompt='A portrait', seed=424242,
+            loras=[{'id': 'nyxie-qwen-800', 'scale': 0.8},
+                   {'id': 'nyxie-detail-500', 'scale': 0.5}])
+        payload.update(over)
+        return payload
+
+    def test_stack_resolves_reaches_engine_and_stamps_the_record(self):
+        row = self.dispatch(self.stack())
+        self.assertEqual(len(self.service.calls), 1)
+        value = self.service.calls[0]
+        self.assertEqual(value['_trained_loras'], [
+            {'id': 'nyxie-qwen-800', 'path': self.char_entry['path'],
+             'sha256': self.char_entry['sha256'], 'strength': 0.8},
+            {'id': 'nyxie-detail-500', 'path': self.trait_entry['path'],
+             'sha256': self.trait_entry['sha256'], 'strength': 0.5}])
+        # The surfaces are exclusive at the engine boundary too:
+        # a stack job sends no singular trained entry.
+        self.assertNotIn('_trained_lora', value)
+        self.assertNotIn('lora', value)
+        saved = self.saved_job(row)
+        self.assertEqual(saved['status'], 'completed')
+        self.assertEqual(saved['loras'], [
+            {'id': 'nyxie-qwen-800', 'scale': 0.8,
+             'sha256': self.char_entry['sha256']},
+            {'id': 'nyxie-detail-500', 'scale': 0.5,
+             'sha256': self.trait_entry['sha256']}])
+        self.assertEqual(
+            [spec['sha256'] for spec in saved['settings']['_loras']],
+            [self.char_entry['sha256'], self.trait_entry['sha256']])
+        # The queue's own record carries the normalized payload
+        # list beside the verified stamp.
+        self.assertEqual(self.queue_row(row)['settings']['loras'], [
+            {'id': 'nyxie-qwen-800', 'scale': 0.8},
+            {'id': 'nyxie-detail-500', 'scale': 0.5}])
+
+    def test_stack_order_is_the_payload_order(self):
+        # Composition order is the list order, end to end: the
+        # reversed stack reaches the engine reversed -- a swap
+        # anywhere in the chain fails this test.
+        self.dispatch(self.stack(loras=[
+            {'id': 'nyxie-detail-500', 'scale': 0.5},
+            {'id': 'nyxie-qwen-800', 'scale': 0.8}]))
+        value = self.service.calls[0]
+        self.assertEqual(
+            [(e['id'], e['strength']) for e in value['_trained_loras']],
+            [('nyxie-detail-500', 0.5), ('nyxie-qwen-800', 0.8)])
+
+    def test_stack_default_scales_are_1(self):
+        self.dispatch(self.stack(loras=[{'id': 'nyxie-qwen-800'},
+                                        {'id': 'nyxie-detail-500'}]))
+        value = self.service.calls[0]
+        self.assertEqual(
+            [e['strength'] for e in value['_trained_loras']], [1.0, 1.0])
+
+    def test_both_surfaces_refuse_by_name(self):
+        row = self.dispatch(self.stack(lora='nyxie-qwen-800'))
+        self.assertEqual(self.service.calls, [])
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('settings.lora and settings.loras',
+                      failed['message'])
+
+    def test_three_entries_dispatch_and_record(self):
+        # The list is general (Eli's scaling order): three LoRAs
+        # through the real queue path, all three in the record --
+        # two would prove a pair of slots; three proves a list.
+        row = self.dispatch(self.stack(loras=[
+            {'id': 'nyxie-qwen-800', 'scale': 0.8},
+            {'id': 'nyxie-detail-500', 'scale': 0.5},
+            {'id': 'nyxie-hair-300', 'scale': 1.2}]))
+        value = self.service.calls[0]
+        self.assertEqual(
+            [(e['id'], e['strength']) for e in value['_trained_loras']],
+            [('nyxie-qwen-800', 0.8), ('nyxie-detail-500', 0.5),
+             ('nyxie-hair-300', 1.2)])
+        saved = self.saved_job(row)
+        self.assertEqual(saved['status'], 'completed')
+        self.assertEqual(
+            [(e['id'], e['scale']) for e in saved['loras']],
+            [('nyxie-qwen-800', 0.8), ('nyxie-detail-500', 0.5),
+             ('nyxie-hair-300', 1.2)])
+        self.assertEqual(saved['loras'][2]['sha256'],
+                         self.hair_entry['sha256'])
+
+    def test_nine_entries_refuse_over_the_sanity_bound(self):
+        row = self.dispatch(self.stack(loras=[
+            {'id': 'nyxie-qwen-800'}] * 9))
+        self.assertEqual(self.service.calls, [])
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('payload-sanity bound', failed['message'])
+
+    def test_duplicate_id_refuses_by_name(self):
+        row = self.dispatch(self.stack(loras=[
+            {'id': 'nyxie-qwen-800'}, {'id': 'nyxie-qwen-800'}]))
+        self.assertEqual(self.service.calls, [])
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('twice', failed['message'])
+
+    def test_second_entry_arch_mismatch_fails_clean(self):
+        row = self.dispatch(self.stack(loras=[
+            {'id': 'nyxie-qwen-800'}, {'id': 'nyxie-sdxl-500'}]))
+        self.assertEqual(self.service.calls, [])
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn("was trained for arch 'sdxl'", failed['message'])
+
+    def test_unknown_second_id_fails_clean(self):
+        row = self.dispatch(self.stack(loras=[
+            {'id': 'nyxie-qwen-800'}, {'id': 'no-such'}]))
+        self.assertEqual(self.service.calls, [])
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('unknown training-catalog LoRA id',
+                      failed['message'])
+
+    def test_stack_entry_zero_scale_is_refused_by_name(self):
+        row = self.dispatch(self.stack(loras=[
+            {'id': 'nyxie-qwen-800', 'scale': 0},
+            {'id': 'nyxie-detail-500'}]))
+        self.assertEqual(self.service.calls, [])
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('greater than 0 and at most 2', failed['message'])
+
+    def test_stack_on_a_non_image_engine_is_refused_by_name(self):
+        row = self.dispatch(
+            self.stack(text='Say something'), engine='voice')
+        self.assertEqual(self.service.calls, [])
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn("applies to image jobs, not 'voice' jobs",
+                      failed['message'])
+
+    def test_unresolved_stack_is_refused_in_start_image(self):
+        with self.assertRaises(ValueError) as caught:
+            self.app.start_image(dict(
+                prompt='A portrait',
+                loras=[{'id': 'nyxie-qwen-800', 'scale': 0.8}]))
+        self.assertIn('not resolved', str(caught.exception))
+        self.assertEqual(self.service.calls, [])
+
+    def test_payload_cannot_forge_the_stack(self):
+        # A payload carrying its own '_loras' mints nothing: the
+        # enqueue strip removes it, and a job naming no surface
+        # sends no trained entries at all.
+        self.dispatch(dict(
+            prompt='A portrait', seed=7,
+            _loras=[{'id': 'forged', 'path': '/etc/passwd',
+                     'sha256': 'f' * 64, 'scale': 1.0}]))
+        value = self.service.calls[0]
+        self.assertNotIn('_trained_loras', value)
+        self.assertNotIn('_trained_lora', value)
+
+    def test_forged_stack_is_overwritten_by_the_queue_resolution(self):
+        self.dispatch(self.stack(
+            _loras=[{'id': 'forged', 'path': '/etc/passwd',
+                     'sha256': 'f' * 64, 'scale': 9.9}]))
+        value = self.service.calls[0]
+        self.assertEqual(
+            [e['path'] for e in value['_trained_loras']],
+            [self.char_entry['path'], self.trait_entry['path']])
+
+    def test_resume_reattaches_the_stack(self):
+        row = self.dispatch(self.stack())
+        self.assertEqual(len(self.service.calls), 1)
+        with mock.patch.dict(sys.modules, _engine_stub_modules()):
+            self.app.start_image({'_queued_id': row['id'],
+                                  '_resume': True})
+            deadline = _time.time() + 30
+            while self.app.image_current and _time.time() < deadline:
+                _time.sleep(0.01)
+        self.assertEqual(len(self.service.calls), 2)
+        self.assertEqual(self.service.calls[1]['_trained_loras'],
+                         self.service.calls[0]['_trained_loras'])
+
+    def test_legacy_job_carries_no_stack_keys(self):
+        # Side by side: a singular-surface job's engine value and
+        # record are exactly the pre-stack shapes.
+        row = self.dispatch(dict(prompt='A portrait',
+                                 lora='nyxie-qwen-800', lora_scale=0.8,
+                                 seed=3))
+        value = self.service.calls[0]
+        self.assertNotIn('_trained_loras', value)
+        self.assertEqual(value['_trained_lora']['id'], 'nyxie-qwen-800')
+        saved = self.saved_job(row)
+        self.assertNotIn('loras', saved)
+        self.assertNotIn('_loras', saved['settings'])
+
+
+class EngineServiceStackTests(unittest.TestCase):
+    """The REAL engine Service.request() validation for the
+    '_trained_loras' channel: the module is loaded from its real
+    file (only its image_pack sibling is stubbed, the stderr
+    suite's pattern -- the pack catalog is empty, so any trained
+    id reaching the PACK 'loras' check would fail, which is the
+    point: the stack must travel its own internal key). CPU-only,
+    no worker is spawned: request() is the boundary the Studio's
+    value crosses."""
+
+    @classmethod
+    def setUpClass(cls):
+        pkg = types.ModuleType('stacktest')
+        pkg.__path__ = []
+        gen = types.ModuleType('stacktest.image_gen')
+        gen.__path__ = [str(IMAGE_GEN)]
+        sys.modules['stacktest'] = pkg
+        sys.modules['stacktest.image_gen'] = gen
+        pkg.image_gen = gen
+        image_pack = types.ModuleType('stacktest.image_gen.image_pack')
+        image_pack.catalog = lambda: {'groups': {'optional': []}}
+        sys.modules['stacktest.image_gen.image_pack'] = image_pack
+        gen.image_pack = image_pack
+        spec = importlib.util.spec_from_file_location(
+            'stacktest.image_gen.service', IMAGE_GEN / 'service.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules['stacktest.image_gen.service'] = module
+        spec.loader.exec_module(module)
+        cls.service_module = module
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        machine = {'model_root': '.', 'device_backend': 'cpu'}
+        self.service = self.service_module.Service(
+            lambda: (Path('.'), machine),
+            lambda: str(Path(self.temp.name)),
+            video_busy=lambda: False)
+
+    def request(self, **over):
+        value = dict(prompt='A portrait', width=832, height=1216,
+                     seed=424242)
+        value.update(over)
+        return self.service.request(value)
+
+    def test_stack_validates_and_rides_in_order(self):
+        request = self.request(_trained_loras=[
+            {'id': 'nyxie-qwen-800', 'path': '/loras/char.safetensors',
+             'sha256': 'a' * 64, 'strength': 0.8},
+            {'id': 'nyxie-detail-500', 'path': '/loras/trait.safetensors',
+             'sha256': 'b' * 64, 'strength': 0.5}])
+        self.assertEqual(request['trained_loras'], [
+            {'id': 'nyxie-qwen-800', 'strength': 0.8,
+             'path': '/loras/char.safetensors'},
+            {'id': 'nyxie-detail-500', 'strength': 0.5,
+             'path': '/loras/trait.safetensors'}])
+        self.assertIsNone(request['trained_lora'])
+
+    def test_legacy_request_has_no_stack_key(self):
+        request = self.request(_trained_lora={
+            'id': 'nyxie-qwen-800', 'path': '/loras/char.safetensors',
+            'sha256': 'a' * 64, 'strength': 0.8})
+        self.assertNotIn('trained_loras', request)
+        self.assertEqual(request['trained_lora']['id'],
+                         'nyxie-qwen-800')
+
+    def test_both_trained_channels_refused(self):
+        with self.assertRaises(ValueError):
+            self.request(
+                _trained_lora={'id': 'a', 'path': '/x.safetensors',
+                               'strength': 1.0},
+                _trained_loras=[{'id': 'b', 'path': '/y.safetensors',
+                                 'strength': 1.0}])
+
+    def test_stack_of_three_validates_in_order(self):
+        request = self.request(_trained_loras=[
+            {'id': str(i), 'path': '/%d.safetensors' % i,
+             'strength': 0.5 + i * 0.5} for i in range(3)])
+        self.assertEqual(
+            [(e['id'], e['strength']) for e in request['trained_loras']],
+            [('0', 0.5), ('1', 1.0), ('2', 1.5)])
+
+    def test_stack_of_nine_refused(self):
+        with self.assertRaises(ValueError):
+            self.request(_trained_loras=[
+                {'id': str(i), 'path': '/x.safetensors',
+                 'strength': 1.0} for i in range(9)])
+
+    def test_stack_entry_zero_strength_refused(self):
+        with self.assertRaises(ValueError):
+            self.request(_trained_loras=[
+                {'id': 'a', 'path': '/x.safetensors', 'strength': 0}])
+
+
 if __name__ == '__main__':
     unittest.main()

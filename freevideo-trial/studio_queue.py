@@ -175,7 +175,7 @@ class JobQueue:
    # of dispatch: a payload carrying any of the four emerges from
    # enqueue with none of them, and whatever a job later carries
    # under these keys was minted by the queue itself.
-   for _internal in ('_lora_path','_lora_sha256','_trained_lora','_dit_mode'):settings.pop(_internal,None)
+   for _internal in ('_lora_path','_lora_sha256','_trained_lora','_dit_mode','_loras','_trained_loras'):settings.pop(_internal,None)
    settings['_queued_id']=id
    # Action origin (PR #79): one GUID per submission, adopted from
    # the submitting request's context when it minted one (the
@@ -262,8 +262,8 @@ class JobQueue:
    # clean with the reason instead of being silently dropped the
    # way the pre-#81 Qwen route dropped it. Jobs naming no LoRA
    # keep the pre-swap-protocol behavior exactly.
-   if row['settings'].get('lora'):
-    return self._resolve_job_lora(row,'qwen')
+   if row['settings'].get('lora') or row['settings'].get('loras') is not None:
+    return self._resolve_job_lora_any(row,'qwen')
    return None
   from studio_models import CATALOG,registry_entry
   from studio_model_swap import ModelResidency,SwapError
@@ -296,14 +296,14 @@ class JobQueue:
    # is spent on a job that can never run. Jobs naming no LoRA
    # pass through untouched (side by side: the pre-#77 dispatch
    # is byte-for-byte theirs).
-   lora_error=self._resolve_job_lora(row)
+   lora_error=self._resolve_job_lora_any(row)
    if lora_error:return lora_error
-  elif row['settings'].get('lora'):
+  elif row['settings'].get('lora') or row['settings'].get('loras') is not None:
    # A model_id whose entry is not sdxl-diffusers routes to Qwen
    # in start_image, so its LoRA resolves under the Qwen profile
    # (PR #81), in the same dispatch position: verified or refused
    # by name before the swap spends a load on the job.
-   lora_error=self._resolve_job_lora(row,'qwen')
+   lora_error=self._resolve_job_lora_any(row,'qwen')
    if lora_error:return lora_error
   if model_id=='image-dit-base':
    # Per-job Base DiT (PR #82): verify the Base pack file is
@@ -391,6 +391,77 @@ class JobQueue:
   try:resolved=resolve_catalog_lora(self.training.root,lora_id,arch='sdxl' if route=='sdxl' else 'qwen_image_2')
   except ValueError as exc:return '%s LoRA failed: %s' % (label,exc)
   settings['_lora_path']=resolved['path'];settings['_lora_sha256']=resolved['sha256'];settings['lora_scale']=float(scale)
+  return None
+ def _resolve_job_lora_any(self,row,route='sdxl'):
+  """Route a job's trained-LoRA surface: settings.loras (the
+  two-LoRA stack) when the job names it, else the legacy
+  settings.lora path, byte-for-byte the pre-stack dispatch.
+  A job naming neither resolves nothing, exactly as before."""
+  if row['settings'].get('loras') is not None:
+   return self._resolve_job_loras(row,route)
+  return self._resolve_job_lora(row,route)
+ def _resolve_job_loras(self,row,route='sdxl'):
+  """Resolve a job's settings.loras: a stack of trained
+  catalog LoRAs, each {id, scale} (scale optional,
+  default 1.0), composed in the order named -- the character
+  LoRA and a trait LoRA riding on it (Eli's nyxiedetail ask:
+  trained to stack on nyxieprime, unnameable together under
+  the singular surface). Every entry resolves through the
+  same training catalog as settings.lora, with the same
+  per-route arch check and scale contract, and its file's
+  bytes are SHA-verified at dispatch by the same resolver;
+  the verified specs ride the row settings as '_loras'
+  (server-side bookkeeping in the _lora_path convention),
+  and settings.loras itself is normalized to the {id, scale}
+  pairs, so the job record names every LoRA dispatched --
+  id, scale, and (under _loras) the verified SHA. Returns
+  None on success, else the stated failure reason.
+
+  The surfaces are exclusive: a job naming BOTH settings.lora
+  and settings.loras refuses by name -- silent precedence is
+  how settings get lied about. The list is GENERAL (Eli's
+  scaling order): any length composes, and the only bound is
+  a payload-sanity bound of eight -- dispatch SHA-verifies
+  every named file's full bytes before any generation, and
+  eight keeps that pre-flight bounded to seconds while
+  sitting 4x above the largest stack named to date (two).
+  It is a sanity bound, not a design limit: the surface, the
+  dispatch, and the record are list-general end to end.
+  Duplicate ids refuse by name. A payload can never inject
+  a path: an entry is read for its id and scale alone, and
+  resolution is by catalog id only, exactly the singular
+  surface's trust posture."""
+  settings=row['settings']
+  label='SDXL' if route=='sdxl' else 'Qwen'
+  if settings.get('lora'):
+   return "%s LoRA failed: settings.lora and settings.loras name two different LoRA surfaces in one job; name the single 'lora' or the 'loras' stack, never both" % label
+  if row.get('engine')!='image':
+   return '%s LoRA failed: settings.loras applies to image jobs, not %r jobs' % (label,row.get('engine'))
+  stack=settings.get('loras')
+  if not isinstance(stack,list) or not 1<=len(stack)<=8:
+   return '%s LoRA failed: settings.loras must be a list of one to eight {id, scale} entries (the eight is a payload-sanity bound, not a design limit), got %r' % (label,stack if not isinstance(stack,list) or len(stack)<=8 else '<%d entries>' % len(stack))
+  from studio_training import resolve_catalog_lora
+  seen=set();specs=[];normalized=[]
+  for position,entry in enumerate(stack):
+   if not isinstance(entry,dict) or not isinstance(entry.get('id'),str) or not entry.get('id'):
+    return '%s LoRA failed: settings.loras entry %d must be a dict naming a training-catalog LoRA id, got %r' % (label,position+1,entry)
+   lora_id=entry['id']
+   if lora_id in seen:
+    return '%s LoRA failed: settings.loras names %r twice; a stack composes two different LoRAs' % (label,lora_id)
+   seen.add(lora_id)
+   scale=entry.get('scale')
+   if scale is None:scale=1.0
+   if route=='qwen':
+    if isinstance(scale,bool) or not isinstance(scale,(int,float)) or not 0<float(scale)<=2:
+     return 'Qwen LoRA failed: the scale for %r must be a number greater than 0 and at most 2, got %r (the Qwen engine attaches a LoRA at a positive strength; omit the entry to generate without it)' % (lora_id,scale)
+   elif isinstance(scale,bool) or not isinstance(scale,(int,float)) or not 0<=float(scale)<=2:
+    return 'SDXL LoRA failed: the scale for %r must be a number between 0 and 2, got %r' % (lora_id,scale)
+   try:resolved=resolve_catalog_lora(self.training.root,lora_id,arch='sdxl' if route=='sdxl' else 'qwen_image_2')
+   except ValueError as exc:return '%s LoRA failed: %s' % (label,exc)
+   specs.append(dict(id=lora_id,path=resolved['path'],sha256=resolved['sha256'],scale=float(scale)))
+   normalized.append(dict(id=lora_id,scale=float(scale)))
+  settings['_loras']=specs
+  settings['loras']=normalized
   return None
  def _stamp_job_dit(self,row,models):
   """Per-job Base DiT selection (PR #82): a job naming model_id

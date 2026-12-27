@@ -3605,7 +3605,7 @@ class SdxlTrainedLoraBuildTests(unittest.TestCase):
         self.assertEqual(adapter.variant_switches,
                          ['plain+lora[nyxie-sdxl-500@0.7]'])
         self.assertEqual(adapter._build_lora,
-                         ('nyxie-sdxl-500', 0.7))
+                         (('nyxie-sdxl-500', 0.7),))
         self.assertEqual(adapter.lora_used,
                          {'id': 'nyxie-sdxl-500', 'scale': 0.7})
 
@@ -3725,6 +3725,186 @@ class SdxlTrainedLoraBuildTests(unittest.TestCase):
         self.assertIsNone(adapter._build_lora)
 
 
+class SdxlStackedLoraBuildTests(unittest.TestCase):
+    """The two-LoRA stack on the SDXL adapter: each LoRA loads
+    under its own adapter name, and ONE set_adapters call states
+    the names and weights as parallel lists built in the same
+    loop -- the alignment pin below fails if the scales ever
+    swap between the two LoRAs. Same boundary discipline as
+    SdxlTrainedLoraBuildTests: real load()/generate(), recording
+    pipes at the weight boundary."""
+
+    A_ID, B_ID = 'char-a', 'detail-b'
+    A_SHA, B_SHA = 'aa' * 32, 'bb' * 32
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        tmp = Path(self.temp.name)
+        self.checkpoint = tmp / 'ckpt.safetensors'
+        self.checkpoint.write_bytes(b'x')
+        faceid = tmp / 'faceid'
+        faceid.mkdir()
+        (faceid / FACEID_WEIGHT).write_bytes(b'x')
+        (faceid / FACEID_LORA).write_bytes(b'x')
+        self.faceid = faceid
+        self.cn_dir = tmp / 'controlnet'
+        self.cn_dir.mkdir()
+        self.lora_dir = tmp / 'loras'
+        self.lora_dir.mkdir()
+        self.a_file = self.lora_dir / 'char-a.safetensors'
+        _write_lora_fixture(self.a_file, KOHYA_FIXTURE_KEYS)
+        self.b_file = self.lora_dir / 'detail-b.safetensors'
+        _write_lora_fixture(self.b_file, KOHYA_FIXTURE_KEYS)
+        fake_diffusers = SimpleNamespace(
+            StableDiffusionXLPipeline=_LoraPlainPipe,
+            StableDiffusionXLControlNetPipeline=_LoraControlNetPipe,
+            ControlNetModel=type(
+                'FakeControlNet', (),
+                {'from_pretrained': classmethod(
+                    lambda cls, p, **k: SimpleNamespace())}))
+        self.modules = {'torch': FakeTorch,
+                        'diffusers': fake_diffusers}
+
+    def load_adapter(self):
+        import sys
+        components = {'controlnet-openpose': str(self.cn_dir),
+                      'ip-adapter-faceid':
+                      str(self.faceid / FACEID_WEIGHT)}
+        entry = {'paths': [str(self.checkpoint)], 'loader': {},
+                 'components': components}
+        adapter = SdxlAdapter()
+        adapter._face_embedding = lambda ref: [0.02] * 512
+        with self.mock.patch.dict(sys.modules, self.modules):
+            adapter.load('image-sdxl-realvis', entry)
+        return adapter
+
+    def spec(self, which, scale):
+        file = self.a_file if which == 'a' else self.b_file
+        return {'id': self.A_ID if which == 'a' else self.B_ID,
+                'path': str(file),
+                'sha256': self.A_SHA if which == 'a' else self.B_SHA,
+                'scale': scale}
+
+    def gen_stack(self, adapter, specs, **kwargs):
+        import sys
+        with self.mock.patch.dict(sys.modules, self.modules):
+            return adapter.generate('a scene', loras=specs, **kwargs)
+
+    def test_two_adapters_named_and_weighted_in_payload_order(self):
+        adapter = self.load_adapter()
+        self.gen_stack(adapter, [self.spec('a', 0.5),
+                                 self.spec('b', 1.5)])
+        pipe = adapter.pipe
+        self.assertIsInstance(pipe, _LoraPlainPipe)
+        # Each LoRA loaded under its own name, from its own file.
+        self.assertEqual(
+            pipe.lora_calls,
+            [((str(self.lora_dir),),
+              {'weight_name': 'char-a.safetensors',
+               'adapter_name': TRAINED_LORA_ADAPTER}),
+             ((str(self.lora_dir),),
+              {'weight_name': 'detail-b.safetensors',
+               'adapter_name': TRAINED_LORA_ADAPTER + '_2'})])
+        # THE alignment pin: one set_adapters call, names and
+        # weights as parallel lists in payload order -- if the
+        # scales swapped between the LoRAs, this fails.
+        self.assertEqual(
+            pipe.adapters_set,
+            [(([TRAINED_LORA_ADAPTER, TRAINED_LORA_ADAPTER + '_2'],),
+              {'adapter_weights': [0.5, 1.5]})])
+        self.assertEqual(
+            adapter.variant_switches,
+            ['plain+lora[char-a@0.5+detail-b@1.5]'])
+        self.assertEqual(adapter._build_lora,
+                         (('char-a', 0.5), ('detail-b', 1.5)))
+        self.assertEqual(adapter.loras_used, [
+            {'id': 'char-a', 'scale': 0.5, 'sha256': self.A_SHA},
+            {'id': 'detail-b', 'scale': 1.5, 'sha256': self.B_SHA}])
+        self.assertIsNone(adapter.lora_used)
+
+    def test_stack_with_faceid_companion_named_first(self):
+        adapter = self.load_adapter()
+        self.gen_stack(adapter, [self.spec('a', 0.5),
+                                 self.spec('b', 1.5)],
+                       reference_image='ref.png', ip_adapter_scale=0.8)
+        pipe = adapter.pipe
+        self.assertEqual(len(pipe.lora_calls), 3)
+        companion = pipe.lora_calls[0]
+        self.assertEqual(companion[1].get('adapter_name'),
+                         FACEID_LORA_ADAPTER)
+        self.assertEqual(
+            pipe.adapters_set,
+            [(([FACEID_LORA_ADAPTER, TRAINED_LORA_ADAPTER,
+                TRAINED_LORA_ADAPTER + '_2'],),
+              {'adapter_weights': [1.0, 0.5, 1.5]})])
+
+    def test_stack_order_swap_is_a_new_build(self):
+        adapter = self.load_adapter()
+        self.gen_stack(adapter, [self.spec('a', 0.5),
+                                 self.spec('b', 1.5)])
+        first_pipe = adapter.pipe
+        self.gen_stack(adapter, [self.spec('b', 1.5),
+                                 self.spec('a', 0.5)])
+        self.assertIsNot(adapter.pipe, first_pipe)
+        self.assertEqual(
+            adapter.variant_switches[-1],
+            'plain+lora[detail-b@1.5+char-a@0.5]')
+
+    def test_stack_and_singular_together_refused(self):
+        import sys
+        adapter = self.load_adapter()
+        with self.mock.patch.dict(sys.modules, self.modules):
+            with self.assertRaisesRegex(SwapError, 'never both'):
+                adapter.generate(
+                    'a scene', lora_id=self.A_ID,
+                    lora_path=str(self.a_file),
+                    lora_sha256=self.A_SHA,
+                    loras=[self.spec('b', 1.0)])
+
+    def test_partial_stack_spec_refused(self):
+        import sys
+        adapter = self.load_adapter()
+        with self.mock.patch.dict(sys.modules, self.modules):
+            with self.assertRaisesRegex(SwapError, 'queue-resolved spec'):
+                adapter.generate('a scene', loras=[{'id': 'char-a'}])
+
+    def test_stack_of_three_weights_align_by_adapter(self):
+        # The generalized alignment pin: three entries at
+        # distinct scales -- the exact set_adapters call fails
+        # if ANY weight rotates onto the wrong adapter, not
+        # just on a pairwise swap.
+        adapter = self.load_adapter()
+        third = {'id': 'hair-c', 'path': str(self.a_file),
+                 'sha256': 'cc' * 32, 'scale': 1.5}
+        self.gen_stack(adapter, [self.spec('a', 0.5),
+                                 self.spec('b', 1.0), third])
+        pipe = adapter.pipe
+        self.assertEqual(
+            [call[1]['adapter_name'] for call in pipe.lora_calls],
+            [TRAINED_LORA_ADAPTER, TRAINED_LORA_ADAPTER + '_2',
+             TRAINED_LORA_ADAPTER + '_3'])
+        self.assertEqual(
+            pipe.adapters_set,
+            [(([TRAINED_LORA_ADAPTER, TRAINED_LORA_ADAPTER + '_2',
+                TRAINED_LORA_ADAPTER + '_3'],),
+              {'adapter_weights': [0.5, 1.0, 1.5]})])
+        self.assertEqual(adapter._build_lora,
+                         (('char-a', 0.5), ('detail-b', 1.0),
+                          ('hair-c', 1.5)))
+
+    def test_stack_over_the_sanity_bound_refused(self):
+        import sys
+        adapter = self.load_adapter()
+        with self.mock.patch.dict(sys.modules, self.modules):
+            with self.assertRaisesRegex(SwapError, 'one to eight'):
+                adapter.generate(
+                    'a scene',
+                    loras=[self.spec('a', 1.0)] * 9)
+
+
 class SdxlLoraDialectTests(unittest.TestCase):
     """The kohya all-keys-prefixed detection assertion (PR #77,
     test v): diffusers 0.40 converts a LoRA state dict iff EVERY
@@ -3799,11 +3979,17 @@ class FakeLoraSdxlAdapter(FakeSdxlAdapter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.lora_used = None
+        self.loras_used = None
 
     def generate(self, **kwargs):
         if kwargs.get('lora_id'):
             self.lora_used = {'id': kwargs['lora_id'],
                               'scale': kwargs.get('lora_scale', 1.0)}
+        if kwargs.get('loras'):
+            self.loras_used = [
+                {'id': spec['id'], 'scale': spec['scale'],
+                 'sha256': spec['sha256']}
+                for spec in kwargs['loras']]
         return super().generate(**kwargs)
 
 
@@ -3856,6 +4042,14 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
             '  arch: sdxl\n', encoding='utf-8')
         self.entry = tr.promote(self.queue.training.root,
                                 str(source), 'nyxie-sdxl-500')
+        source2 = (Path(self.store.root) / 'ckpt-src2' / 'output'
+                   / 'nyxiedetail-sdxl_000000300.safetensors')
+        source2.parent.mkdir(parents=True, exist_ok=True)
+        source2.write_bytes(b'trait-lora-bytes')
+        (source2.parent.parent / 'config.yaml').write_text(
+            '  arch: sdxl\n', encoding='utf-8')
+        self.entry2 = tr.promote(self.queue.training.root,
+                                 str(source2), 'nyxie-sdxl-detail')
         # PR #95 (the shared teardown contract, studio_test_support):
         # a completed hop leaves the Studio's finish_auto_audit
         # thread writing into this tree; drain it before the
@@ -3952,6 +4146,42 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
                 prompt='A portrait', model_id='image-sdxl-realvis',
                 images=[], lora='nyxie-sdxl-500'))
         self.assertIn('not resolved', str(caught.exception))
+
+    def test_stack_job_resolves_stamps_and_records(self):
+        row = self.dispatch(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=424242,
+            loras=[{'id': 'nyxie-sdxl-500', 'scale': 0.8},
+                   {'id': 'nyxie-sdxl-detail', 'scale': 0.5}]))
+        saved = self.saved_job(row)
+        self.assertEqual(saved['status'], 'completed',
+                         saved.get('message'))
+        self.assertEqual(len(self.adapter.calls), 1)
+        call = self.adapter.calls[0]
+        self.assertEqual(call['loras'], [
+            {'id': 'nyxie-sdxl-500', 'path': self.entry['path'],
+             'sha256': self.entry['sha256'], 'scale': 0.8},
+            {'id': 'nyxie-sdxl-detail', 'path': self.entry2['path'],
+             'sha256': self.entry2['sha256'], 'scale': 0.5}])
+        self.assertNotIn('lora_id', call)
+        # The job record names every LoRA dispatched.
+        self.assertEqual(saved['loras'], [
+            {'id': 'nyxie-sdxl-500', 'scale': 0.8,
+             'sha256': self.entry['sha256']},
+            {'id': 'nyxie-sdxl-detail', 'scale': 0.5,
+             'sha256': self.entry2['sha256']}])
+        self.assertNotIn('lora', saved)
+
+    def test_both_surfaces_refuse_by_name_no_generation(self):
+        row = self.dispatch(dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=[], seed=424242, lora='nyxie-sdxl-500',
+            loras=[{'id': 'nyxie-sdxl-detail'}]))
+        failed = self.queue_row(row)
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('settings.lora and settings.loras',
+                      failed['message'])
+        self.assertEqual(self.adapter.calls, [])
         self.assertEqual(self.adapter.calls, [])
 
 

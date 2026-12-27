@@ -1067,7 +1067,7 @@ class DetailerRekeyTests(unittest.TestCase):
         adapter._load_ctx = {}
         adapter.pipe_variant = 'image-sdxl-realvis'
         adapter._build_faceid = faceid_build
-        adapter._build_lora = ('some-lora', 0.8) \
+        adapter._build_lora = (('some-lora', 0.8),) \
             if faceid_build else None
         adapter._job_lora = {'id': 'some-lora'} \
             if faceid_build else None
