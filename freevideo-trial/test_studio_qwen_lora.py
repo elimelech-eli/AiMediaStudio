@@ -376,18 +376,13 @@ class QwenQueueLoraTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, _engine_stub_modules()):
             row = self.queue.enqueue(self.w, engine, settings)
             self.queue.tick()
-            deadline = _time.time() + 30
-            while _time.time() < deadline:
-                if self.queue_row(row)['status'] == 'failed':
-                    break
-                if not self.app.image_current:
-                    try:
-                        saved = self.saved_job(row)
-                    except (OSError, ValueError):
-                        saved = {}
-                    if saved.get('status') in ('completed', 'failed'):
-                        break
-                _time.sleep(0.01)
+            # The completion event, joined (studio_test_support):
+            # the finish thread and its audit thread ARE the job.
+            # A dispatch-refused job starts no thread, so the
+            # join returns at once and the row's own assertions
+            # judge its failure.
+            from studio_test_support import wait_for_job
+            wait_for_job(self.app)
             return row
 
     def queue_row(self, row):
@@ -879,18 +874,13 @@ class QwenStackLoraTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, _engine_stub_modules()):
             row = self.queue.enqueue(self.w, engine, settings)
             self.queue.tick()
-            deadline = _time.time() + 30
-            while _time.time() < deadline:
-                if self.queue_row(row)['status'] == 'failed':
-                    break
-                if not self.app.image_current:
-                    try:
-                        saved = self.saved_job(row)
-                    except (OSError, ValueError):
-                        saved = {}
-                    if saved.get('status') in ('completed', 'failed'):
-                        break
-                _time.sleep(0.01)
+            # The completion event, joined (studio_test_support):
+            # the finish thread and its audit thread ARE the job.
+            # A dispatch-refused job starts no thread, so the
+            # join returns at once and the row's own assertions
+            # judge its failure.
+            from studio_test_support import wait_for_job
+            wait_for_job(self.app)
             return row
 
     def queue_row(self, row):

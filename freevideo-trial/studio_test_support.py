@@ -60,6 +60,23 @@ def drain_studio(app, timeout=DRAIN_TIMEOUT):
             'Studio job threads still alive at teardown')
 
 
+def wait_for_job(app, timeout=DRAIN_TIMEOUT):
+    """Block until the Studio's tracked job threads finish --
+    the completion EVENT (PR #89's registry, joined), never
+    an iteration-count spin. The hop suites used to wait with
+    `for _ in range(500): sleep(0.01)` loops: a wall-clock
+    budget expressed as a count, which a loaded runner can
+    exhaust before a slow job lands (the flake shape) and a
+    fast machine reads as instant either way. Joining the
+    registry waits for exactly the threads whose life IS the
+    job -- the finish thread and the audit thread it spawns --
+    and fails loudly when they outlive the timeout."""
+    if not app.drain_job_threads(timeout=timeout):
+        raise AssertionError(
+            'Studio job threads still alive after %ss '
+            '(the job never finished)' % timeout)
+
+
 def arm_studio_teardown(case, resolve_app, timeout=DRAIN_TIMEOUT):
     """Register drain_studio on `case` via addCleanup.
 

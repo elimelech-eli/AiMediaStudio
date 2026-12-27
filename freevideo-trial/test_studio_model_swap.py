@@ -3266,11 +3266,8 @@ class SdxlLastHopTests(unittest.TestCase):
         arm_studio_teardown(self, lambda: self.app)
 
     def wait_done(self):
-        for _ in range(500):
-            if not self.app.image_current:
-                return
-            _time.sleep(0.01)
-        self.fail('image job never finished (lock still held)')
+        from studio_test_support import wait_for_job
+        wait_for_job(self.app)
 
     def saved(self, row):
         return json.loads(
@@ -3430,10 +3427,8 @@ class SdxlQueueHopTests(unittest.TestCase):
             prompt='A portrait', model_id='image-sdxl-realvis',
             images=['anchor.png'], seed=424242))
         self.queue.tick()
-        for _ in range(500):
-            if not self.app.image_current:
-                break
-            _time.sleep(0.01)
+        from studio_test_support import wait_for_job
+        wait_for_job(self.app)
         self.assertIsNone(self.app.image_current)
         saved = json.loads(
             (self.folder / 'image-jobs' / row['id'] / 'job.json')
@@ -4061,10 +4056,8 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
     def dispatch(self, settings):
         row = self.queue.enqueue(self.w, 'image', settings)
         self.queue.tick()
-        for _ in range(500):
-            if not self.app.image_current:
-                break
-            _time.sleep(0.01)
+        from studio_test_support import wait_for_job
+        wait_for_job(self.app)
         return row
 
     def queue_row(self, row):
