@@ -46,7 +46,8 @@ OFFLINE_TRANSFER_REASONS = frozenset(('curl-5', 'curl-6', 'curl-7'))
 REQUIRED_COMPONENTS = ('dit', 'text_encoder', 'vae', 'text_encoder_config', 'processor', 'lora')
 OPTIONAL_COMPONENTS = REQUIRED_COMPONENTS + ('chroma_dit', 'chroma_te', 'chroma_vae',
                                              'chroma_skeleton',
-                                             'zimage_dit', 'zimage_te', 'zimage_vae')
+                                             'zimage_dit', 'zimage_te', 'zimage_vae',
+                                             'face_parsing')
 
 
 class PackError(Exception):
