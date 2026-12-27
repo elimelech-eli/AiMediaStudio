@@ -88,17 +88,29 @@ def _feather_mask(size, feather):
 
 
 def detail_faces(image, redraw, prompt, denoise=DEFAULT_DENOISE,
-                 detector=None, max_faces=MAX_FACES, seed=None):
+                 detector=None, max_faces=MAX_FACES, seed=None,
+                 parsing=None):
     """Run the pass over one PIL image.
 
     redraw(crop_image, prompt, denoise, seed) -> PIL image (any
     size; resized to the crop here). detector(image) ->
     [{'bbox': (x1, y1, x2, y2)}, ...] (the auditor Detectors
     shape); detector=None uses the house detector (lazy).
+    parsing(crop_image) -> a PIL 'L' face mask at the crop's
+    size, or None (studio_face_parsing's callable): when a
+    crop's mask comes back, the blend mask for that crop is
+    the feather mask INTERSECTED with the parsing mask, so
+    the redraw lands only where the parsing says face and
+    the seam follows the jawline; parsing=None (the default,
+    and the posture whenever the component is not installed)
+    is today's rectangular feather, byte-identical.
     Returns (image, report): the ORIGINAL object untouched when
     no face is found; otherwise a new composited image and a
     report {'status': 'detailed', 'faces_found': n,
-    'faces_detailed': m, 'denoise': d, 'boxes': [...]}.
+    'faces_detailed': m, 'denoise': d, 'boxes': [...]}. On
+    the parsing surface the report also carries 'mask':
+    'parsing' when at least one crop actually blended through
+    a parsing mask, else 'feather'.
     """
     if detector is None:
         detector = house_detector()
@@ -106,6 +118,11 @@ def detail_faces(image, redraw, prompt, denoise=DEFAULT_DENOISE,
     report = {'status': 'no_face', 'faces_found': len(faces),
               'faces_detailed': 0, 'denoise': denoise,
               'boxes': []}
+    if parsing is not None:
+        # The mask field exists only on the parsing surface:
+        # with parsing=None the report is exactly the pre-#106
+        # shape, as the side-by-side law requires.
+        report['mask'] = 'feather'
     if not faces:
         return image, report
     faces = sorted(
@@ -123,8 +140,17 @@ def detail_faces(image, redraw, prompt, denoise=DEFAULT_DENOISE,
         if result.size != crop.size:
             result = result.resize(crop.size, Image.LANCZOS)
         feather = max(2, min(crop.size) // 16)
-        out.paste(result, (box[0], box[1]),
-                  _feather_mask(crop.size, feather))
+        mask = _feather_mask(crop.size, feather)
+        if parsing is not None:
+            parsed = parsing(crop)
+            if parsed is not None:
+                if parsed.size != crop.size:
+                    parsed = parsed.resize(crop.size,
+                                            Image.NEAREST)
+                from PIL import ImageChops
+                mask = ImageChops.darker(mask, parsed)
+                report['mask'] = 'parsing'
+        out.paste(result, (box[0], box[1]), mask)
         report['boxes'].append([box[0], box[1], box[2], box[3]])
     report['status'] = 'detailed'
     report['faces_detailed'] = len(report['boxes'])

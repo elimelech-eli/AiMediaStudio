@@ -594,6 +594,23 @@
             "url": "https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/main/split_files/vae/ae.safetensors"
           }
         ]
+      },
+      {
+        "id": "face-parsing-bisenet",
+        "name": "Face parsing · BiSeNet (facexlib)",
+        "license": "MIT (facexlib); BiSeNet architecture from face-parsing.PyTorch (MIT)",
+        "description": "Per-pixel face-part segmentation (19 classes: skin, features, hair, background) for the face detailer: the redraw blends back only where the parsing says face, so the seam follows the jawline instead of a rectangle. Provenance is the official facexlib release (v0.2.0, parsing_bisenet.pth); the fetch source is the HuggingFace mirror whose own API manifest lists the identical size and SHA-256 (verified 2026-12-27), so the pinned hash is the official file's hash either way.",
+        "file": "facexlib/parsing_bisenet.pth",
+        "component": "face_parsing",
+        "bytes": 53289463,
+        "sha256": "468e13ca13a9b43cc0881a9f99083a430e9c0a38abd935431d1c28ee94b26567",
+        "community": true,
+        "sources": [
+          {
+            "id": "community",
+            "url": "https://huggingface.co/ddrfan/FaceXLib/resolve/main/parsing_bisenet.pth"
+          }
+        ]
       }
     ]
   }

@@ -666,6 +666,11 @@ class Models:
   raise ValueError('Unsupported optional model')
  def _optional_target(self,row):
   return contained(self._image_pack(),self._image_pack()/row['file'])
+ def optional_target(self,id):
+  # The public read of _optional_target for consumers outside
+  # the download machinery (the face-parsing resolver): where
+  # an optional component's file lives IF its row exists.
+  return self._optional_target(self._optional_row(id))
  def image_optional(self):
   rows=[]
   for row in self._optional_catalog():

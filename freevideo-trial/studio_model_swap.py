@@ -2000,9 +2000,16 @@ class SdxlAdapter:
         def redraw(crop, prompt_, denoise_, seed_):
             return self._detail_redraw(crop, prompt_, denoise_,
                                        seed_, steps)
+        # Face parsing (PR #106): when the managed BiSeNet
+        # component is installed, the detailer blends through
+        # the parsing mask; when it is not, installed_parsing
+        # returns None and the pass is today's feather blend,
+        # byte-identical (side-by-side).
+        import studio_face_parsing
         out, report = detailer.detail_faces(
             image, redraw, text, denoise=float(denoise),
-            seed=seed)
+            seed=seed,
+            parsing=studio_face_parsing.installed_parsing())
         report = dict(report, prompt=text)
         self.face_detail_report = report
         return out, report
