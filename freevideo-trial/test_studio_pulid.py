@@ -846,19 +846,31 @@ class PulidRealStackTests(unittest.TestCase):
         self.assertEqual(len(hidden), 5)
 
 
+def _canary_models_root():
+    """The Models root the canary reads its installs from: the
+    SAME root the production hub is constructed with --
+    studio_workspaces builds Models(store.root / 'models') and
+    the store root is studio_config.paths().workspaces_root.
+    Resolved through the config, never a hardcoded mirror of
+    the layout: if the install's roots are re-pointed by env
+    or config, the canary follows production instead of
+    reading yesterday's tree (the reviewer's tightening)."""
+    from studio_config import paths
+    return paths().workspaces_root / 'models'
+
+
 def _pinned_component_path(row_id):
     """Locate an installed pinned catalog component (the EVA
     checkpoint / the PuLID safetensors) on THIS machine, or
     None. Env override first (the deploy canary sets it), then
-    the repo-relative data dir the PC layout mirrors."""
+    the config-resolved Models root production itself uses."""
     import os
     env = {'image-sdxl-pulid-eva-clip': 'STUDIO_PULID_EVA',
            'image-sdxl-pulid': 'STUDIO_PULID_WEIGHTS'}[row_id]
     override = os.environ.get(env)
     if override and Path(override).is_file():
         return Path(override)
-    folder = (HERE.parent / 'data' / 'media-workspaces'
-              / 'models' / row_id)
+    folder = _canary_models_root() / row_id
     if folder.is_dir():
         for child in sorted(folder.rglob('*')):
             if child.is_file():
@@ -1134,6 +1146,44 @@ def _leg_outcome(setup, subject):
     return 'PASS', ''
 
 
+class CanaryModelsRootTests(unittest.TestCase):
+    """The canary's Models root follows the config resolution
+    production uses (studio_config.paths().workspaces_root),
+    never a hardcoded mirror of the layout: re-point the
+    workspaces root and the canary reads the new tree."""
+
+    def _patch_root(self, workspaces_root):
+        import studio_config
+        fake = SimpleNamespace(workspaces_root=workspaces_root)
+        return mock.patch.object(studio_config, 'paths',
+                                 lambda: fake)
+
+    def test_root_follows_config_paths(self):
+        with self._patch_root(Path('/elsewhere/ws')):
+            self.assertEqual(_canary_models_root(),
+                             Path('/elsewhere/ws') / 'models')
+
+    def test_pinned_component_reads_the_config_root(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'ws'
+            planted = (root / 'models' / 'image-sdxl-pulid'
+                       / 'pulid.safetensors')
+            planted.parent.mkdir(parents=True)
+            planted.write_bytes(b'weights')
+            env = {k: v for k, v in os.environ.items()
+                   if k != 'STUDIO_PULID_WEIGHTS'}
+            with self._patch_root(root), \
+                    mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(
+                    _pinned_component_path('image-sdxl-pulid'),
+                    planted)
+            with self._patch_root(Path(tmp) / 'empty'), \
+                    mock.patch.dict(os.environ, env, clear=True):
+                self.assertIsNone(
+                    _pinned_component_path('image-sdxl-pulid'))
+
+
 class PulidCanaryLegTests(unittest.TestCase):
     def _run(self, setup, subject):
         outcome, detail = _leg_outcome(setup, subject)
@@ -1273,9 +1323,8 @@ class PulidCanaryLegTests(unittest.TestCase):
         # this machine's install records -- the same base
         # _canary_paths reads its component folders from).
         from studio_models import Models
-        root = (HERE.parent / 'data' / 'media-workspaces'
-                / 'models')
-        entry = Models(root).resolved_entry(variant)
+        entry = Models(_canary_models_root()).resolved_entry(
+            variant)
         adapter = SdxlAdapter()
         adapter.load(variant, entry)
         # PR #94: SdxlAdapter.unload requires the model id;
