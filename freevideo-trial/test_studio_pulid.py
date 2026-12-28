@@ -211,15 +211,16 @@ class PulidCatalogTests(unittest.TestCase):
         self.assertEqual(eva['eva_config']['width'], 1024)
         self.assertEqual(eva['eva_config']['depth'], 24)
 
-    def test_checkpoint_rows_gain_the_components_additively(self):
+    def test_checkpoint_rows_carry_the_pulid_components(self):
         row = registry_entry('image-sdxl-realvis')
         self.assertEqual(row['components']['pulid'],
                          'image-sdxl-pulid')
         self.assertEqual(row['components']['pulid-eva-clip'],
                          'image-sdxl-pulid-eva-clip')
-        # FaceID's mapping is untouched by the addition.
-        self.assertEqual(row['components']['ip-adapter-faceid'],
-                         'image-sdxl-ipadapter-faceid')
+        # FaceID's rows were removed with its route (PR #107):
+        # neither component ever appears in a resolved entry.
+        self.assertNotIn('ip-adapter-faceid', row['components'])
+        self.assertNotIn('faceid-clip-encoder', row['components'])
 
     def test_plans_are_exactly_the_pinned_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -415,17 +416,21 @@ class PulidRouteTests(unittest.TestCase):
 
     def test_cross_contamination_refused_both_ways(self):
         adapter = pulid_adapter()
+        # FaceID's knob refuses by name on ANY job now (PR
+        # #107: its route is removed, the knob has nothing to
+        # weight and is never silently ignored).
         with self.assertRaisesRegex(SwapError,
-                                    'mutually exclusive'):
+                                    'FaceID route, which was '
+                                    'removed'):
             adapter.generate('a woman',
                              reference_image='ref.png',
                              identity_route='pulid',
                              ip_adapter_scale=0.8)
+        # PuLID knobs on a route-less (reference-less) job keep
+        # their mutual-exclusion refusal.
         with self.assertRaisesRegex(SwapError,
                                     'mutually exclusive'):
-            adapter.generate('a woman',
-                             reference_image='ref.png',
-                             pulid_weight=0.9)
+            adapter.generate('a woman', pulid_weight=0.9)
         with self.assertRaisesRegex(SwapError,
                                     'mutually exclusive'):
             adapter.generate('a woman', pulid_end=0.5)
@@ -437,6 +442,39 @@ class PulidRouteTests(unittest.TestCase):
             adapter.generate('a woman',
                              reference_image='ref.png',
                              identity_route='instantid')
+
+    def test_faceid_route_refused_by_name(self):
+        # PR #107 (Kavya watch-point 2): a persisted 'faceid'
+        # value -- an old job record, a saved setting -- refuses
+        # BY NAME at dispatch. It never silently reroutes onto
+        # PuLID under the removed route's recorded name.
+        adapter = pulid_adapter()
+        with self.assertRaisesRegex(
+                SwapError,
+                "identity_route 'faceid' was removed"):
+            adapter.generate('a woman',
+                             reference_image='ref.png',
+                             identity_route='faceid')
+
+    def test_default_route_with_reference_is_pulid(self):
+        # PR #107 (Kavya watch-point 2): an unspecified route
+        # with a reference resolves to 'pulid' EXPLICITLY --
+        # the historical FaceID default is gone with its route.
+        import sys
+        fake_torch = SimpleNamespace(
+            tensor=lambda data, dtype=None: ('tensor', data),
+            zeros_like=lambda t: ('zeros', t),
+            float32='fp32', no_grad=lambda: mock.MagicMock(
+                __enter__=lambda s: None,
+                __exit__=lambda s, *a: None))
+        adapter = pulid_adapter()
+        with mock.patch.dict(sys.modules,
+                             {'torch': fake_torch}):
+            out = adapter.generate('a woman',
+                                   reference_image='ref.png')
+        self.assertEqual(out, 'pulid-img')
+        self.assertIsNotNone(adapter.pulid_used)
+        self.assertEqual(adapter.pulid_used['method'], 'fidelity')
 
     def test_layer_count_mismatch_refuses_unarmed(self):
         import sys
@@ -993,18 +1031,18 @@ class EmbeddingProvenanceTests(unittest.TestCase):
             adapter._pulid_embedding('ref')
         self.assertIn('never falls back', str(caught.exception))
 
-    def test_cache_keys_separate_the_routes(self):
+    def test_pulid_cache_key_and_no_buffalo_path(self):
+        # PR #107: the buffalo_l embedding entry (_face_embedding)
+        # was FaceID's and is removed with its route -- the
+        # cross-route cache separation this test used to pin is
+        # now structural: only the (antelopev2, raw) entry exists.
         adapter = self._adapter()
         adapter._largest_face = lambda pack, path: _FakeFace()
-        adapter._embedding_inprocess = (
-            lambda path: [1.0] + [0.0] * 511)
         pulid = adapter._pulid_embedding('ref')
-        faceid = adapter._face_embedding('ref')
         self.assertEqual(pulid[0], 3.0)
-        self.assertEqual(faceid[0], 1.0)
+        self.assertFalse(hasattr(adapter, '_face_embedding'))
         keys = set(adapter._embedding_cache)
-        self.assertIn(('ref-key', 'antelopev2', 'raw'), keys)
-        self.assertIn(('ref-key', 'buffalo_l', 'normed'), keys)
+        self.assertEqual(keys, {('ref-key', 'antelopev2', 'raw')})
 
 
 class AlignedCropTests(unittest.TestCase):
@@ -1072,53 +1110,54 @@ class AlignedCropTests(unittest.TestCase):
         self.assertIsNotNone(image)
 
 
-class DetailerRekeyTests(unittest.TestCase):
-    def _adapter(self, faceid_build):
+class DetailerBuildTests(unittest.TestCase):
+    """The detailer redraws through the RESIDENT build (PR #107).
+
+    Historically (PR #92) a faceid build had to be re-keyed to
+    faceid=False before the redraw, because the FaceID attach
+    flipped the UNet to require image_embeds on every call.
+    FaceID is removed and no build carries an identity attach,
+    so the pass runs on the job's own build as it stands --
+    these pins assert _ensure_variant is never called by the
+    detailer path, with or without a LoRA in force."""
+
+    def _adapter(self, with_lora):
         adapter = SdxlAdapter()
         adapter.pipe = object()
         adapter._load_ctx = {}
-        adapter.pipe_variant = 'image-sdxl-realvis'
-        adapter._build_faceid = faceid_build
+        adapter.pipe_variant = 'plain'
         adapter._build_lora = (('some-lora', 0.8),) \
-            if faceid_build else None
-        adapter._job_lora = {'id': 'some-lora'} \
-            if faceid_build else None
+            if with_lora else None
+        adapter._job_lora = {'id': 'some-lora'} if with_lora \
+            else None
         calls = []
 
-        def ensure(variant, faceid=False, lora=None):
-            calls.append((variant, faceid, lora))
-            adapter._build_faceid = faceid
+        def ensure(variant, lora=None):
+            calls.append((variant, lora))
             return True
         adapter._ensure_variant = ensure
         return adapter, calls
 
-    def test_faceid_build_rekeys_before_redraw(self):
-        adapter, calls = self._adapter(faceid_build=True)
+    def _run_pass(self, adapter):
         with mock.patch.object(
                 detailer, 'detail_faces',
                 lambda image, redraw, prompt, **kw: (
                     image, {'status': 'no_face', 'faces': []})):
             _image, report = adapter.detail_faces(
                 Image.new('RGB', (64, 64)))
-        self.assertEqual(report['status'], 'no_face')
-        self.assertEqual(
-            calls, [('image-sdxl-realvis', False,
-                     {'id': 'some-lora'})])
+        return report
 
-    def test_plain_build_is_not_rebuilt(self):
-        adapter, calls = self._adapter(faceid_build=False)
-        with mock.patch.object(
-                detailer, 'detail_faces',
-                lambda image, redraw, prompt, **kw: (
-                    image, {'status': 'no_face', 'faces': []})):
-            adapter.detail_faces(Image.new('RGB', (64, 64)))
+    def test_detailer_never_rekeys_with_lora_in_force(self):
+        adapter, calls = self._adapter(with_lora=True)
+        report = self._run_pass(adapter)
+        self.assertEqual(report['status'], 'no_face')
         self.assertEqual(calls, [])
 
-    def test_rekey_without_lora_record_is_stated(self):
-        adapter, _calls = self._adapter(faceid_build=True)
-        adapter._job_lora = None
-        with self.assertRaises(SwapError):
-            adapter.detail_faces(Image.new('RGB', (64, 64)))
+    def test_detailer_never_rekeys_without_lora(self):
+        adapter, calls = self._adapter(with_lora=False)
+        report = self._run_pass(adapter)
+        self.assertEqual(report['status'], 'no_face')
+        self.assertEqual(calls, [])
 
 
 # ------------------------------------------------------------------
