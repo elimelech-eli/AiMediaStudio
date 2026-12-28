@@ -1161,6 +1161,35 @@ class Studio:
         try:queue.settle_terminal(row['id'],status,row.get('message',''),row.get('elapsed'))
         except Exception as exc:LOG.record('error','video','Direct queue settle failed; the queue poll remains the backstop for this job',row['settings'].get('workspace_id'),row['id'],str(exc))
 
+    def _polish_completed_video(self,folder,row):
+        # Automatic video polish (PR #108, studio_video_polish):
+        # the delivered file is the polished one (2x upscale +
+        # 2x fps). The polish seam never raises and never loses
+        # the original -- its stamp on the row is the visible
+        # record: 'polished', 'failed' (original kept), or
+        # 'unavailable' (tools not installed). Runs inside the
+        # finish thread, before attach_media, so the media
+        # metadata describes the file actually delivered.
+        old_phase=row.get('phase')
+        try:
+            row['phase']='Polishing video (2x upscale + interpolation)'
+            write_json(folder/'job.json',row)
+        except OSError:
+            pass
+        from studio_video_polish import polish_stamp_for,thermal_guard
+        stamp=polish_stamp_for(folder/'video.mp4',guard=thermal_guard())
+        row['polish']=stamp
+        workspace_id=row['settings'].get('workspace_id')
+        if stamp.get('status')=='polished':
+            LOG.record('info','video','Video polished: %sx%s@%sfps %s frames -> %sx%s@%sfps %s frames'%(
+                stamp['from']['width'],stamp['from']['height'],stamp['from']['fps'],stamp['from']['frames'],
+                stamp['to']['width'],stamp['to']['height'],stamp['to']['fps'],stamp['to']['frames']),
+                workspace_id,row['id'])
+        elif stamp.get('status')=='failed':
+            LOG.record('error','video','Video polish failed; original kept: '+str(stamp.get('reason')),workspace_id,row['id'])
+        if old_phase is None:row.pop('phase',None)
+        else:row['phase']=old_phase
+
     def finish_wan_video(self,folder,row,adapter,value,frame_path):
         # The Wan hop's completion path: the resident adapter
         # generates synchronously here (its pipeline is already
@@ -1221,6 +1250,7 @@ class Studio:
             adapter.write_segment(result,folder)
             if not (folder/'video.mp4').is_file():raise ValueError('Wan adapter finished without producing video.mp4')
             row.update(status='completed')
+            self._polish_completed_video(folder,row)
         except Exception as exc:
             if getattr(adapter,'abort_event',None) is not None and adapter.abort_event.is_set():
                 # The throat (PR #88): Studio.cancel() reached
@@ -1343,6 +1373,11 @@ class Studio:
             if row['status']=='completed' and row.get('settings',{}).get('audio_mode')=='silent':
                 try:silent_video_output(folder/'video.mp4')
                 except (ValueError,OSError,subprocess.TimeoutExpired) as exc:row.update(status='failed',message='Video rendered, but silent output could not be finalized: '+str(exc))
+            if row['status']=='completed':
+                # Polish the segment BEFORE any continuation join
+                # (PR #108): the join then combines polished
+                # segments, and combined.mp4 is never re-polished.
+                self._polish_completed_video(folder,row)
             if row['status']=='completed' and row.get('settings',{}).get('continue_from'):
                 try:
                     join_continuation(folder,row['settings']['continue_from'])
