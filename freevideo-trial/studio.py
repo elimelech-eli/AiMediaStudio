@@ -982,18 +982,13 @@ class Studio:
         except Exception as exc:
             row.update(status='failed',message=str(exc))
         finally:
-            # The FaceID identity path this job actually took
-            # (deluxe Plus wiring vs the plain downgrade vs an
-            # already-plain projection), named on the record by
-            # the adapter -- a job never silently changes
-            # identity paths, and a failed job's record still
-            # says which path it was on when it failed.
-            projection=getattr(adapter,'faceid_projection',None)
-            if projection:row['faceid_projection']=projection
+            # (The faceid_projection stamp that stood here was
+            # removed with the FaceID route, PR #107: new job
+            # records carry no such field. Historical records
+            # keep theirs -- records are history.)
             # The trained LoRA this job actually generated under
             # (catalog id + scale in force on the resident build),
-            # named on the record by the adapter -- the same
-            # precedent as faceid_projection above. A LoRA-less
+            # named on the record by the adapter. A LoRA-less
             # job stamps nothing, exactly as before PR #77.
             lora_used=getattr(adapter,'lora_used',None)
             if lora_used:row['lora']=lora_used

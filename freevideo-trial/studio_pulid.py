@@ -151,7 +151,9 @@ class PulidError(RuntimeError):
     """A stated PuLID failure: bad parameters, missing weights, a
     weights file whose shapes do not fit the reference mechanism.
     The adapter surfaces it as a SwapError; a PuLID job never
-    silently degrades to FaceID or to an identity-less run."""
+    silently degrades to an identity-less run. (It once also
+    promised never to degrade to FaceID; that route was removed
+    in PR #107 and there is nothing left to degrade to.)"""
 
 
 # ------------------------------------------------------------------

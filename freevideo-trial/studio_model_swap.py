@@ -120,29 +120,8 @@ def build_prompt(prompt, style='natural', prefix=None):
 # The FaceID Plus v2 component's two files (catalog-pinned names in
 # h94/IP-Adapter-FaceID): the adapter weights and the companion LoRA
 # that ships WITH the component (diffusers loads Plus v2 with it).
-FACEID_WEIGHT = 'ip-adapter-faceid-plusv2_sdxl.bin'
-FACEID_LORA = 'ip-adapter-faceid-plusv2_sdxl_lora.safetensors'
 
 
-def ip_adapter_target(path):
-    """Resolve an installed IP-Adapter FaceID component path to
-    (folder, weight_name, companion_lora_name_or_None).
-
-    The component's installed record path is its primary weights
-    file; the companion LoRA is its sibling in the same install
-    folder. A folder path (multi-file install rooted at the folder)
-    resolves the same way. Pure path logic -- unit-testable with no
-    torch/diffusers present.
-    """
-    from pathlib import Path
-    p = Path(path)
-    if p.is_dir():
-        lora = p / FACEID_LORA
-        return str(p), FACEID_WEIGHT, (FACEID_LORA if lora.is_file()
-                                       else None)
-    lora = p.parent / FACEID_LORA
-    return str(p.parent), p.name, (FACEID_LORA if lora.is_file()
-                                   else None)
 
 
 # ------------------------------------------------------------------
@@ -212,8 +191,6 @@ def auditor_venv_python(root):
 # section): when the optional CLIP encoder component is
 # installed, the Plus projection is kept and wired instead.
 
-FACEID_PROJECTION_PLAIN = (
-    'plain (plus-v2 clip half unavailable in diffusers 0.40)')
 
 # ------------------------------------------------------------------
 # FaceID Plus v2 DELUXE wiring (PR: deluxe FaceID build)
@@ -238,7 +215,6 @@ FACEID_PROJECTION_PLAIN = (
 # installed, a deluxe failure is a stated SwapError BEFORE
 # generation, never a quiet mid-job fall back to plain.
 
-FACEID_PROJECTION_PLUS = 'plus (deluxe clip wired)'
 
 # ------------------------------------------------------------------
 # Reference-less builds carry NO FaceID (PR #70)
@@ -269,7 +245,6 @@ FACEID_PROJECTION_PLUS = 'plus (deluxe clip wired)'
 # build when the component IS installed (FaceID exists, this job
 # does not use it), vs the PLAIN/PLUS values on faceid builds.
 
-FACEID_PROJECTION_NONE = 'none (no reference)'
 
 # ------------------------------------------------------------------
 # PuLID identity (PR #91): the second SDXL identity route, added
@@ -353,7 +328,6 @@ PULID_EVA_COMPONENT = 'pulid-eva-clip'
 # under a job that did not ask for them.
 
 TRAINED_LORA_ADAPTER = 'trained_lora'
-FACEID_LORA_ADAPTER = 'faceid'
 
 # The kohya key dialect's prefixes, exactly the set diffusers
 # 0.40's SDXL lora_state_dict detection accepts (loaders/
@@ -441,211 +415,21 @@ def assert_kohya_lora_dialect(path):
             'foreign key: %r' % (path, foreign[0]))
     return keys
 
-FACEID_CLIP_COMPONENT = 'faceid-clip-encoder'
 # The Plus resampler's expected CLIP token width: proj_in of the
 # installed Plus v2 checkpoint is (2048, 1280) -- the ViT-H/14
 # penultimate hidden size. The wiring refuses any encoder whose
 # tokens do not match the resident projection's proj_in.
-FACEID_CLIP_HIDDEN = 1280
 
 
-def clip_encoder_folder(path):
-    """Resolve an installed FaceID CLIP encoder component path to
-    the folder CLIPVisionModelWithProjection.from_pretrained
-    consumes (the one holding config.json). The installed record
-    path is the primary weights file (models/image_encoder/
-    model.safetensors under the install root), whose parent IS
-    the encoder folder; a folder record resolves to itself, or
-    to its models/image_encoder subfolder when the record roots
-    at the component install folder. None when no config.json is
-    found at any candidate -- a stated failure at wiring time,
-    never a guessed path. Pure path logic, unit-testable."""
-    p = Path(path)
-    candidates = []
-    if p.is_dir():
-        candidates += [p, p / 'models' / 'image_encoder']
-    else:
-        candidates += [p.parent, p.parent.parent]
-    for folder in candidates:
-        if (folder / 'config.json').is_file():
-            return folder
-    return None
 
 
-def faceid_clip_embeds(tokens, torch, dtype=None, device=None):
-    """Build the 4D clip_embeds the Plus projection's forward
-    consumes from ONE reference's penultimate CLIP hidden states.
-
-    tokens is (1, seq, hidden) -- batch 1, the encoder's
-    hidden_states[-2] for the reference image. The result is
-    (2, 1, seq, hidden): dim 0 is the CFG row pair the ID entry
-    already established (row 0 unconditional, row 1 conditional),
-    dim 1 is num_images=1. Row 0 is ZEROS -- the same convention
-    as the ID entry's negative half (encode_image's uncond
-    treatment) -- and row 1 is the reference's real tokens; the
-    resampler blocks attend to these as their cross-attention
-    context (embeddings.py in the pinned diffusers). Cast to the
-    projection's dtype/device by the caller via dtype/device.
-    """
-    if tokens.dim() == 2:
-        tokens = tokens.unsqueeze(0)
-    if tokens.dim() != 3 or tokens.shape[0] != 1:
-        raise SwapError(
-            'FaceID CLIP tokens must be one reference\'s hidden '
-            'states (1, seq, hidden), got shape %s'
-            % (tuple(tokens.shape),))
-    tokens = tokens.unsqueeze(1)
-    cast = {}
-    if dtype is not None:
-        cast['dtype'] = dtype
-    if device is not None:
-        cast['device'] = device
-    if cast:
-        tokens = tokens.to(**cast)
-    return torch.cat([torch.zeros_like(tokens), tokens], dim=0)
 
 
-def _align_clip_embeds_hook(module, args):
-    """Forward pre-hook (the torch hook contract: (module,
-    args), return None to leave the call's args untouched) that
-    aligns a Plus layer's clip_embeds to the incoming ID embeds
-    at CALL time -- device AND dtype.
-
-    Why this exists (PR #69; live defect, job ea7a04dc):
-    _wire_deluxe_projection assigns clip_embeds as a PLAIN
-    tensor attribute, cast to wherever the layer's parameters
-    sit at wiring time. The SDXL pipeline runs under model CPU
-    offload, and accelerate's offload hooks move a module's
-    parameters and buffers to the execution device as the
-    module runs -- a plain attribute is not module state they
-    track, so it never rides along: at the first UNet call
-    proj_in's weight was on cuda:0 while clip_embeds still sat
-    on CPU, and proj_in's addmm died on the device mismatch
-    ('mat1 is on cpu, different from other tensors on cuda:0').
-    Cast-at-wiring cannot fix that: at wiring time the layer
-    legitimately lives on CPU.
-
-    The pre-hook survives this by construction: it fires
-    inside the module's own __call__, before forward, and keys
-    off the incoming id_embeds argument -- a tensor the
-    pipeline has already placed on the execution device/dtype
-    -- so clip_embeds is aligned to exactly where forward is
-    about to execute, regardless of ordering relative to
-    accelerate's own pre-hooks (everyone moves toward the
-    argument's device). The register_buffer alternative was
-    rejected: clip_embeds is per-reference JOB data assigned
-    by hand (the HF #8595 pattern), not model state -- as a
-    buffer it would enter the module's state_dict surface and
-    be treated as weights by .to()/offload bookkeeping, and
-    the class already carries clip_embeds as a plain attribute
-    initialized to None, so register_buffer raises until that
-    attribute is deleted: a fight with the class's own
-    contract for no benefit over the hook.
-
-    An alignment failure raises SwapError inside the hook: the
-    job fails named, never a silent CPU/GPU mix fed into the
-    projection math.
-    """
-    embeds = getattr(module, 'clip_embeds', None)
-    if embeds is None or not args:
-        return None
-    target = args[0]
-    device = getattr(target, 'device', None)
-    dtype = getattr(target, 'dtype', None)
-    if device is None and dtype is None:
-        return None
-    want_device = device if device is not None \
-        else getattr(embeds, 'device', None)
-    want_dtype = dtype if dtype is not None \
-        else getattr(embeds, 'dtype', None)
-    if getattr(embeds, 'device', None) == want_device \
-            and getattr(embeds, 'dtype', None) == want_dtype:
-        return None
-    try:
-        module.clip_embeds = embeds.to(device=want_device,
-                                       dtype=want_dtype)
-    except Exception as exc:
-        raise SwapError(
-            'deluxe FaceID clip_embeds could not be aligned '
-            'to the generation device/dtype (%s / %s): %s'
-            % (want_device, want_dtype, exc))
-    return None
-
-_FACEID_ID_PATH_KEYS = ('proj.0.weight', 'proj.0.bias',
-                        'proj.2.weight', 'proj.2.bias',
-                        'norm.weight', 'norm.bias')
 
 
-def faceid_plain_projection_spec(image_proj_sd):
-    """Derive (constructor_kwargs, renamed_state_dict) for the plain
-    IPAdapterFaceIDImageProjection from a FaceID image_proj state
-    dict, using diffusers 0.40's own plain-branch formulas
-    (loaders/unet.py): dims read off proj.0 / proj.2 / norm shapes,
-    renames proj.0 -> ff.net.0.proj and proj.2 -> ff.net.2.
-
-    Only the ID-path keys are carried over; the perceiver_resampler
-    keys belong to the surrendered CLIP half and are excluded BY
-    DESIGN (the downgrade, logged at swap time). A dict missing any
-    ID-path key, or with shapes the formulas cannot divide, is a
-    stated SwapError -- never a partial swap. Pure shape/dict logic
-    over tensor-likes with .shape -- unit-testable with no torch.
-    """
-    missing = [k for k in _FACEID_ID_PATH_KEYS
-               if k not in image_proj_sd]
-    if missing:
-        raise SwapError(
-            'FaceID weights are missing the plain ID-path tensors '
-            '%s; refusing a partial projection swap'
-            % ', '.join(missing))
-    try:
-        in_dim = image_proj_sd['proj.0.weight'].shape[1]
-        out_dim = image_proj_sd['proj.0.weight'].shape[0]
-        cross_dim = image_proj_sd['norm.weight'].shape[0]
-        proj2_rows = image_proj_sd['proj.2.weight'].shape[0]
-    except (AttributeError, IndexError, TypeError) as exc:
-        raise SwapError(
-            'FaceID ID-path tensors have unreadable shapes: %s'
-            % exc)
-    if (not in_dim or not cross_dim or out_dim % in_dim
-            or proj2_rows % cross_dim):
-        raise SwapError(
-            'FaceID ID-path tensor shapes do not fit the plain '
-            'projection formulas (proj.0 %sx%s, norm %s, proj.2 '
-            'rows %s); refusing the swap'
-            % (out_dim, in_dim, cross_dim, proj2_rows))
-    ctor = dict(cross_attention_dim=cross_dim,
-                image_embed_dim=in_dim,
-                mult=out_dim // in_dim,
-                num_tokens=proj2_rows // cross_dim)
-    renamed = {}
-    for key in _FACEID_ID_PATH_KEYS:
-        name = (key.replace('proj.0', 'ff.net.0.proj')
-                   .replace('proj.2', 'ff.net.2'))
-        renamed[name] = image_proj_sd[key]
-    return ctor, renamed
 
 
-def faceid_embeds_entry(pos, torch, dtype=None):
-    """Build ONE ip_adapter_image_embeds entry from a buffalo_l
-    normed_embedding (512 floats).
 
-    Entry shape (2, 1, 512): row 0 is the UNCONDITIONAL half, row 1
-    the conditional -- the pipeline's CFG chunk(2) order in
-    diffusers 0.40. The negative half is zeros, mirroring
-    encode_image's own convention for the uncond embeds when a
-    negative adapter image is absent. pos is built fp32 (the
-    normed_embedding's native precision) and cast to the pipeline
-    dtype when one is given.
-    """
-    values = [float(v) for v in pos]
-    if len(values) != 512:
-        raise SwapError(
-            'FaceID embedding must be 512 floats (buffalo_l '
-            'normed_embedding), got %d' % len(values))
-    pos_t = torch.tensor([[values]], dtype=torch.float32)
-    if dtype is not None:
-        pos_t = pos_t.to(dtype)
-    return torch.cat([torch.zeros_like(pos_t), pos_t], dim=0)
 
 
 class ManagedAdapter:
@@ -673,15 +457,15 @@ class SdxlAdapter:
     Loads a single-file or diffusers-folder SDXL checkpoint with
     model CPU offload and text encoders pinned to CPU first, the
     combination that fits SDXL fp16 on an 8GB card. Identity is
-    reference-driven: IP-Adapter FaceID weights load when the job
-    supplies a reference image (phase-1 identity; Qwen LoRAs do not
-    transfer to SDXL and are never consulted here). Pose comes from
+    reference-driven through PuLID (PR #91), armed per call when
+    the job supplies a reference image (Qwen LoRAs do not transfer
+    to SDXL and are never consulted here). The older FaceID route
+    was removed in PR #107 (Eli's order). Pose comes from
     the OpenPose ControlNet when a pose image is supplied. Trained
     LoRAs are supported (PR #77): a job may carry a training-catalog
     LoRA the queue resolved + SHA-verified at dispatch, loaded
-    under a named adapter at the job's scale and stacked with the
-    FaceID companion LoRA when both ride -- see the PR #77 section
-    above and _load_trained_loras.
+    under a named adapter at the job's scale -- see the PR #77
+    section above and _load_trained_loras.
 
     All heavy imports are lazy, inside load(): this module imports
     clean on machines (and CI) with no torch/diffusers installed, and
@@ -704,69 +488,38 @@ class SdxlAdapter:
         # everything a rebuild needs in _load_ctx; generate() builds
         # the variant the job's shape demands, on demand.
         self.pipe_variant = None      # 'plain' | 'controlnet' | None
-        # The build key's second dimension (PR #70): whether the
-        # resident build has FaceID attached. A build is
-        # (pipe_variant, _build_faceid); generate() re-keys both
-        # dimensions per job shape.
-        self._build_faceid = False
-        # The build key's third dimension (PR #77): the trained
-        # LoRA in force on the resident build, as (catalog id,
-        # scale), or None. Plus lora_used: the same pair as a
-        # record dict, stamped by generate() per job and copied
-        # onto the job row by studio.finish_sdxl_image (the
-        # faceid_projection precedent -- what was loaded is on
-        # the record, not assumed). None on a LoRA-less job.
-        # The two-LoRA stack keeps the same discipline in the
-        # plural: _build_lora is a tuple of (id, scale) pairs
-        # (one pair for a singular job, so the key shape is
-        # uniform), and loras_used is the stack's record list.
+        # The build key (PR #77; FaceID dimension removed PR
+        # #107): (variant, trained LoRA). _build_lora is the
+        # LoRA in force on the resident build as a tuple of
+        # (id, scale) pairs (one pair for a singular job, so
+        # the key shape is uniform), or None. Plus lora_used /
+        # loras_used: the same as record dicts, stamped by
+        # generate() per job and copied onto the job row by
+        # studio.finish_sdxl_image (what was loaded is on the
+        # record, not assumed). None on a LoRA-less job.
         self._build_lora = None
         self.lora_used = None
         self.loras_used = None
         self._load_ctx = None
         self._controlnet_installed = False
         self.variant_switches = []    # stated record of every switch
-        self._face_app = None
-        # Per-pack InsightFace apps (PR #92): FaceID's buffalo_l
-        # and PuLID's antelopev2 are separate FaceAnalysis
-        # instances, cached apart -- one pack's app must never
-        # serve the other route. _face_app above stays as the
-        # historical attribute (the buffalo_l app, when built).
+        # Per-pack InsightFace apps (PR #92): PuLID's
+        # antelopev2 FaceAnalysis instance lives here (the
+        # buffalo_l app FaceID used was removed with its
+        # route, PR #107).
         self._face_apps = {}
-        # Embedding cache keys carry (reference, pack, kind)
-        # since PR #92: a PuLID job (antelopev2, raw) and a
-        # FaceID job (buffalo_l, normed) sharing one reference
-        # must never read each other's vector.
+        # Embedding cache keys carry (reference, pack, kind):
+        # the PuLID entry is (antelopev2, raw).
         self._embedding_cache = {}
         # The full LoRA dict of the most recent generate() (PR
-        # #92): the detailer re-keys to a faceid=False build of
-        # the SAME job LoRA, and the triple (path/SHA) lives
-        # only in the job's dict, not in the build key.
+        # #92): the triple (path/SHA) lives only in the job's
+        # dict, not in the build key.
         self._job_lora = None
         self._job_loras = None
         # Which alignment path produced the latest PuLID EVA
         # crop ('norm_crop2' | 'bbox_fallback'; PR #92) --
         # stamped onto the job record via pulid_used.
         self._pulid_alignment = None
-        # FaceID projection state, readable off the adapter (the
-        # job record's window onto the swap): None until a build
-        # decides, FACEID_PROJECTION_NONE on a reference-less
-        # build when the component is installed (PR #70: FaceID
-        # exists, this job does not use it), 'plain' when the
-        # loaded projection already is the plain class,
-        # FACEID_PROJECTION_PLAIN when a Plus v2 projection was
-        # downgraded by _swap_plus_projection,
-        # FACEID_PROJECTION_PLUS when the deluxe wiring ran for a
-        # reference job (stamped by _wire_deluxe_projection).
-        self.faceid_projection = None
-        self._faceid_sd_cache = {}
-        # Deluxe FaceID state: _deluxe_available is set per build
-        # by _apply_faceid_projection (Plus layers present AND
-        # the optional CLIP encoder component installed); the
-        # per-reference CLIP tokens are cached like the ID
-        # embeddings -- a battery on one anchor encodes once.
-        self._deluxe_available = False
-        self._clip_tokens_cache = {}
         # PuLID state (PR #91): the loaded weights module and the
         # EVA tower are built lazily on first PuLID job and held
         # CPU-side until unload; per-reference EVA features are
@@ -811,12 +564,6 @@ class SdxlAdapter:
         cn_path = components.get('controlnet-openpose')
         if not (cn_path and Path(cn_path).exists()):
             cn_path = None
-        ip_path = components.get('ip-adapter-faceid')
-        if not (ip_path and Path(ip_path).exists()):
-            ip_path = None
-        clip_path = components.get(FACEID_CLIP_COMPONENT)
-        if not (clip_path and Path(clip_path).exists()):
-            clip_path = None
         pulid_path = components.get(PULID_COMPONENT)
         if not (pulid_path and Path(pulid_path).exists()):
             pulid_path = None
@@ -826,18 +573,16 @@ class SdxlAdapter:
         self._load_ctx = {'checkpoint': checkpoint,
                           'loader': entry.get('loader') or {},
                           'controlnet_path': cn_path,
-                          'ip_path': ip_path,
-                          'clip_path': clip_path,
                           'pulid_path': pulid_path,
                           'eva_path': eva_path}
         self._controlnet_installed = cn_path is not None
         # Initial build preserves the historical load behavior
-        # (the ControlNet variant when the component is installed,
-        # FaceID attached when installed); generate() re-keys the
-        # build per job shape from here.
+        # (the ControlNet variant when the component is
+        # installed); generate() re-keys the build per job
+        # shape from here.
         initial = 'controlnet' if cn_path else 'plain'
         try:
-            self.pipe = self._build_pipe(initial, faceid=True)
+            self.pipe = self._build_pipe(initial)
         except SwapError:
             self.pipe = None
             self._load_ctx = None
@@ -851,27 +596,18 @@ class SdxlAdapter:
         self.clip_skip = (entry.get('loader') or {}).get('clip_skip')
         self.loaded = model_id
 
-    def _build_pipe(self, variant, faceid=True, lora=None):
-        """Construct ONE pipeline build -- (variant, faceid,
-        lora) -- from the stored load context. The FaceID weights
-        (and companion LoRA) attach only on a faceid build: the
-        attach sequence is per-build, so a build switch
-        re-attaches to the new pipe, and a reference-less build
-        never calls load_ip_adapter at all (its UNet config
-        never flips to ip_image_proj, so no call on it can
-        require image_embeds -- PR #70). A trained LoRA (PR #77)
-        attaches per build the same way, after the FaceID
-        attach, through _load_trained_loras. Sets ip_loaded /
-        controlnet_loaded / _build_faceid / _build_lora for the
-        pipe actually built. lora is None, one queue-resolved
-        spec dict {id, path, sha256, scale}, or the stack's
-        list of one or two such specs in composition order."""
-        # A (re)build discards the previous pipe's layers, so
-        # the previous wiring's alignment hooks (PR #69) die
-        # with it -- cleared here, at the one funnel every
-        # build passes through; generate() re-wires (and
-        # re-registers) per reference job before any call.
-        self._clear_deluxe_hooks()
+    def _build_pipe(self, variant, lora=None):
+        """Construct ONE pipeline build -- (variant, lora) --
+        from the stored load context. No identity adapter
+        attaches at build time: FaceID was removed (PR #107,
+        Eli's order) and PuLID is call state (PR #91), so a
+        build's UNet config never flips and no call on it can
+        require image_embeds. A trained LoRA (PR #77) attaches
+        per build through _load_trained_loras. Sets
+        controlnet_loaded / _build_lora for the pipe actually
+        built. lora is None, one queue-resolved spec dict
+        {id, path, sha256, scale}, or the stack's list of such
+        specs in composition order."""
         specs = [lora] if isinstance(lora, dict) else list(lora or [])
         ctx = self._load_ctx or {}
         checkpoint = ctx.get('checkpoint')
@@ -910,66 +646,14 @@ class SdxlAdapter:
         pipe.enable_model_cpu_offload()
         self.controlnet_loaded = controlnet is not None
         self.ip_loaded = False
-        self.faceid_projection = None
-        self._deluxe_available = False
         self._build_lora = None
-        ip_path = ctx.get('ip_path')
-        self._build_faceid = bool(faceid and ip_path)
-        if ip_path and not faceid:
-            # The component is installed but THIS build omits it
-            # (a reference-less job): name that on the record --
-            # FaceID exists, this job does not use it.
-            self.faceid_projection = FACEID_PROJECTION_NONE
-            LOG.info(
-                'SDXL FaceID not attached for this build: the '
-                'job supplies no reference image, so the UNet '
-                'keeps its plain text-to-image config '
-                '(faceid_projection=%s)', FACEID_PROJECTION_NONE)
-        companion_named = False
-        if self._build_faceid:
-            folder, weight_name, lora_name = ip_adapter_target(ip_path)
-            # FaceID consumes InsightFace embeddings, NOT a CLIP
-            # image encoder -- and diffusers 0.40's
-            # IPAdapterMixin.load_ip_adapter defaults
-            # image_encoder_folder='image_encoder', which makes it
-            # CLIPVisionModelWithProjection.from_pretrained() the
-            # component folder and die seeking model.safetensors
-            # in it (the folder holds only the FaceID .bin + its
-            # LoRA). image_encoder_folder=None is the API's own
-            # FaceID exemption (loaders/ip_adapter.py in the
-            # pinned diffusers: the None branch exists for exactly
-            # this; its feature-extractor fallback even comments
-            # that FaceID adapters don't need the image encoder).
-            pipe.load_ip_adapter(
-                folder, subfolder='', weight_name=weight_name,
-                image_encoder_folder=None)
-            if lora_name:
-                # The companion LoRA ships with the FaceID
-                # component itself; Plus v2 loads with it. It
-                # loads UNNAMED -- the historical surface -- unless
-                # this build also carries a trained LoRA: stacking
-                # two LoRAs at independent weights is the one
-                # place named-adapter discipline is required, so
-                # only there is the companion named 'faceid' and
-                # the active set stated via set_adapters (PR #77).
-                if specs:
-                    pipe.load_lora_weights(
-                        folder, weight_name=lora_name,
-                        adapter_name=FACEID_LORA_ADAPTER)
-                    companion_named = True
-                else:
-                    pipe.load_lora_weights(folder,
-                                           weight_name=lora_name)
-            self.ip_loaded = True
-            self._apply_faceid_projection(pipe, ip_path)
         if specs:
-            self._load_trained_loras(pipe, specs,
-                                     companion_named=companion_named)
+            self._load_trained_loras(pipe, specs)
         return pipe
 
-    def _load_trained_loras(self, pipe, loras, companion_named=False):
+    def _load_trained_loras(self, pipe, loras):
         """Attach the job's trained LoRAs to a fresh build
-        (PR #77; the two-LoRA stack extends it).
+        (PR #77; the stack generalizes it, PR #103).
 
         loras is the list of queue-resolved specs {id, path,
         sha256, scale} in composition order -- one entry for a
@@ -983,22 +667,19 @@ class SdxlAdapter:
         load_lora_weights path under its own adapter name --
         TRAINED_LORA_ADAPTER for the first (the historical
         name a singular job's build carries), '<name>_2' for
-        the second -- and the active adapter set + weights are
-        then stated explicitly via ONE set_adapters call whose
-        parallel lists are built in the same loop, so a name
-        and its weight can never drift out of alignment:
-        [trained] at the job's scale alone, [faceid, trained]
-        at [1.0, scale] when the FaceID companion was named for
-        the stack (the bake-off's third arm: trained LoRA +
-        FaceID at ip_adapter_scale, the two dials independent),
-        or [faceid?, trained, trained_2] for a stack. Any
+        the second, and so on -- and the active adapter set +
+        weights are then stated explicitly via ONE
+        set_adapters call whose parallel lists are built in
+        the same loop, so a name and its weight can never
+        drift out of alignment: [trained] at the job's scale
+        alone, or [trained, trained_2, ...] for a stack. (The
+        FaceID companion that once rode first in this list
+        was removed with its route, PR #107; what remains
+        keeps the #103 order/alignment shape exactly.) Any
         failure is a stated SwapError BEFORE generation --
         never a partial or silent load."""
         names = []
         weights = []
-        if companion_named:
-            names.append(FACEID_LORA_ADAPTER)
-            weights.append(1.0)
         for index, lora in enumerate(loras):
             adapter_name = TRAINED_LORA_ADAPTER if index == 0 \
                 else '%s_%d' % (TRAINED_LORA_ADAPTER, index + 1)
@@ -1031,140 +712,8 @@ class SdxlAdapter:
             'SDXL trained LoRA set active: adapters %s at '
             'weights %s', names, weights)
 
-    def _faceid_image_proj_state_dict(self, folder, weight_name):
-        """The installed FaceID .bin's image_proj state dict,
-        cached per file identity (path + size + mtime). The .bin
-        is a torch checkpoint {'image_proj': ..., 'ip_adapter':
-        ...}; loading it whole is the only way in. Any failure is
-        a stated SwapError -- the swap never guesses at weights."""
-        path = Path(folder) / weight_name
-        try:
-            stat = path.stat()
-            key = (str(path), stat.st_size, stat.st_mtime_ns)
-        except OSError as exc:
-            raise SwapError(
-                'FaceID weights unreadable for the projection '
-                'check: %s' % exc)
-        if key in self._faceid_sd_cache:
-            return self._faceid_sd_cache[key]
-        try:
-            import torch
-            try:
-                raw = torch.load(str(path), map_location='cpu',
-                                 weights_only=True)
-            except TypeError:
-                raw = torch.load(str(path), map_location='cpu')
-        except Exception as exc:
-            raise SwapError(
-                'FaceID weights failed to load for the projection '
-                'check: %s' % exc)
-        sd = raw.get('image_proj') if isinstance(raw, dict) else None
-        if not isinstance(sd, dict):
-            raise SwapError(
-                'FaceID weights carry no image_proj state dict; '
-                'cannot verify the projection branch')
-        self._faceid_sd_cache[key] = sd
-        return sd
 
-    def _apply_faceid_projection(self, pipe, ip_path):
-        """Decide, per pipe build, which FaceID identity path is
-        in force -- and record it. Plus layers present AND the
-        deluxe CLIP encoder component installed: the Plus
-        projection is KEPT and _deluxe_available is set; the
-        clip_embeds wiring itself happens per reference job in
-        generate() (the tokens are the reference's, not the
-        pipe's), and faceid_projection is stamped
-        FACEID_PROJECTION_PLUS only when that wiring actually
-        runs. Plus layers without the encoder: the PR #67 plain
-        downgrade, exactly as before. No Plus layers: the plain
-        recording _swap_plus_projection already makes."""
-        self._deluxe_available = False
-        unet = getattr(pipe, 'unet', None)
-        hid = getattr(unet, 'encoder_hid_proj', None)
-        layers = getattr(hid, 'image_projection_layers', None)
-        clip_path = (self._load_ctx or {}).get('clip_path')
-        if layers is not None and clip_path and any(
-                type(layer).__name__
-                == 'IPAdapterFaceIDPlusImageProjection'
-                for layer in layers):
-            self._deluxe_available = True
-            self.faceid_projection = None
-            LOG.info(
-                'SDXL FaceID projection: Plus kept -- the deluxe '
-                'CLIP ViT-H encoder is installed (%s); clip_embeds '
-                'will be wired per reference job and recorded as '
-                '%s', clip_path, FACEID_PROJECTION_PLUS)
-            return
-        self._swap_plus_projection(pipe, ip_path)
 
-    def _swap_plus_projection(self, pipe, ip_path):
-        """Downgrade a Plus v2 FaceID projection to the plain one,
-        in place, right after load_ip_adapter attached it.
-
-        diffusers 0.40's IPAdapterFaceIDPlusImageProjection.forward
-        dereferences a clip_embeds attribute nothing in the wheel
-        ever assigns, so a Plus layer can only crash the first UNet
-        call. The same .bin carries the plain ID-path weights; this
-        rebuilds the layer as IPAdapterFaceIDImageProjection from
-        them (the loader's own plain-branch formulas, strict load)
-        and records the downgrade on self.faceid_projection + the
-        log. The UNet IP processors and the companion LoRA are
-        untouched. Already-plain projections are a no-op. Any
-        detection/construction failure is a stated SwapError
-        BEFORE any generation -- never a partial swap."""
-        # The Plus layers this swap replaces are exactly the
-        # layers deluxe wiring arms with alignment hooks
-        # (PR #69); a swap retires any such hooks with them.
-        self._clear_deluxe_hooks()
-        self.faceid_projection = None
-        unet = getattr(pipe, 'unet', None)
-        hid = getattr(unet, 'encoder_hid_proj', None)
-        layers = getattr(hid, 'image_projection_layers', None)
-        if layers is None:
-            return
-        plus = [i for i, layer in enumerate(layers)
-                if type(layer).__name__
-                == 'IPAdapterFaceIDPlusImageProjection']
-        if not plus:
-            if any(type(layer).__name__
-                   == 'IPAdapterFaceIDImageProjection'
-                   for layer in layers):
-                self.faceid_projection = 'plain'
-            return
-        folder, weight_name, _lora = ip_adapter_target(ip_path)
-        sd = self._faceid_image_proj_state_dict(folder, weight_name)
-        ctor, renamed = faceid_plain_projection_spec(sd)
-        try:
-            from diffusers.models.embeddings import (
-                IPAdapterFaceIDImageProjection)
-        except Exception as exc:
-            raise SwapError(
-                'plain FaceID projection class unavailable in the '
-                'installed diffusers: %s' % exc)
-        for i in plus:
-            old = layers[i]
-            plain = IPAdapterFaceIDImageProjection(**ctor)
-            try:
-                plain.load_state_dict(renamed, strict=True)
-            except Exception as exc:
-                raise SwapError(
-                    'FaceID plain-projection swap refused: the '
-                    'installed ID-path weights do not strict-load '
-                    'into the plain projection (%s)' % exc)
-            try:
-                param = next(old.parameters())
-                plain.to(device=param.device, dtype=param.dtype)
-            except Exception:
-                pass
-            layers[i] = plain
-        self.faceid_projection = FACEID_PROJECTION_PLAIN
-        LOG.warning(
-            'SDXL FaceID projection downgraded: %s -- the Plus v2 '
-            'CLIP resampler half cannot run in diffusers 0.40 '
-            '(its forward dereferences a clip_embeds attribute '
-            'nothing assigns); the ArcFace ID path and the '
-            'companion LoRA are fully in force',
-            FACEID_PROJECTION_PLAIN)
 
     # --------------------------------------------------------------
     # Deluxe FaceID: the CLIP ViT-H encode + Plus wiring.
@@ -1180,247 +729,48 @@ class SdxlAdapter:
     # plus a CPU forward at 224px -- seconds-to-a-minute of CPU,
     # zero VRAM, against a generation measured in minutes.
 
-    def _clip_tokens(self, reference):
-        """The reference image's penultimate CLIP ViT-H hidden
-        states, (1, seq, hidden) fp32 on CPU, cached per
-        reference. Any failure -- component path unresolvable,
-        stack missing, encode error, unexpected output shape --
-        is a stated SwapError: with the deluxe path chosen, a
-        failed encode fails the job, it never degrades the job
-        to the plain path mid-flight."""
-        key, image_path, is_temp = self._reference_file(reference)
-        try:
-            if key in self._clip_tokens_cache:
-                return self._clip_tokens_cache[key]
-            clip_path = (self._load_ctx or {}).get('clip_path')
-            if not clip_path:
-                raise SwapError(
-                    'deluxe FaceID wiring requested but the CLIP '
-                    'ViT-H encoder component is not installed for '
-                    'this checkpoint (install '
-                    'image-sdxl-faceid-clip-vith in Settings → '
-                    'Models)')
-            folder = clip_encoder_folder(clip_path)
-            if folder is None:
-                raise SwapError(
-                    'deluxe FaceID encoder folder cannot be '
-                    'resolved from the installed component path '
-                    '%s (no config.json at the encoder folder)'
-                    % clip_path)
-            try:
-                import torch
-                from transformers import (
-                    CLIPImageProcessor, CLIPVisionModelWithProjection)
-            except Exception as exc:
-                raise SwapError(
-                    'deluxe FaceID encoder stack unavailable '
-                    '(transformers): %s' % exc)
-            try:
-                # fp32 on CPU deliberately: the encode is
-                # short-lived and precision is worth more than
-                # the seconds fp16 would save.
-                model = CLIPVisionModelWithProjection.from_pretrained(
-                    str(folder), torch_dtype=torch.float32)
-                model.eval()
-                # The pinned folder ships no
-                # preprocessor_config.json; the processor is the
-                # pinned config's image_size + the standard CLIP
-                # normalization constants -- the exact values the
-                # upstream ViT-H preprocessor carries.
-                size = int(model.config.image_size)
-                processor = CLIPImageProcessor(
-                    size={'shortest_edge': size},
-                    crop_size={'height': size, 'width': size},
-                    image_mean=[0.48145466, 0.4578275, 0.40821073],
-                    image_std=[0.26862954, 0.26130258, 0.27577711],
-                    do_resize=True, do_center_crop=True,
-                    do_normalize=True, do_convert_rgb=True)
-                from PIL import Image
-                with Image.open(image_path) as opened:
-                    image = opened.convert('RGB')
-                inputs = processor(images=image, return_tensors='pt')
-                with torch.no_grad():
-                    outputs = model(**inputs,
-                                    output_hidden_states=True)
-                tokens = outputs.hidden_states[-2].detach().to(
-                    'cpu', torch.float32)
-            except SwapError:
-                raise
-            except Exception as exc:
-                raise SwapError(
-                    'deluxe FaceID CLIP encode failed: %s' % exc)
-            if tokens.dim() != 3 or tokens.shape[0] != 1:
-                raise SwapError(
-                    'deluxe FaceID CLIP encode produced an '
-                    'unexpected hidden-state shape %s (expected '
-                    '(1, seq, %d))'
-                    % (tuple(tokens.shape), FACEID_CLIP_HIDDEN))
-            self._clip_tokens_cache[key] = tokens
-            return tokens
-        finally:
-            if is_temp:
-                try:
-                    image_path.unlink()
-                except OSError:
-                    pass
 
-    def _clear_deluxe_hooks(self):
-        """Remove every clip_embeds alignment hook this adapter
-        registered (see _align_clip_embeds_hook). Called at
-        every wiring boundary -- re-wire, plain swap, pipe
-        (re)build, unload -- so a hook never outlives the
-        wiring that created it and hooks never stack across
-        rebuilds. Removal is defensive: a handle whose module
-        is already gone must not turn teardown into a failure.
-        """
-        handles, self._deluxe_hooks = self._deluxe_hooks, []
-        for handle in handles:
-            try:
-                handle.remove()
-            except Exception:
-                pass
 
-    def _wire_deluxe_projection(self, pipe, reference):
-        """Assign the reference's CLIP tokens to every Plus
-        layer on the resident pipe and switch its shortcut on --
-        the two steps diffusers 0.40 never performs (community
-        usage, HF discussion #8595, does them by hand). Runs per
-        reference job, BEFORE the pipeline call; the tokens are
-        cast to each layer's own dtype/device at assignment time.
-        A pipe with no Plus layer to wire, or tokens whose hidden
-        size disagrees with the layer's proj_in, is a stated
-        SwapError -- the generation never starts on a half-wired
-        projection.
-
-        The assignment-time cast is only the wiring-time
-        placement: the pipe runs under model CPU offload, so at
-        generation the layer's weights travel to CUDA while a
-        plain attribute would stay behind (PR #69). Each wired
-        layer therefore also gets the call-time alignment
-        pre-hook (_align_clip_embeds_hook), registered here and
-        removed at every wiring boundary via _clear_deluxe_hooks
-        -- re-wiring replaces the hooks, it never stacks them.
-        A layer that cannot take a pre-hook cannot guarantee
-        clip_embeds placement under offload, so it refuses the
-        wiring as a stated SwapError instead of generating into
-        the device mismatch."""
-        unet = getattr(pipe, 'unet', None)
-        hid = getattr(unet, 'encoder_hid_proj', None)
-        layers = getattr(hid, 'image_projection_layers', None) \
-            or []
-        plus = [layer for layer in layers
-                if type(layer).__name__
-                == 'IPAdapterFaceIDPlusImageProjection']
-        if not plus:
-            raise SwapError(
-                'deluxe FaceID wiring: the resident pipeline '
-                'carries no Plus projection to wire (the build '
-                'recorded the deluxe path, the pipe does not '
-                'have it)')
-        tokens = self._clip_tokens(reference)
-        import torch
-        # Pass 1: every check that can refuse the wiring runs
-        # BEFORE anything is mutated, so a stated failure never
-        # leaves a half-wired projection (or a stray hook)
-        # behind.
-        plan = []
-        for layer in plus:
-            proj_in = getattr(layer, 'proj_in', None)
-            expected = getattr(proj_in, 'in_features', None)
-            if expected is not None \
-                    and int(tokens.shape[-1]) != int(expected):
-                raise SwapError(
-                    'deluxe FaceID CLIP tokens have hidden size '
-                    '%d but the Plus projection expects %d '
-                    '(proj_in) -- the installed encoder is not '
-                    'the ViT-H/14 this checkpoint\'s Plus half '
-                    'consumes'
-                    % (int(tokens.shape[-1]), int(expected)))
-            dtype = device = None
-            try:
-                param = next(layer.parameters())
-                dtype, device = param.dtype, param.device
-            except Exception:
-                pass
-            register = getattr(layer,
-                               'register_forward_pre_hook', None)
-            if register is None:
-                raise SwapError(
-                    'deluxe FaceID wiring: the Plus projection '
-                    'layer exposes no register_forward_pre_hook, '
-                    'so clip_embeds device placement under CPU '
-                    'offload cannot be guaranteed (PR #69)')
-            plan.append((layer, register, dtype, device))
-        # Pass 2: drop any previous wiring's hooks, then assign
-        # + arm the call-time alignment on each layer.
-        self._clear_deluxe_hooks()
-        for layer, register, dtype, device in plan:
-            layer.clip_embeds = faceid_clip_embeds(
-                tokens, torch, dtype=dtype, device=device)
-            layer.shortcut = True
-            self._deluxe_hooks.append(
-                register(_align_clip_embeds_hook))
-        self.faceid_projection = FACEID_PROJECTION_PLUS
-        LOG.info(
-            'SDXL FaceID projection: %s -- clip_embeds wired from '
-            'the deluxe CLIP ViT-H encoder (tokens %s), shortcut '
-            'on, on %d Plus layer(s)',
-            FACEID_PROJECTION_PLUS, tuple(tokens.shape), len(plus))
 
     @staticmethod
-    def _build_name(variant, faceid, lora=None):
+    def _build_name(variant, lora=None):
         """The stated name of one build key: the pipeline class
-        plus '+faceid' when the build carries the FaceID attach,
-        plus '+lora[<id>@<scale>]' when it carries a trained LoRA
-        (PR #77). variant_switches and the switch log line speak
-        in these names, so a switch on ANY dimension reads
-        honestly. LoRA-less names are exactly the PR #70 names --
-        the third dimension is invisible until it is in force."""
-        name = variant + ('+faceid' if faceid else '')
+        plus '+lora[<id>@<scale>]' when it carries a trained
+        LoRA (PR #77). variant_switches and the switch log line
+        speak in these names, so a switch on ANY dimension
+        reads honestly. (The key's FaceID dimension was removed
+        with its route, PR #107: builds are (variant, lora)
+        now, and pre-removal names in old logs carry the
+        '+faceid' segment those builds honestly had.)"""
+        name = variant
         if lora:
             name += '+lora[%s]' % '+'.join(
                 '%s@%s' % (pair[0], '%g' % pair[1]) for pair in lora)
         return name
 
-    def _faceid_installed(self):
-        """Whether the FaceID component is installed for the
-        resident checkpoint (its resolved path is in the load
-        context). Direct-injected pipes (no load context) answer
-        from the attach state they were handed."""
-        if self._load_ctx is not None:
-            return bool(self._load_ctx.get('ip_path'))
-        return self.ip_loaded
 
-    def _ensure_variant(self, needed, faceid=None, lora=None):
+    def _ensure_variant(self, needed, lora=None):
         """Make the resident pipe the BUILD this job's shape
-        demands: (pipeline class, FaceID attach, trained LoRA).
-        All three dimensions are per job. A pipeline class's
-        conditioning contract is per job:
+        demands: (pipeline class, trained LoRA). Both
+        dimensions are per job. A pipeline class's conditioning
+        contract is per job:
         StableDiffusionXLControlNetPipeline REQUIRES an `image`
-        on every call, so reference-only jobs must run the plain
-        class and pose jobs the ControlNet class. The FaceID
-        attach is likewise per job (PR #70): attaching it flips
-        the UNet to requiring image_embeds on every call, so
-        only reference jobs may pay for a faceid build. The
-        trained LoRA is per job the same way (PR #77): a LoRA is
-        build state (loaded adapters + their weights), so a job
-        carrying one and a job without must never share a build,
-        and a scale change rebuilds. Unlike faceid, lora=None
-        means NO LoRA in force -- never "keep the resident's" --
-        because a job that did not ask for a LoRA must not
-        generate under the previous job's. One pipe resident at
-        a time: the other build is dropped (GC + CUDA cache
-        release) as the new one is built. A switch is a stated,
-        logged event -- never a silent reload. Pipes not built
-        by load() (no load context -- direct injection in tests)
-        are left exactly as they are. faceid=None keeps the
-        resident build's attach dimension (class-only switches
-        by legacy callers)."""
+        on every call, so reference-only jobs must run the
+        plain class and pose jobs the ControlNet class. The
+        trained LoRA is per job the same way (PR #77): a LoRA
+        is build state (loaded adapters + their weights), so a
+        job carrying one and a job without must never share a
+        build, and a scale change rebuilds. lora=None means NO
+        LoRA in force -- never "keep the resident's" -- because
+        a job that did not ask for a LoRA must not generate
+        under the previous job's. One pipe resident at a time:
+        the other build is dropped (GC + CUDA cache release)
+        as the new one is built. A switch is a stated, logged
+        event -- never a silent reload. Pipes not built by
+        load() (no load context -- direct injection in tests)
+        are left exactly as they are."""
         if self._load_ctx is None or self.pipe is None:
             return
-        if faceid is None:
-            faceid = self._build_faceid
-        faceid = bool(faceid)
         # The LoRA dimension accepts the singular spec dict
         # (legacy callers, the detailer re-key) or the stack's
         # spec list; the build key is the tuple of (id, scale)
@@ -1430,17 +780,14 @@ class SdxlAdapter:
         lora_key = tuple((spec['id'], float(spec['scale']))
                          for spec in specs) or None
         if self.pipe_variant == needed \
-                and self._build_faceid == faceid \
                 and self._build_lora == lora_key:
             return
-        old = self._build_name(self.pipe_variant,
-                               self._build_faceid, self._build_lora)
-        new = self._build_name(needed, faceid, lora_key)
+        old = self._build_name(self.pipe_variant, self._build_lora)
+        new = self._build_name(needed, lora_key)
         LOG.info('SDXL pipeline build switch: %s -> %s', old, new)
         self.variant_switches.append(new)
         try:
-            new_pipe = self._build_pipe(needed, faceid=faceid,
-                                        lora=specs)
+            new_pipe = self._build_pipe(needed, lora=specs)
         except SwapError:
             raise
         except Exception as exc:
@@ -1509,8 +856,6 @@ class SdxlAdapter:
             providers=['CPUExecutionProvider'])
         app.prepare(ctx_id=-1, det_size=(640, 640))
         self._face_apps[pack_name] = app
-        if pack_name == 'buffalo_l':
-            self._face_app = app
         return app
 
     def _largest_face(self, pack_name, image_path):
@@ -1530,94 +875,8 @@ class SdxlAdapter:
         return max(faces, key=lambda f: (f.bbox[2] - f.bbox[0])
                    * (f.bbox[3] - f.bbox[1]))
 
-    def _embedding_inprocess(self, image_path):
-        """buffalo_l normed_embedding of the largest face, or None
-        when no face is detected. Raises when the stack or the
-        pack is unavailable in this process."""
-        face = self._largest_face('buffalo_l', image_path)
-        if face is None:
-            return None
-        return [float(v) for v in face.normed_embedding]
 
-    def _embedding_subprocess(self, image_path):
-        """The same embedding via the auditor's own provisioned
-        environment (studio_faceid_embed.py under the auditor venv
-        interpreter). Returns the vector, or None for no-face;
-        raises on any helper failure."""
-        root = auditor_root()
-        python = auditor_venv_python(root)
-        helper = Path(__file__).with_name('studio_faceid_embed.py')
-        if not python.is_file():
-            raise RuntimeError(
-                'auditor venv interpreter not found: %s' % python)
-        if not helper.is_file():
-            raise RuntimeError('embed helper missing: %s' % helper)
-        result = subprocess.run(
-            [str(python), str(helper), str(image_path),
-             '--root', str(root)],
-            capture_output=True, text=True, timeout=600)
-        data = None
-        for line in reversed((result.stdout or '').splitlines()):
-            line = line.strip()
-            if line.startswith('{'):
-                try:
-                    data = json.loads(line)
-                except Exception:
-                    data = None
-                break
-        if data is None:
-            raise RuntimeError(
-                'auditor embed helper produced no verdict (exit %s): '
-                '%s' % (result.returncode,
-                        (result.stderr or '')[-300:]))
-        if data.get('error'):
-            raise RuntimeError('auditor embed helper: %s'
-                               % data['error'])
-        return data.get('embedding')
 
-    def _face_embedding(self, reference):
-        """The reference face's buffalo_l normed_embedding (512
-        floats), cached per (reference, pack, kind). In-process
-        first, auditor venv subprocess on failure; both failing,
-        or no face in the reference, is a stated SwapError."""
-        key, image_path, is_temp = self._reference_file(reference)
-        cache_key = (key, 'buffalo_l', 'normed')
-        try:
-            if cache_key in self._embedding_cache:
-                return self._embedding_cache[cache_key]
-            errors = []
-            pos = None
-            try:
-                pos = self._embedding_inprocess(image_path)
-            except Exception as exc:
-                errors.append('in-process InsightFace: %s' % exc)
-                try:
-                    pos = self._embedding_subprocess(image_path)
-                except Exception as exc2:
-                    errors.append('auditor-venv subprocess: %s'
-                                  % exc2)
-                    raise SwapError(
-                        'FaceID embedding failed for the reference '
-                        'image (%s)' % '; '.join(errors))
-            if pos is None:
-                raise SwapError(
-                    'no face found in the reference image; FaceID '
-                    'identity cannot be computed (a reference with '
-                    'no detectable face is a stated failure, never '
-                    'a silent identity-less generation)')
-            pos = [float(v) for v in pos]
-            if len(pos) != 512:
-                raise SwapError(
-                    'FaceID embedding must be 512 floats (buffalo_l '
-                    'normed_embedding), got %d' % len(pos))
-            self._embedding_cache[cache_key] = pos
-            return pos
-        finally:
-            if is_temp:
-                try:
-                    image_path.unlink()
-                except OSError:
-                    pass
 
     def _pulid_embedding(self, reference):
         """The PuLID route's ArcFace half (PR #92): the largest
@@ -1937,51 +1196,19 @@ class SdxlAdapter:
 
     def _ensure_detailer_build(self):
         """Make the resident build the one the detailer may
-        redraw through (PR #92, PLAN T3): the SAME variant and
-        the SAME job LoRA, with faceid=False.
-
-        Why: attaching FaceID flips the UNet's config to
-        encoder_hid_dim_type='ip_image_proj', and ANY later
-        call through that UNet without image_embeds raises
-        (diffusers' process_encoder_hidden_states check; the
-        PR #91 canary's leg 3 died on exactly this, calling the
-        detailer on the load-default faceid build). A FaceID
-        job that asks for the detailer hits the same wall in
-        production (the finish path runs the pass AFTER the
-        job's own generate(), on the job's build). The redraw
-        must not inherit that UNet state: the detailer is
-        conceptually base model + job LoRA + trigger prompt
-        with NO identity adapter (ADetailer's own model -- a
-        dedicated base-model pass), so re-keying through the
-        same funnel generate() uses is the semantically correct
-        build, not just the safe one. The two alternatives stay
-        rejected for the plan's stated reasons: dummy embeds
-        (the FaceID projection of a zero vector is not zero --
-        phantom identity conditioning in a neutral pass) and
-        unload_ip_adapter around the pass (mutates the resident
-        build's wiring amid the PR #69/#77 state).
-
-        Cost: one rebuild, only when the resident build is a
-        faceid build, and only after the job's own generate()
-        has produced its image -- nothing in flight is
-        disturbed, and the next generate() re-keys for itself
-        anyway. A plain build is NOT rebuilt (no-op path)."""
-        if self.pipe is None or self._load_ctx is None:
-            return
-        if not self._build_faceid:
-            return
-        if self._build_lora is not None \
-                and self._job_lora is None \
-                and self._job_loras is None:
-            raise SwapError(
-                'face detailer cannot re-key: the resident '
-                'build carries LoRA %r but the job that '
-                'produced this image left no LoRA record to '
-                'rebuild it with' % (self._build_lora,))
-        self._ensure_variant(
-            self.pipe_variant, faceid=False,
-            lora=self._job_loras if self._job_loras is not None
-            else self._job_lora)
+        redraw through. Historically (PR #92) this re-keyed
+        the build to faceid=False: attaching FaceID flipped
+        the UNet's config to require image_embeds on every
+        call, and the detailer's redraw carries none. FaceID
+        was removed (PR #107) and no build carries an identity
+        attach anymore -- PuLID is call state and disarms
+        itself in its finally -- so the resident build (the
+        job's own variant + LoRA, still in force when the
+        finish path runs this pass) is already the build the
+        redraw needs. The method remains as the pass's stated
+        entry point: a missing pipe is the caller's error,
+        handled in detail_faces/_detail_redraw by name."""
+        return
 
     def detail_faces(self, image, trigger=None, prompt=None,
                      denoise=None, seed=None, steps=None):
@@ -2046,10 +1273,8 @@ class SdxlAdapter:
         return pipe(**kwargs).images[0]
 
     def unload(self, model_id):
-        self._clear_deluxe_hooks()
         self.pipe = None
         self.pipe_variant = None
-        self._build_faceid = False
         self._build_lora = None
         self.lora_used = None
         self.loras_used = None
@@ -2060,15 +1285,11 @@ class SdxlAdapter:
         self.face_detail_report = None
         self._load_ctx = None
         self._controlnet_installed = False
-        self._face_app = None
         self._face_apps = {}
         self._job_lora = None
         self._job_loras = None
         self._pulid_alignment = None
         self.ip_loaded = False
-        self.faceid_projection = None
-        self._deluxe_available = False
-        self._clip_tokens_cache = {}
         self.controlnet_loaded = False
         self.prompt_defaults = {}
         self.clip_skip = None
@@ -2095,10 +1316,10 @@ class SdxlAdapter:
                  pulid_start=None, pulid_end=None):
         """One SDXL generation through the resident pipeline.
 
-        reference_image -> IP-Adapter FaceID identity (the adapter
-        must have its FaceID weights installed; a reference with no
-        weights is a stated failure, never a silent identity-less
-        generation). pose_image -> OpenPose ControlNet conditioning.
+        reference_image -> PuLID identity (the route's components
+        must be installed; a reference with no PuLID install is a
+        stated failure, never a silent identity-less generation).
+        pose_image -> OpenPose ControlNet conditioning.
 
         style=None means the loaded entry's declared prompt defaults
         are in force (prompt_defaults from the catalog: RealVisXL is
@@ -2108,11 +1329,10 @@ class SdxlAdapter:
         The entry's loader clip_skip (Pony requires 2) is forwarded
         to the pipeline call.
 
-        ip_adapter_scale is the job-level FaceID strength knob
-        (settings.ip_adapter_scale, Pluggable Models last-hop PR):
-        when a reference image is used and a scale is given, it is
-        applied via pipe.set_ip_adapter_scale before the call; when
-        absent, the pipeline's own default stands untouched.
+        ip_adapter_scale was the FaceID route's strength knob;
+        the route is removed (PR #107), so a job carrying the
+        knob is refused by name -- it has nothing to weight and
+        is never silently ignored.
 
         lora_id/lora_path/lora_sha256/lora_scale are the job's
         trained LoRA (PR #77, settings.lora): the queue-resolved
@@ -2135,17 +1355,18 @@ class SdxlAdapter:
         the job record, every entry with its SHA.
 
         identity_route is the job's identity selection (PR #91,
-        settings.identity_route): 'faceid' or 'pulid'; None keeps
-        the historical default (FaceID when a reference rides, no
-        identity route without one). The routes are mutually
-        exclusive per job, structurally and parametrically: a
-        pulid job builds faceid=False, and each route refuses
-        the other's parameters by name. pulid_weight/pulid_start/
-        pulid_end are the PuLID knobs (studio_pulid.validate_
-        pulid_params owns their defaults and ranges, including
-        the combined-strength guidance when a LoRA rides: PuLID
-        0.85 and LoRA 0.8 by default, never both at full). The
-        effective spec is recorded on self.pulid_used.
+        settings.identity_route): 'pulid' is the only route
+        (FaceID removed, PR #107). None resolves to 'pulid'
+        explicitly when a reference rides, and to no identity
+        route without one; a persisted 'faceid' value refuses
+        by name, never a silent reroute. pulid_weight/
+        pulid_start/pulid_end are the PuLID knobs
+        (studio_pulid.validate_pulid_params owns their defaults
+        and ranges, including the combined-strength guidance
+        when a LoRA rides: PuLID 0.85 and LoRA 0.8 by default,
+        never both at full); supplied on a route-less job they
+        refuse by name. The effective spec is recorded on
+        self.pulid_used.
         """
         if not self.ready(self.loaded):
             raise SwapError('SDXL generate called with no resident '
@@ -2241,19 +1462,40 @@ class SdxlAdapter:
         # retains (id, scale). Stated per job, like lora_used.
         self._job_lora = lora
         self._job_loras = stack
-        # Identity route selection (PR #91): resolved BEFORE the
-        # build, because the route is a build input (a pulid job
-        # builds faceid=False) and a parameter input (each route
-        # refuses the other's knobs). See the PR #91 section.
+        # Identity route selection (PR #91; FaceID removed PR
+        # #107): PuLID is the ONLY identity route now. Resolved
+        # before the build because the route is a parameter
+        # input (its knobs are refused off-route). An
+        # unspecified route with a reference resolves to
+        # 'pulid' EXPLICITLY -- the historical FaceID default
+        # is gone with its route -- and a persisted 'faceid'
+        # value (an old job record, a saved setting) REFUSES
+        # BY NAME here: never a silent reroute onto different
+        # identity machinery under a recorded name.
+        if ip_adapter_scale is not None:
+            raise SwapError(
+                'ip_adapter_scale was supplied; that knob '
+                'belonged to the FaceID route, which was '
+                'removed (PR #107) -- it has nothing to weight '
+                'and is refused by name rather than silently '
+                'ignored')
         route = identity_route
+        if route == 'faceid':
+            raise SwapError(
+                "identity_route 'faceid' was removed (PR #107, "
+                "Eli's order); the only identity route is "
+                "'pulid' -- a job recorded under the removed "
+                'route is refused by name, never silently '
+                'rerouted')
         if route is None:
-            route = 'faceid' if reference_image is not None \
+            route = 'pulid' if reference_image is not None \
                 else None
-        elif route not in ('faceid', 'pulid'):
+        elif route != 'pulid':
             raise SwapError(
                 "unknown identity_route %r (a job selects "
-                "'faceid' or 'pulid'; omitting it keeps the "
-                'historical FaceID default)' % (identity_route,))
+                "'pulid', or omits it and takes the PuLID "
+                'default when a reference rides)'
+                % (identity_route,))
         pulid_spec = None
         self.pulid_used = None
         if route == 'pulid':
@@ -2263,19 +1505,14 @@ class SdxlAdapter:
                     'supplies no reference image; PuLID identity '
                     'cannot be computed (a stated failure, never '
                     'a silent identity-less generation)')
-            if ip_adapter_scale is not None:
-                raise SwapError(
-                    'ip_adapter_scale was supplied on a PuLID '
-                    'job; that knob belongs to the FaceID route '
-                    'and has nothing to weight here -- the '
-                    'routes are mutually exclusive per job')
             if not self._pulid_installed():
                 raise SwapError(
                     'PuLID identity was selected but the PuLID '
                     'weights are not installed for this '
                     "checkpoint (catalog 'image-sdxl-pulid') -- "
-                    'install them in Settings → Models; a PuLID '
-                    'job never falls back to FaceID')
+                    'install them in Settings → Models; there '
+                    'is no second identity route to fall back '
+                    'to')
             if not self._pulid_eva_installed():
                 raise SwapError(
                     'PuLID identity was selected but the '
@@ -2310,16 +1547,11 @@ class SdxlAdapter:
         # Pipeline class: the ControlNet class REQUIRES a
         # conditioning `image` on every call (check_inputs in
         # the pinned diffusers), so a reference-only job on that
-        # class dies before IP-Adapter ever runs -- pose jobs
+        # class dies before sampling ever runs -- pose jobs
         # build the ControlNet variant, everything else the
-        # plain one. FaceID attach: load_ip_adapter flips the
-        # UNet to encoder_hid_dim_type='ip_image_proj', which
-        # requires image_embeds on EVERY call -- a reference-less
-        # job has no embeds to pass and dies on the requirement
-        # (live defect fea7a91d, PR #70), so only a job carrying
-        # a reference (with the component installed) builds with
-        # FaceID attached. A reference with NO component keeps
-        # the stated failure below, exactly as before.
+        # plain one. No identity attach exists at build time
+        # anymore (FaceID removed, PR #107; PuLID is call
+        # state), so the class + LoRA are the whole key.
         if pose_image is not None and not self._controlnet_installed \
                 and self._load_ctx is not None:
             raise SwapError('pose image supplied but the OpenPose '
@@ -2327,9 +1559,6 @@ class SdxlAdapter:
                             'checkpoint')
         self._ensure_variant(
             'controlnet' if pose_image is not None else 'plain',
-            faceid=route == 'faceid'
-            and reference_image is not None
-            and self._faceid_installed(),
             lora=stack if stack is not None else lora)
         # The build in force IS the LoRA usage: stamp it for the
         # job record (finish_sdxl_image copies it onto the row,
@@ -2354,34 +1583,6 @@ class SdxlAdapter:
                       height=height)
         if self.clip_skip:
             kwargs['clip_skip'] = int(self.clip_skip)
-        if reference_image is not None and route == 'faceid':
-            if not self.ip_loaded:
-                raise SwapError('reference image supplied but the '
-                                'IP-Adapter FaceID weights are not '
-                                'installed for this checkpoint')
-            if self._deluxe_available:
-                # Deluxe path, chosen at build time: wire the
-                # Plus projection with THIS reference's CLIP
-                # tokens before anything else touches the pipe.
-                # A wiring failure is a stated SwapError here --
-                # the job fails named, it never falls back to the
-                # plain path mid-job.
-                self._wire_deluxe_projection(self.pipe,
-                                             reference_image)
-            if ip_adapter_scale is not None:
-                self.pipe.set_ip_adapter_scale(
-                    float(ip_adapter_scale))
-            # FaceID is embeds-only under image_encoder_folder=None:
-            # ip_adapter_image (a picture) is unusable without the
-            # CLIP encoder -- the pipeline dereferences the None
-            # encoder. What the adapter gets is the reference face's
-            # buffalo_l normed_embedding, precomputed, in the
-            # [uncond-zeros, cond] entry the CFG chunk expects.
-            import torch
-            pos = self._face_embedding(reference_image)
-            dtype = getattr(self.pipe, 'dtype', None)
-            kwargs['ip_adapter_image_embeds'] = [
-                faceid_embeds_entry(pos, torch, dtype=dtype)]
         if pose_image is not None:
             if not self.controlnet_loaded:
                 raise SwapError('pose image supplied but the OpenPose '

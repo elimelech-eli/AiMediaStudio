@@ -14,20 +14,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from studio_models import CATALOG, Models, registry, registry_entry
-from studio_model_swap import (FACEID_CLIP_COMPONENT,
-                               FACEID_LORA, FACEID_LORA_ADAPTER,
-                               FACEID_PROJECTION_NONE,
-                               FACEID_PROJECTION_PLAIN,
-                               FACEID_PROJECTION_PLUS, FACEID_WEIGHT,
-                               TRAINED_LORA_ADAPTER,
+from studio_model_swap import (TRAINED_LORA_ADAPTER,
                                ManagedAdapter, ModelResidency,
                                SdxlAdapter, SwapError,
-                               _align_clip_embeds_hook,
                                assert_kohya_lora_dialect, build_prompt,
-                               clip_encoder_folder, faceid_clip_embeds,
-                               faceid_embeds_entry,
-                               faceid_plain_projection_spec,
-                               ip_adapter_target, safetensors_keys)
+                               safetensors_keys)
 
 
 class FakeAdapter:
@@ -105,9 +96,12 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(row['precision'], 'fp16', mid)
             self.assertEqual(row['loader']['text_encoders'], 'cpu', mid)
             self.assertIn('tags', row['prompt_styles'], mid)
-            self.assertIn('ip-adapter-faceid', row['components'], mid)
             self.assertIn('controlnet-openpose', row['components'],
                           mid)
+            # FaceID's component is gone with its route
+            # (PR #107): it never appears in a resolved entry.
+            self.assertNotIn('ip-adapter-faceid',
+                             row['components'], mid)
             self.assertFalse(CATALOG[mid].get('unsupported'), mid)
             self.assertTrue(CATALOG[mid].get('revision'), mid)
             self.assertTrue(CATALOG[mid].get('file'), mid)
@@ -119,8 +113,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(realvis['prompt_defaults']['style'],
                          'natural')
         self.assertNotIn('clip_skip', realvis['loader'])
-        for mid in ('image-sdxl-ipadapter-faceid',
-                    'image-sdxl-controlnet-openpose'):
+        for mid in ('image-sdxl-controlnet-openpose',):
             self.assertFalse(CATALOG[mid].get('unsupported'), mid)
             self.assertTrue(CATALOG[mid].get('revision'), mid)
         with tempfile.TemporaryDirectory() as tmp:
@@ -279,7 +272,11 @@ class SdxlAdapterTests(unittest.TestCase):
         self.assertEqual(adapter.generate('a portrait'), 'img')
         self.assertEqual(
             adapter.generate('red hair, abs', style='tags'), 'img')
-        with self.assertRaisesRegex(SwapError, 'IP-Adapter FaceID'):
+        # A reference job takes the PuLID route by default
+        # (PR #107: FaceID's route is removed); with no PuLID
+        # components installed it refuses by name, never a
+        # silent identity-less generation.
+        with self.assertRaisesRegex(SwapError, 'image-sdxl-pulid'):
             adapter.generate('x', reference_image='ref.png')
         with self.assertRaisesRegex(SwapError, 'OpenPose ControlNet'):
             adapter.generate('x', pose_image='pose.png')
@@ -448,13 +445,6 @@ class ContentPackPlanTests(unittest.TestCase):
                          ['v6.safetensors'])
         self.assertEqual(plan['bytes'], 6938041050)
 
-    def test_faceid_plan_is_exactly_the_two_component_files(self):
-        plan = self.plan('image-sdxl-ipadapter-faceid', FACEID_META)
-        self.assertEqual({f['file'] for f in plan['files']},
-                         {'ip-adapter-faceid-plusv2_sdxl.bin',
-                          'ip-adapter-faceid-plusv2_sdxl_lora.safetensors'})
-        self.assertEqual(plan['bytes'], 1487555181 + 371842896)
-
     def test_controlnet_plan_is_exactly_config_plus_weights(self):
         plan = self.plan('image-sdxl-controlnet-openpose',
                          CONTROLNET_META)
@@ -473,16 +463,16 @@ class ContentPackPlanTests(unittest.TestCase):
                 models.plan('image-sdxl-controlnet-openpose')
 
     def test_whole_pack_download_size_is_known(self):
-        # The number Eli sees before deploy: sum of the four pinned
-        # plans (both checkpoints + FaceID + ControlNet).
+        # The number Eli sees before deploy: sum of the three
+        # pinned plans (both checkpoints + ControlNet). The
+        # FaceID plan left the pack with its route (PR #107).
         total = 0
         for mid, meta in (('image-sdxl-realvis', REALVIS_META),
                           ('image-sdxl-pony', PONY_META),
-                          ('image-sdxl-ipadapter-faceid', FACEID_META),
                           ('image-sdxl-controlnet-openpose',
                            CONTROLNET_META)):
             total += self.plan(mid, meta)['bytes']
-        self.assertEqual(total, 20739944171)
+        self.assertEqual(total, 18880546094)
 
 
 def stub_install(root, mid, filenames):
@@ -508,9 +498,6 @@ def stub_install(root, mid, filenames):
 PACK_STUBS = {
     'image-sdxl-realvis': ['RealVisXL_V5.0_fp16.safetensors'],
     'image-sdxl-pony': ['v6.safetensors'],
-    'image-sdxl-ipadapter-faceid': [
-        'ip-adapter-faceid-plusv2_sdxl.bin',
-        'ip-adapter-faceid-plusv2_sdxl_lora.safetensors'],
     'image-sdxl-controlnet-openpose': ['diffusion_pytorch_model.bin',
                                        'config.json'],
 }
@@ -534,10 +521,7 @@ class ResolvedEntryTests(unittest.TestCase):
             reg['paths'],
             [str(self.root / 'image-sdxl-realvis'
                  / 'RealVisXL_V5.0_fp16.safetensors')])
-        self.assertEqual(
-            reg['components']['ip-adapter-faceid'],
-            str(self.root / 'image-sdxl-ipadapter-faceid'
-                / 'ip-adapter-faceid-plusv2_sdxl.bin'))
+        self.assertNotIn('ip-adapter-faceid', reg['components'])
         self.assertEqual(
             reg['components']['controlnet-openpose'],
             str(self.root / 'image-sdxl-controlnet-openpose'))
@@ -554,11 +538,11 @@ class ResolvedEntryTests(unittest.TestCase):
         self.assertIn('score_9', reg['prompt_defaults']['prefix'])
 
     def test_missing_component_fails_naming_it(self):
-        models = self.models_with('image-sdxl-realvis',
-                                  'image-sdxl-controlnet-openpose')
+        models = self.models_with('image-sdxl-realvis')
         with self.assertRaisesRegex(
                 ValueError,
-                r'ip-adapter-faceid \(image-sdxl-ipadapter-faceid\)'):
+                r'controlnet-openpose '
+                r'\(image-sdxl-controlnet-openpose\)'):
             models.resolved_entry('image-sdxl-realvis')
 
     def test_missing_checkpoint_fails_naming_it(self):
@@ -573,23 +557,6 @@ class ResolvedEntryTests(unittest.TestCase):
                          registry_entry('hermes-q4'))
 
 
-class IpAdapterTargetTests(unittest.TestCase):
-    def test_folder_and_file_shapes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            (folder / FACEID_WEIGHT).write_bytes(b'x')
-            (folder / FACEID_LORA).write_bytes(b'x')
-            self.assertEqual(ip_adapter_target(folder),
-                             (str(folder), FACEID_WEIGHT, FACEID_LORA))
-            self.assertEqual(ip_adapter_target(folder / FACEID_WEIGHT),
-                             (str(folder), FACEID_WEIGHT, FACEID_LORA))
-
-    def test_missing_companion_lora_is_none(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            weight = Path(tmp) / FACEID_WEIGHT
-            weight.write_bytes(b'x')
-            self.assertEqual(ip_adapter_target(weight),
-                             (str(Path(tmp)), FACEID_WEIGHT, None))
 
 
 class RecordingLoadPipe:
@@ -617,64 +584,6 @@ class RecordingLoadPipe:
         self.lora_calls.append((args, kwargs))
 
 
-class SdxlFaceIdLoadCallTests(unittest.TestCase):
-    """SdxlAdapter.load() driven for real, with fake torch/diffusers
-    modules at the import boundary and a RecordingLoadPipe as the
-    constructed pipeline. Both ip_adapter_target shapes (component
-    record = the .bin file, and = the install folder) must produce
-    the diffusers-0.40-correct calls."""
-
-    def run_load(self, component_path, tmp):
-        pipe = RecordingLoadPipe()
-        pipe_cls = type('FakeSDXLPipeline', (), {
-            'from_single_file': classmethod(lambda cls, p, **k: pipe),
-            'from_pretrained': classmethod(lambda cls, p, **k: pipe)})
-        fake_torch = SimpleNamespace(float16='fp16')
-        fake_diffusers = SimpleNamespace(
-            StableDiffusionXLPipeline=pipe_cls,
-            StableDiffusionXLControlNetPipeline=pipe_cls,
-            ControlNetModel=type('FakeControlNet', (), {}))
-        import sys
-        from unittest import mock
-        checkpoint = Path(tmp) / 'ckpt.safetensors'
-        checkpoint.write_bytes(b'x')
-        entry = {'paths': [str(checkpoint)], 'loader': {},
-                 'components': {'ip-adapter-faceid': str(component_path)}}
-        adapter = SdxlAdapter()
-        with mock.patch.dict(sys.modules, {'torch': fake_torch,
-                                           'diffusers': fake_diffusers}):
-            adapter.load('image-sdxl-realvis', entry)
-        self.assertTrue(adapter.ip_loaded)
-        return pipe
-
-    def assert_faceid_calls(self, pipe, folder):
-        self.assertEqual(len(pipe.ip_calls), 1)
-        args, kwargs = pipe.ip_calls[0]
-        self.assertEqual(args, (str(folder),))
-        # The 0.40 FaceID exemption: without image_encoder_folder=None
-        # the call dies inside load_ip_adapter seeking a CLIP
-        # model.safetensors in the component folder.
-        self.assertEqual(kwargs, {'subfolder': '',
-                                  'weight_name': FACEID_WEIGHT,
-                                  'image_encoder_folder': None})
-        self.assertEqual(pipe.lora_calls,
-                         [((str(folder),), {'weight_name': FACEID_LORA})])
-
-    def test_file_path_component(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            (folder / FACEID_WEIGHT).write_bytes(b'x')
-            (folder / FACEID_LORA).write_bytes(b'x')
-            pipe = self.run_load(folder / FACEID_WEIGHT, tmp)
-            self.assert_faceid_calls(pipe, folder)
-
-    def test_folder_path_component(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            (folder / FACEID_WEIGHT).write_bytes(b'x')
-            (folder / FACEID_LORA).write_bytes(b'x')
-            pipe = self.run_load(folder, tmp)
-            self.assert_faceid_calls(pipe, folder)
 
 
 class CapturePipe:
@@ -782,14 +691,11 @@ class QueueContentPackWiringTests(unittest.TestCase):
         self.assertEqual(reg['paths'],
                          [str(self.models_root / 'image-sdxl-pony'
                               / 'v6.safetensors')])
-        self.assertTrue(
-            reg['components']['ip-adapter-faceid'].endswith(
-                'ip-adapter-faceid-plusv2_sdxl.bin'))
+        self.assertNotIn('ip-adapter-faceid', reg['components'])
         self.assertEqual(reg['loader']['clip_skip'], 2)
 
     def test_missing_component_fails_clean_named_no_dispatch(self):
-        self.install_pack('image-sdxl-realvis',
-                          'image-sdxl-controlnet-openpose')
+        self.install_pack('image-sdxl-realvis')
         seen = []
         self.queue.residency = SimpleNamespace(
             ensure=lambda mid, e: seen.append(mid))
@@ -797,8 +703,9 @@ class QueueContentPackWiringTests(unittest.TestCase):
         self.queue.tick()
         job = self.job(row)
         self.assertEqual(job['status'], 'failed')
-        self.assertIn('ip-adapter-faceid', job['message'])
-        self.assertIn('image-sdxl-ipadapter-faceid', job['message'])
+        self.assertIn('controlnet-openpose', job['message'])
+        self.assertIn('image-sdxl-controlnet-openpose',
+                      job['message'])
         self.assertFalse(self.launched)
         self.assertFalse(seen)
 
@@ -2466,149 +2373,10 @@ class FakeTorch:
             return self
 
 
-class IpAdapterScaleTests(unittest.TestCase):
-    def make(self):
-        class ScalePipe:
-            def __init__(self):
-                self.kwargs = None
-                self.scale = None
-
-            def set_ip_adapter_scale(self, scale):
-                self.scale = scale
-
-            def __call__(self, **kwargs):
-                self.kwargs = kwargs
-                return SimpleNamespace(images=['img'])
-
-        adapter = SdxlAdapter()
-        adapter.pipe = ScalePipe()
-        adapter.loaded = 'm'
-        adapter.ip_loaded = True
-        # The embedder is stubbed at the library boundary: the
-        # generate contract under test is embeds-in, never a picture.
-        adapter._face_embedding = lambda ref: [0.01] * 512
-        return adapter
-
-    def generate(self, adapter, **kwargs):
-        import sys
-        from unittest import mock
-        with mock.patch.dict(sys.modules, {'torch': FakeTorch}):
-            return adapter.generate('x', **kwargs)
-
-    def test_scale_applied_when_reference_used(self):
-        adapter = self.make()
-        self.generate(adapter, reference_image=object(),
-                      ip_adapter_scale=0.8)
-        self.assertEqual(adapter.pipe.scale, 0.8)
-        # Embeds-only contract: the entry rides, the picture does not.
-        self.assertNotIn('ip_adapter_image', adapter.pipe.kwargs)
-        embeds = adapter.pipe.kwargs['ip_adapter_image_embeds']
-        self.assertEqual(len(embeds), 1)
-        self.assertEqual(embeds[0].shape, (2, 1, 512))
-
-    def test_no_scale_leaves_pipeline_default(self):
-        adapter = self.make()
-        self.generate(adapter, reference_image=object())
-        self.assertIsNone(adapter.pipe.scale)
-
-    def test_resident_adapter_accessor(self):
-        fake = FakeAdapter()
-        residency = ModelResidency(
-            adapters={'fake': fake}, probe=lambda: 1 << 20)
-        self.assertIsNone(residency.resident_adapter('m'))
-        residency.ensure('m', entry())
-        self.assertIs(residency.resident_adapter('m'), fake)
-        self.assertIsNone(residency.resident_adapter('other'))
-        residency.release()
-        self.assertIsNone(residency.resident_adapter('m'))
 
 
-class FaceIdEmbedsEntryTests(unittest.TestCase):
-    """The embeds entry the FaceID contract demands: shape
-    (2, 1, 512), unconditional half zeros FIRST (the CFG chunk(2)
-    order), conditional half the reference vector, dtype cast to
-    the pipeline's."""
-
-    def test_entry_shape_order_and_dtype(self):
-        pos = [i / 512.0 for i in range(512)]
-        entry = faceid_embeds_entry(pos, FakeTorch, dtype='float16')
-        self.assertEqual(entry.shape, (2, 1, 512))
-        self.assertEqual(entry.dtype, 'float16')
-        self.assertTrue(all(v == 0.0 for v in entry.data[0][0]))
-        self.assertEqual(entry.data[1][0], pos)
-
-    def test_entry_defaults_to_fp32(self):
-        entry = faceid_embeds_entry([0.5] * 512, FakeTorch)
-        self.assertEqual(entry.dtype, 'float32')
-
-    def test_wrong_length_embedding_fails_clean(self):
-        with self.assertRaisesRegex(SwapError, '512 floats'):
-            faceid_embeds_entry([0.1] * 128, FakeTorch)
 
 
-class FaceIdEmbeddingRouteTests(unittest.TestCase):
-    """_face_embedding's route discipline: in-process InsightFace
-    first, the auditor-venv subprocess on failure, a stated
-    SwapError when both fail or no face is present -- and a cache
-    so a battery's repeated reference embeds once."""
-
-    def make(self, tmp, inprocess, subprocess_route):
-        ref = Path(tmp) / 'ref.png'
-        ref.write_bytes(b'fake-png-bytes')
-        adapter = SdxlAdapter()
-        adapter._embedding_inprocess = inprocess
-        adapter._embedding_subprocess = subprocess_route
-        return adapter, str(ref)
-
-    def test_inprocess_route_wins(self):
-        calls = []
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter, ref = self.make(
-                tmp,
-                lambda p: [0.03] * 512,
-                lambda p: calls.append(p) or [0.04] * 512)
-            self.assertEqual(adapter._face_embedding(ref),
-                             [0.03] * 512)
-            self.assertEqual(calls, [])  # fallback never invoked
-
-    def test_inprocess_failure_falls_back_to_subprocess(self):
-        calls = []
-        def broken(p):
-            raise RuntimeError('insightface not importable here')
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter, ref = self.make(
-                tmp, broken,
-                lambda p: calls.append(p) or [0.04] * 512)
-            self.assertEqual(adapter._face_embedding(ref),
-                             [0.04] * 512)
-            self.assertEqual(len(calls), 1)
-
-    def test_both_routes_failing_is_a_stated_swap_error(self):
-        def broken(p):
-            raise RuntimeError('nope')
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter, ref = self.make(tmp, broken, broken)
-            with self.assertRaisesRegex(SwapError,
-                                        'FaceID embedding failed'):
-                adapter._face_embedding(ref)
-
-    def test_no_face_is_a_stated_swap_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter, ref = self.make(tmp, lambda p: None,
-                                     lambda p: [0.0] * 512)
-            with self.assertRaisesRegex(SwapError, 'no face found'):
-                adapter._face_embedding(ref)
-
-    def test_embedding_is_cached_per_reference(self):
-        calls = []
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter, ref = self.make(
-                tmp,
-                lambda p: calls.append(p) or [0.05] * 512,
-                lambda p: [0.06] * 512)
-            adapter._face_embedding(ref)
-            adapter._face_embedding(ref)
-            self.assertEqual(len(calls), 1)
 
 
 class _VariantPipeBase:
@@ -2673,10 +2441,6 @@ class SdxlVariantSelectionTests(unittest.TestCase):
         tmp = Path(self.temp.name)
         self.checkpoint = tmp / 'ckpt.safetensors'
         self.checkpoint.write_bytes(b'x')
-        faceid = tmp / 'faceid'
-        faceid.mkdir()
-        (faceid / FACEID_WEIGHT).write_bytes(b'x')
-        (faceid / FACEID_LORA).write_bytes(b'x')
         self.cn_dir = tmp / 'controlnet'
         self.cn_dir.mkdir()
         fake_diffusers = SimpleNamespace(
@@ -2687,18 +2451,15 @@ class SdxlVariantSelectionTests(unittest.TestCase):
                 {'from_pretrained': classmethod(
                     lambda cls, p, **k: SimpleNamespace())}))
         self.modules = {'torch': FakeTorch, 'diffusers': fake_diffusers}
-        self.faceid = faceid
 
     def load_adapter(self, with_controlnet=True):
         import sys
-        components = {'ip-adapter-faceid':
-                      str(self.faceid / FACEID_WEIGHT)}
+        components = {}
         if with_controlnet:
             components['controlnet-openpose'] = str(self.cn_dir)
         entry = {'paths': [str(self.checkpoint)], 'loader': {},
                  'components': components}
         adapter = SdxlAdapter()
-        adapter._face_embedding = lambda ref: [0.02] * 512
         with self.mock.patch.dict(sys.modules, self.modules):
             adapter.load('image-sdxl-realvis', entry)
         return adapter
@@ -2708,40 +2469,36 @@ class SdxlVariantSelectionTests(unittest.TestCase):
         with self.mock.patch.dict(sys.modules, self.modules):
             return adapter.generate('a portrait', **kwargs)
 
-    def test_reference_only_job_runs_the_plain_variant(self):
+    def test_no_pose_job_runs_the_plain_variant(self):
         adapter = self.load_adapter()
         # Load preserves the historical initial variant...
         self.assertIsInstance(adapter.pipe, _ControlNetPipe)
         self.assertEqual(adapter.pipe_variant, 'controlnet')
-        # ...but a reference-only job switches to plain: the
+        # ...but a pose-less job switches to plain: the
         # ControlNet class REQUIRES a conditioning image.
-        self.generate(adapter, reference_image='ref.png')
+        self.generate(adapter)
         self.assertIsInstance(adapter.pipe, _PlainPipe)
         self.assertEqual(adapter.pipe_variant, 'plain')
-        # Switch records name the whole build key (PR #70):
-        # class + FaceID attach dimension.
-        self.assertEqual(adapter.variant_switches, ['plain+faceid'])
+        # Switch records name the whole build key: the class
+        # alone since the FaceID dimension left (PR #107).
+        self.assertEqual(adapter.variant_switches, ['plain'])
         kwargs = adapter.pipe.kwargs
         self.assertNotIn('image', kwargs)
         self.assertNotIn('ip_adapter_image', kwargs)
-        embeds = kwargs['ip_adapter_image_embeds']
-        self.assertEqual(len(embeds), 1)
-        self.assertEqual(embeds[0].shape, (2, 1, 512))
-        # FaceID was re-attached to the rebuilt variant.
-        self.assertEqual(len(adapter.pipe.ip_calls), 1)
+        self.assertNotIn('ip_adapter_image_embeds', kwargs)
+        # No build ever attaches an IP adapter (PR #107).
+        self.assertEqual(adapter.pipe.ip_calls, [])
 
     def test_pose_job_runs_the_controlnet_variant(self):
         adapter = self.load_adapter()
-        self.generate(adapter, reference_image='ref.png')
+        self.generate(adapter)
         self.assertIsInstance(adapter.pipe, _PlainPipe)
         self.generate(adapter, pose_image='pose.png')
         self.assertIsInstance(adapter.pipe, _ControlNetPipe)
         self.assertEqual(adapter.pipe_variant, 'controlnet')
         self.assertEqual(adapter.pipe.kwargs['image'], 'pose.png')
         self.assertEqual(adapter.variant_switches,
-                         ['plain+faceid', 'controlnet'])
-        # The pose-only job carries no reference, so its build
-        # never attached FaceID (PR #70).
+                         ['plain', 'controlnet'])
         self.assertEqual(adapter.pipe.ip_calls, [])
 
     def test_pose_without_controlnet_installed_fails_clean(self):
@@ -2752,483 +2509,18 @@ class SdxlVariantSelectionTests(unittest.TestCase):
             self.generate(adapter, pose_image='pose.png')
 
 
-class SdxlNoRefFaceIdBuildTests(unittest.TestCase):
-    """PR #70: FaceID attachment is part of the per-job build
-    key -- (pipeline class, faceid). Attaching FaceID flips the
-    UNet to encoder_hid_dim_type='ip_image_proj', which requires
-    image_embeds on EVERY call; a reference-less job has no
-    embeds and died on the requirement (live job fea7a91d: an
-    empty dive-bar scene). Reference-less builds therefore never
-    call load_ip_adapter at all. All four (pose x reference)
-    combinations resolve to their own build, one resident at a
-    time, and the build's FaceID state is named on the adapter.
-    Same boundary discipline as SdxlVariantSelectionTests: real
-    load()/generate(), recording pipes at the weight boundary."""
-
-    def setUp(self):
-        import sys
-        from unittest import mock
-        self.mock = mock
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        tmp = Path(self.temp.name)
-        self.checkpoint = tmp / 'ckpt.safetensors'
-        self.checkpoint.write_bytes(b'x')
-        faceid = tmp / 'faceid'
-        faceid.mkdir()
-        (faceid / FACEID_WEIGHT).write_bytes(b'x')
-        (faceid / FACEID_LORA).write_bytes(b'x')
-        self.faceid = faceid
-        self.cn_dir = tmp / 'controlnet'
-        self.cn_dir.mkdir()
-        fake_diffusers = SimpleNamespace(
-            StableDiffusionXLPipeline=_PlainPipe,
-            StableDiffusionXLControlNetPipeline=_ControlNetPipe,
-            ControlNetModel=type(
-                'FakeControlNet', (),
-                {'from_pretrained': classmethod(
-                    lambda cls, p, **k: SimpleNamespace())}))
-        self.modules = {'torch': FakeTorch,
-                        'diffusers': fake_diffusers}
-
-    def load_adapter(self, with_faceid=True):
-        components = {'controlnet-openpose': str(self.cn_dir)}
-        if with_faceid:
-            components['ip-adapter-faceid'] = \
-                str(self.faceid / FACEID_WEIGHT)
-        entry = {'paths': [str(self.checkpoint)], 'loader': {},
-                 'components': components}
-        adapter = SdxlAdapter()
-        adapter._face_embedding = lambda ref: [0.02] * 512
-        import sys
-        with self.mock.patch.dict(sys.modules, self.modules):
-            adapter.load('image-sdxl-realvis', entry)
-        return adapter
-
-    def generate(self, adapter, prompt='a scene', **kwargs):
-        import sys
-        with self.mock.patch.dict(sys.modules, self.modules):
-            return adapter.generate(prompt, **kwargs)
-
-    def test_all_four_pose_reference_combinations(self):
-        adapter = self.load_adapter()
-        # Historical initial build: controlnet + faceid.
-        self.assertIsInstance(adapter.pipe, _ControlNetPipe)
-        self.assertEqual(len(adapter.pipe.ip_calls), 1)
-        self.assertTrue(adapter._build_faceid)
-
-        # (no pose, no reference) -> plain build, NO FaceID:
-        # load_ip_adapter is never called on the generating
-        # pipe, so its UNet never flips to ip_image_proj.
-        self.generate(adapter, prompt='an empty dive bar')
-        self.assertIsInstance(adapter.pipe, _PlainPipe)
-        self.assertEqual(adapter.pipe.ip_calls, [])
-        self.assertNotIn('image', adapter.pipe.kwargs)
-        self.assertNotIn('ip_adapter_image_embeds',
-                         adapter.pipe.kwargs)
-        self.assertFalse(adapter.ip_loaded)
-        self.assertFalse(adapter._build_faceid)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_NONE)
-
-        # (no pose, reference) -> plain + faceid: attached,
-        # embeds ride, no conditioning image.
-        self.generate(adapter, reference_image='ref.png')
-        self.assertIsInstance(adapter.pipe, _PlainPipe)
-        self.assertEqual(len(adapter.pipe.ip_calls), 1)
-        self.assertIn('ip_adapter_image_embeds',
-                      adapter.pipe.kwargs)
-        self.assertNotIn('image', adapter.pipe.kwargs)
-        self.assertTrue(adapter.ip_loaded)
-        self.assertTrue(adapter._build_faceid)
-
-        # (pose, reference) -> controlnet + faceid.
-        self.generate(adapter, reference_image='ref.png',
-                      pose_image='pose.png')
-        self.assertIsInstance(adapter.pipe, _ControlNetPipe)
-        self.assertEqual(len(adapter.pipe.ip_calls), 1)
-        self.assertEqual(adapter.pipe.kwargs['image'], 'pose.png')
-        self.assertIn('ip_adapter_image_embeds',
-                      adapter.pipe.kwargs)
-        self.assertTrue(adapter._build_faceid)
-
-        # (pose, no reference) -> controlnet only.
-        self.generate(adapter, pose_image='pose.png')
-        self.assertIsInstance(adapter.pipe, _ControlNetPipe)
-        self.assertEqual(adapter.pipe.ip_calls, [])
-        self.assertEqual(adapter.pipe.kwargs['image'], 'pose.png')
-        self.assertNotIn('ip_adapter_image_embeds',
-                         adapter.pipe.kwargs)
-        self.assertFalse(adapter._build_faceid)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_NONE)
-
-        # Every switch named the whole build key, in order.
-        self.assertEqual(adapter.variant_switches,
-                         ['plain', 'plain+faceid',
-                          'controlnet+faceid', 'controlnet'])
-
-    def test_regression_fea7a91d_referenceless_first_job(self):
-        # The live defect's exact shape: the FIRST job after load
-        # is a reference-less scene (images: []) on a pack whose
-        # load() build carries FaceID. It must complete on a
-        # build that never attached FaceID -- no image_embeds
-        # requirement is ever created for it to die on.
-        adapter = self.load_adapter()
-        image = self.generate(
-            adapter,
-            prompt='wide interior of an empty neon-lit dive bar, '
-                   'no people')
-        self.assertEqual(image, 'img')
-        self.assertEqual(adapter.pipe.ip_calls, [])
-        self.assertNotIn('ip_adapter_image_embeds',
-                         adapter.pipe.kwargs)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_NONE)
-
-    def test_no_faceid_component_referenceless_unchanged(self):
-        # Component absent: reference-less jobs already worked
-        # and keep the same build path (no attach exists to
-        # omit, no NONE stamp -- the record stays as it was),
-        # and a reference job keeps its stated failure.
-        adapter = self.load_adapter(with_faceid=False)
-        image = self.generate(adapter,
-                              prompt='an empty dive bar')
-        self.assertEqual(image, 'img')
-        self.assertEqual(adapter.pipe.ip_calls, [])
-        self.assertIsNone(adapter.faceid_projection)
-        with self.assertRaisesRegex(SwapError,
-                                    'IP-Adapter FaceID weights '
-                                    'are not installed'):
-            self.generate(adapter, reference_image='ref.png')
-
-    def test_deluxe_hooks_do_not_leak_into_no_faceid_build(self):
-        # A deluxe-wired reference job (PR #69 hooks armed on
-        # the Plus layer), then a reference-less job: the build
-        # switch must retire every hook with the old pipe, and
-        # the no-faceid build must carry none. A following
-        # reference job rebuilds the faceid build cleanly.
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe = _RecordingGeneratePipe([plus])
-        adapter = SdxlAdapter()
-        adapter.pipe = pipe
-        adapter.loaded = 'image-sdxl-realvis'
-        adapter.pipe_variant = 'plain'
-        adapter.ip_loaded = True
-        adapter._build_faceid = True
-        adapter._deluxe_available = True
-        adapter._load_ctx = {
-            'checkpoint': str(self.checkpoint), 'loader': {},
-            'controlnet_path': str(self.cn_dir),
-            'ip_path': str(self.faceid / FACEID_WEIGHT),
-            'clip_path': 'enc'}
-        adapter._face_embedding = lambda ref: [0.02] * 512
-        adapter._clip_tokens = lambda ref: deluxe_tokens()
-        self.generate(adapter, reference_image='ref.png')
-        self.assertEqual(len(plus._forward_pre_hooks), 1)
-        self.assertEqual(len(adapter._deluxe_hooks), 1)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_PLUS)
-
-        self.generate(adapter, prompt='an empty dive bar')
-        self.assertEqual(plus._forward_pre_hooks, [])
-        self.assertEqual(adapter._deluxe_hooks, [])
-        self.assertIsInstance(adapter.pipe, _PlainPipe)
-        self.assertEqual(adapter.pipe.ip_calls, [])
-        self.assertNotIn('ip_adapter_image_embeds',
-                         adapter.pipe.kwargs)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_NONE)
-
-        self.generate(adapter, reference_image='ref.png')
-        self.assertIsInstance(adapter.pipe, _PlainPipe)
-        self.assertEqual(len(adapter.pipe.ip_calls), 1)
-        self.assertIn('ip_adapter_image_embeds',
-                      adapter.pipe.kwargs)
-        self.assertEqual(adapter._deluxe_hooks, [])
 
 
-class ShapeTensor:
-    """Tensor stand-in carrying only a shape: the projection spec
-    reads shapes, and values are irrelevant at this boundary."""
-
-    def __init__(self, shape):
-        self.shape = tuple(shape)
 
 
-def plus_shaped_image_proj_sd(**overrides):
-    """A Plus v2 image_proj state dict at tiny dims: the plain
-    ID-path tensors (proj.0 (16,8) -> mult 2, norm (4,) -> cross 4,
-    proj.2 rows 12 -> 3 tokens) PLUS the perceiver_resampler keys
-    of the CLIP half the downgrade surrenders by design."""
-    sd = {
-        'proj.0.weight': ShapeTensor((16, 8)),
-        'proj.0.bias': ShapeTensor((16,)),
-        'proj.2.weight': ShapeTensor((12, 16)),
-        'proj.2.bias': ShapeTensor((12,)),
-        'norm.weight': ShapeTensor((4,)),
-        'norm.bias': ShapeTensor((4,)),
-        'perceiver_resampler.proj_in.weight': ShapeTensor((6, 99)),
-        'perceiver_resampler.proj_out.weight': ShapeTensor((4, 6)),
-        'perceiver_resampler.layers.0.0.to_q.weight':
-            ShapeTensor((64, 6)),
-    }
-    sd.update(overrides)
-    return sd
 
 
-class IPAdapterFaceIDImageProjection:
-    """Stand-in for the diffusers PLAIN FaceID projection:
-    strict-loads a state dict by key + shape (the real load's
-    contract) and its forward passes embeds through WITHOUT any
-    clip_embeds -- the behavior the swap is buying."""
-
-    def __init__(self, cross_attention_dim=None, image_embed_dim=None,
-                 mult=None, num_tokens=None):
-        self.ctor = dict(cross_attention_dim=cross_attention_dim,
-                         image_embed_dim=image_embed_dim, mult=mult,
-                         num_tokens=num_tokens)
-        self.loaded_sd = None
-
-    def _expected(self):
-        inner = self.ctor['image_embed_dim'] * self.ctor['mult']
-        out = (self.ctor['cross_attention_dim']
-               * self.ctor['num_tokens'])
-        return {'ff.net.0.proj.weight':
-                    (inner, self.ctor['image_embed_dim']),
-                'ff.net.0.proj.bias': (inner,),
-                'ff.net.2.weight': (out, inner),
-                'ff.net.2.bias': (out,),
-                'norm.weight': (self.ctor['cross_attention_dim'],),
-                'norm.bias': (self.ctor['cross_attention_dim'],)}
-
-    def load_state_dict(self, sd, strict=True):
-        expected = self._expected()
-        if strict:
-            missing = [k for k in expected if k not in sd]
-            unexpected = [k for k in sd if k not in expected]
-            bad = [k for k in expected
-                   if k in sd and tuple(sd[k].shape) != expected[k]]
-            if missing or unexpected or bad:
-                raise RuntimeError(
-                    'strict load failed: missing=%s unexpected=%s '
-                    'shape=%s' % (missing, unexpected, bad))
-        self.loaded_sd = dict(sd)
-
-    def forward(self, image_embeds):
-        return ('plain-projected', image_embeds)
-
-    __call__ = forward
 
 
-class IPAdapterFaceIDPlusImageProjection:
-    """Stand-in faithful to diffusers 0.40's Plus projection in
-    the ways that matter: its forward dereferences clip_embeds,
-    which is None and assigned nowhere; and -- the real class
-    being an nn.Module -- it carries torch's forward-pre-hook
-    surface (register_forward_pre_hook returning a removable
-    handle, hooks firing in registration order inside __call__
-    before forward) plus a weight device/dtype tag the PR #69
-    tests flip between wiring and call to model CPU offload
-    moving the module's parameters to the execution device.
-    The forward enforces the device contract the live job
-    died on: clip_embeds on a different device tag than the
-    incoming ID embeds is the addmm mismatch, verbatim."""
-
-    def __init__(self):
-        self.clip_embeds = None
-        self.shortcut = False
-        self.weight_dtype = 'float32'
-        self.weight_device = 'cpu'
-        self._forward_pre_hooks = []
-
-    def parameters(self):
-        return iter([SimpleNamespace(dtype=self.weight_dtype,
-                                     device=self.weight_device)])
-
-    def register_forward_pre_hook(self, hook):
-        self._forward_pre_hooks.append(hook)
-        registry = self._forward_pre_hooks
-
-        class _Handle:
-            def remove(self):
-                if hook in registry:
-                    registry.remove(hook)
-
-        return _Handle()
-
-    def forward(self, image_embeds):
-        if self.clip_embeds is None:
-            return self.clip_embeds.dtype  # AttributeError, 0.40
-        clip_device = getattr(self.clip_embeds, 'device', None)
-        if clip_device is not None \
-                and clip_device != image_embeds.device:
-            raise RuntimeError(
-                'Expected all tensors to be on the same device, '
-                'but got mat1 is on %s, different from other '
-                'tensors on %s (when checking argument in method '
-                'wrapper_CUDA_addmm)'
-                % (clip_device, image_embeds.device))
-        return ('plus-projected', self.clip_embeds)
-
-    def __call__(self, image_embeds):
-        args = (image_embeds,)
-        for hook in list(self._forward_pre_hooks):
-            outcome = hook(self, args)
-            if outcome is not None:
-                args = outcome
-        return self.forward(*args)
 
 
-class MultiIPAdapterImageProjection:
-    """Stand-in for the UNet's encoder_hid_proj wrapper: forwards
-    each embeds entry through its own projection layer."""
-
-    def __init__(self, layers):
-        self.image_projection_layers = list(layers)
-
-    def forward(self, image_embeds):
-        return [layer(entry) for layer, entry
-                in zip(self.image_projection_layers, image_embeds)]
-
-    __call__ = forward
 
 
-class FaceIdPlainProjectionSwapTests(unittest.TestCase):
-    """The Plus->plain projection swap: the installed Plus v2
-    weights load as a projection whose forward can only crash in
-    diffusers 0.40 (clip_embeds is never assigned); the adapter
-    rebuilds the layer as the plain projection from the SAME
-    file's ID-path weights, strict-loaded, and records the
-    downgrade. Stand-ins sit only at the weight/library boundary;
-    the spec formulas and the swap logic are production code."""
-
-    def setUp(self):
-        import sys
-        from unittest import mock
-        self.mock = mock
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        folder = Path(self.temp.name) / 'faceid'
-        folder.mkdir()
-        (folder / FACEID_WEIGHT).write_bytes(b'x')
-        (folder / FACEID_LORA).write_bytes(b'x')
-        self.ip_path = str(folder / FACEID_WEIGHT)
-        embeddings = SimpleNamespace(
-            IPAdapterFaceIDImageProjection=
-            IPAdapterFaceIDImageProjection)
-        self.modules = {
-            'diffusers': SimpleNamespace(),
-            'diffusers.models': SimpleNamespace(),
-            'diffusers.models.embeddings': embeddings}
-
-    def make_pipe(self, layers):
-        multi = MultiIPAdapterImageProjection(layers)
-        return SimpleNamespace(
-            unet=SimpleNamespace(encoder_hid_proj=multi)), multi
-
-    def make_adapter(self, sd):
-        adapter = SdxlAdapter()
-        adapter._faceid_image_proj_state_dict = (
-            lambda folder, weight_name: sd)
-        return adapter
-
-    def swap(self, adapter, pipe):
-        import sys
-        with self.mock.patch.dict(sys.modules, self.modules):
-            adapter._swap_plus_projection(pipe, self.ip_path)
-
-    def test_spec_formulas_and_renames(self):
-        ctor, renamed = faceid_plain_projection_spec(
-            plus_shaped_image_proj_sd())
-        self.assertEqual(ctor, dict(cross_attention_dim=4,
-                                    image_embed_dim=8, mult=2,
-                                    num_tokens=3))
-        self.assertEqual(
-            set(renamed),
-            {'ff.net.0.proj.weight', 'ff.net.0.proj.bias',
-             'ff.net.2.weight', 'ff.net.2.bias',
-             'norm.weight', 'norm.bias'})
-        # The surrendered CLIP half is excluded by design.
-        self.assertFalse(any('perceiver' in k for k in renamed))
-
-    def test_swap_replaces_plus_and_embeds_flow(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        entry = faceid_embeds_entry([0.01] * 512, FakeTorch)
-        # Pre-swap, the Plus layer is the live third wall.
-        with self.assertRaises(AttributeError):
-            multi([entry])
-        adapter = self.make_adapter(plus_shaped_image_proj_sd())
-        with self.assertLogs('studio_model_swap', level='WARNING'):
-            self.swap(adapter, pipe)
-        layer = multi.image_projection_layers[0]
-        self.assertIsInstance(layer, IPAdapterFaceIDImageProjection)
-        self.assertEqual(layer.ctor, dict(cross_attention_dim=4,
-                                          image_embed_dim=8, mult=2,
-                                          num_tokens=3))
-        self.assertEqual(set(layer.loaded_sd),
-                         {'ff.net.0.proj.weight',
-                          'ff.net.0.proj.bias', 'ff.net.2.weight',
-                          'ff.net.2.bias', 'norm.weight',
-                          'norm.bias'})
-        # Post-swap the PR #66 embeds entry flows through the
-        # Multi wrapper with no clip_embeds dereference.
-        self.assertEqual(multi([entry]),
-                         [('plain-projected', entry)])
-        # The downgrade is recorded on the adapter state.
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_PLAIN)
-        self.assertIn('plus-v2 clip half unavailable',
-                      adapter.faceid_projection)
-
-    def test_no_plus_is_a_noop(self):
-        plain = IPAdapterFaceIDImageProjection(
-            cross_attention_dim=4, image_embed_dim=8, mult=2,
-            num_tokens=3)
-        pipe, multi = self.make_pipe([plain])
-        adapter = self.make_adapter(plus_shaped_image_proj_sd())
-        self.swap(adapter, pipe)
-        self.assertIs(multi.image_projection_layers[0], plain)
-        self.assertEqual(adapter.faceid_projection, 'plain')
-        # A pipe with no projection surface at all: also a no-op.
-        bare = SimpleNamespace()
-        adapter._swap_plus_projection(bare, self.ip_path)
-        self.assertIsNone(adapter.faceid_projection)
-
-    def test_missing_id_path_tensor_refuses_and_keeps_plus(self):
-        sd = plus_shaped_image_proj_sd()
-        del sd['proj.2.weight']
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter(sd)
-        with self.assertRaisesRegex(SwapError, 'proj.2.weight'):
-            self.swap(adapter, pipe)
-        self.assertIs(multi.image_projection_layers[0], plus)
-        self.assertIsNone(adapter.faceid_projection)
-
-    def test_indivisible_shapes_refuse_and_keep_plus(self):
-        sd = plus_shaped_image_proj_sd(
-            **{'proj.2.weight': ShapeTensor((13, 16))})
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter(sd)
-        with self.assertRaisesRegex(SwapError, 'do not fit'):
-            self.swap(adapter, pipe)
-        self.assertIs(multi.image_projection_layers[0], plus)
-
-    def test_strict_load_failure_refuses_and_keeps_plus(self):
-        # proj.0.bias at a shape the spec never reads: the renamed
-        # dict reaches load_state_dict, which refuses it strict.
-        sd = plus_shaped_image_proj_sd(
-            **{'proj.0.bias': ShapeTensor((99,))})
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter(sd)
-        with self.assertRaisesRegex(SwapError, 'strict-load'):
-            self.swap(adapter, pipe)
-        self.assertIs(multi.image_projection_layers[0], plus)
-        self.assertIsNone(adapter.faceid_projection)
 
 
 class SdxlLastHopTests(unittest.TestCase):
@@ -3450,6 +2742,27 @@ class SdxlQueueHopTests(unittest.TestCase):
                    if j['id'] == row['id'])
         self.assertEqual(job['status'], 'completed')
 
+    def test_completed_row_carries_no_faceid_projection(self):
+        # PR #107 (Kavya watch-point 6): the finish path no
+        # longer stamps faceid_projection -- even when the
+        # adapter still carries a stale attribute of that name
+        # (a pre-removal build's state), a NEW job record must
+        # not gain the field. Historical records keep theirs;
+        # records are history, new ones are truth.
+        self.adapter.faceid_projection = 'plus (deluxe clip wired)'
+        row = self.queue.enqueue(self.w, 'image', dict(
+            prompt='A portrait', model_id='image-sdxl-realvis',
+            images=['anchor.png'], seed=424242))
+        self.queue.tick()
+        from studio_test_support import wait_for_job
+        wait_for_job(self.app)
+        saved = json.loads(
+            (self.folder / 'image-jobs' / row['id'] / 'job.json')
+            .read_text(encoding='utf-8'))
+        self.assertEqual(saved['status'], 'completed',
+                         saved.get('message'))
+        self.assertNotIn('faceid_projection', saved)
+
 
 def _write_lora_fixture(path, keys):
     """A minimal safetensors file carrying exactly `keys`: JSON
@@ -3526,11 +2839,6 @@ class SdxlTrainedLoraBuildTests(unittest.TestCase):
         tmp = Path(self.temp.name)
         self.checkpoint = tmp / 'ckpt.safetensors'
         self.checkpoint.write_bytes(b'x')
-        faceid = tmp / 'faceid'
-        faceid.mkdir()
-        (faceid / FACEID_WEIGHT).write_bytes(b'x')
-        (faceid / FACEID_LORA).write_bytes(b'x')
-        self.faceid = faceid
         self.cn_dir = tmp / 'controlnet'
         self.cn_dir.mkdir()
         self.lora_dir = tmp / 'loras'
@@ -3548,13 +2856,10 @@ class SdxlTrainedLoraBuildTests(unittest.TestCase):
                         'diffusers': fake_diffusers}
 
     def load_adapter(self):
-        components = {'controlnet-openpose': str(self.cn_dir),
-                      'ip-adapter-faceid':
-                      str(self.faceid / FACEID_WEIGHT)}
+        components = {'controlnet-openpose': str(self.cn_dir)}
         entry = {'paths': [str(self.checkpoint)], 'loader': {},
                  'components': components}
         adapter = SdxlAdapter()
-        adapter._face_embedding = lambda ref: [0.02] * 512
         import sys
         with self.mock.patch.dict(sys.modules, self.modules):
             adapter.load('image-sdxl-realvis', entry)
@@ -3571,14 +2876,14 @@ class SdxlTrainedLoraBuildTests(unittest.TestCase):
             lora_path=str(self.lora_file),
             lora_sha256=self.LORA_SHA, lora_scale=scale, **kwargs)
 
-    def test_initial_build_keeps_companion_unnamed(self):
-        # Side by side: load()'s historical build is untouched --
-        # companion loaded unnamed, set_adapters never called.
+    def test_initial_build_carries_no_adapters(self):
+        # load()'s initial build carries no LoRA until a job
+        # names one: no load_lora_weights, no set_adapters.
+        # (The FaceID companion that once loaded here unnamed
+        # left with its route, PR #107.)
         adapter = self.load_adapter()
         self.assertIsInstance(adapter.pipe, _LoraControlNetPipe)
-        self.assertEqual(len(adapter.pipe.lora_calls), 1)
-        args, kwargs = adapter.pipe.lora_calls[0]
-        self.assertEqual(kwargs, {'weight_name': FACEID_LORA})
+        self.assertEqual(adapter.pipe.lora_calls, [])
         self.assertEqual(adapter.pipe.adapters_set, [])
         self.assertIsNone(adapter._build_lora)
 
@@ -3628,45 +2933,7 @@ class SdxlTrainedLoraBuildTests(unittest.TestCase):
         self.assertEqual(adapter.lora_used,
                          {'id': 'nyxie-sdxl-500', 'scale': 0.9})
 
-    def test_stack_arm_lora_plus_faceid_independent_scales(self):
-        # The bake-off's third arm at contract level: trained LoRA
-        # + FaceID, FaceID strength on ip_adapter_scale (0.8), the
-        # LoRA blend on set_adapters -- two dials, independent.
-        adapter = self.load_adapter()
-        self.gen_lora(adapter, scale=1.0, reference_image='ref.png',
-                      ip_adapter_scale=0.8)
-        pipe = adapter.pipe
-        self.assertIsInstance(pipe, _LoraPlainPipe)
-        self.assertEqual(adapter.variant_switches,
-                         ['plain+faceid+lora[nyxie-sdxl-500@1]'])
-        self.assertEqual(len(pipe.ip_calls), 1)
-        self.assertEqual(len(pipe.lora_calls), 2)
-        companion, trained = pipe.lora_calls
-        self.assertEqual(companion[1],
-                         {'weight_name': FACEID_LORA,
-                          'adapter_name': FACEID_LORA_ADAPTER})
-        self.assertEqual(trained[1],
-                         {'weight_name': 'nyxie-sdxl-500.safetensors',
-                          'adapter_name': TRAINED_LORA_ADAPTER})
-        self.assertEqual(
-            pipe.adapters_set,
-            [(([FACEID_LORA_ADAPTER, TRAINED_LORA_ADAPTER],),
-              {'adapter_weights': [1.0, 1.0]})])
-        self.assertEqual(pipe.scale, 0.8)
-        self.assertIn('ip_adapter_image_embeds', pipe.kwargs)
-        self.assertEqual(adapter.lora_used,
-                         {'id': 'nyxie-sdxl-500', 'scale': 1.0})
 
-    def test_companion_stays_unnamed_without_trained_lora(self):
-        # Byte-for-byte anchor for the pre-#77 reference path.
-        adapter = self.load_adapter()
-        self.generate(adapter, reference_image='ref.png')
-        pipe = adapter.pipe
-        self.assertEqual(len(pipe.lora_calls), 1)
-        self.assertEqual(pipe.lora_calls[0][1],
-                         {'weight_name': FACEID_LORA})
-        self.assertEqual(pipe.adapters_set, [])
-        self.assertIsNone(adapter.lora_used)
 
     def test_pose_plus_lora_build(self):
         adapter = self.load_adapter()
@@ -3740,11 +3007,6 @@ class SdxlStackedLoraBuildTests(unittest.TestCase):
         tmp = Path(self.temp.name)
         self.checkpoint = tmp / 'ckpt.safetensors'
         self.checkpoint.write_bytes(b'x')
-        faceid = tmp / 'faceid'
-        faceid.mkdir()
-        (faceid / FACEID_WEIGHT).write_bytes(b'x')
-        (faceid / FACEID_LORA).write_bytes(b'x')
-        self.faceid = faceid
         self.cn_dir = tmp / 'controlnet'
         self.cn_dir.mkdir()
         self.lora_dir = tmp / 'loras'
@@ -3765,13 +3027,10 @@ class SdxlStackedLoraBuildTests(unittest.TestCase):
 
     def load_adapter(self):
         import sys
-        components = {'controlnet-openpose': str(self.cn_dir),
-                      'ip-adapter-faceid':
-                      str(self.faceid / FACEID_WEIGHT)}
+        components = {'controlnet-openpose': str(self.cn_dir)}
         entry = {'paths': [str(self.checkpoint)], 'loader': {},
                  'components': components}
         adapter = SdxlAdapter()
-        adapter._face_embedding = lambda ref: [0.02] * 512
         with self.mock.patch.dict(sys.modules, self.modules):
             adapter.load('image-sdxl-realvis', entry)
         return adapter
@@ -3820,21 +3079,6 @@ class SdxlStackedLoraBuildTests(unittest.TestCase):
             {'id': 'detail-b', 'scale': 1.5, 'sha256': self.B_SHA}])
         self.assertIsNone(adapter.lora_used)
 
-    def test_stack_with_faceid_companion_named_first(self):
-        adapter = self.load_adapter()
-        self.gen_stack(adapter, [self.spec('a', 0.5),
-                                 self.spec('b', 1.5)],
-                       reference_image='ref.png', ip_adapter_scale=0.8)
-        pipe = adapter.pipe
-        self.assertEqual(len(pipe.lora_calls), 3)
-        companion = pipe.lora_calls[0]
-        self.assertEqual(companion[1].get('adapter_name'),
-                         FACEID_LORA_ADAPTER)
-        self.assertEqual(
-            pipe.adapters_set,
-            [(([FACEID_LORA_ADAPTER, TRAINED_LORA_ADAPTER,
-                TRAINED_LORA_ADAPTER + '_2'],),
-              {'adapter_weights': [1.0, 0.5, 1.5]})])
 
     def test_stack_order_swap_is_a_new_build(self):
         adapter = self.load_adapter()
@@ -4196,69 +3440,6 @@ VITH_META = {'sha': '018e402774aeeddd60609b4ecdb7e298259dc729',
                                     'b1748afb12b419816330f16ed45d64d'}}]}
 
 
-class DeluxeFaceIdCatalogTests(unittest.TestCase):
-    """The deluxe FaceID CLIP encoder catalog row: pinned to the
-    verified ViT-H/14 source (h94/IP-Adapter models/image_encoder,
-    hidden 1280), optional in resolution, exact in plan()."""
-
-    def test_row_declares_the_verified_vith_config(self):
-        row = CATALOG['image-sdxl-faceid-clip-vith']
-        self.assertEqual(row['repo'], 'h94/IP-Adapter')
-        self.assertEqual(row['revision'],
-                         '018e402774aeeddd60609b4ecdb7e298259dc729')
-        self.assertEqual(row['component'], FACEID_CLIP_COMPONENT)
-        self.assertTrue(row['optional'])
-        self.assertEqual(row['gpu_mib'], 0)
-        # The pinned config values the row declares -- the Plus
-        # proj_in is (2048, 1280); only the hidden-1280 encoder
-        # can feed it. The sdxl_models sibling (hidden 1664) is
-        # NOT the pinned source.
-        self.assertEqual(row['clip_config'],
-                         {'hidden_size': 1280, 'image_size': 224,
-                          'patch_size': 14, 'num_hidden_layers': 32,
-                          'projection_dim': 1024})
-        self.assertEqual(row['file'],
-                         'models/image_encoder/model.safetensors')
-        reg = registry_entry('image-sdxl-realvis')
-        self.assertEqual(reg['components'][FACEID_CLIP_COMPONENT],
-                         'image-sdxl-faceid-clip-vith')
-
-    def test_plan_pins_exactly_the_encoder_pair(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            models = Models(Path(tmp), opener=FakeHF(VITH_META))
-            plan = models.plan('image-sdxl-faceid-clip-vith')
-        self.assertEqual(plan['revision'],
-                         '018e402774aeeddd60609b4ecdb7e298259dc729')
-        self.assertEqual({f['file'] for f in plan['files']},
-                         {'models/image_encoder/config.json',
-                          'models/image_encoder/model.safetensors'})
-        # The primary weights file sorts first; the pytorch bin
-        # and the rejected bigG sibling tree are NOT in the plan.
-        self.assertEqual(plan['files'][0]['file'],
-                         'models/image_encoder/model.safetensors')
-        self.assertEqual(
-            plan['files'][0]['sha256'],
-            '6ca9667da1ca9e0b0f75e46bb030f7e011f44f86cbfb8d5a36590'
-            'fcd7507b030')
-        self.assertEqual(plan['bytes'], 560 + 2528373448)
-
-    def test_resolved_entry_omits_encoder_until_installed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for mid, names in PACK_STUBS.items():
-                stub_install(root, mid, names)
-            reg = Models(root).resolved_entry('image-sdxl-realvis')
-            self.assertNotIn(FACEID_CLIP_COMPONENT, reg['components'])
-            self.assertIn('ip-adapter-faceid', reg['components'])
-            stub_install(root, 'image-sdxl-faceid-clip-vith',
-                         ['models/image_encoder/config.json',
-                          'models/image_encoder/model.safetensors'])
-            reg = Models(root).resolved_entry('image-sdxl-realvis')
-            self.assertEqual(
-                reg['components'][FACEID_CLIP_COMPONENT],
-                str(root / 'image-sdxl-faceid-clip-vith'
-                    / 'models' / 'image_encoder'
-                    / 'model.safetensors'))
 
 
 class DeluxeTokens:
@@ -4303,18 +3484,6 @@ def deluxe_tokens(seq=5, hidden=16, value=0.5):
     return DeluxeTokens([[[value] * hidden for _ in range(seq)]])
 
 
-class FaceIdClipEmbedsTests(unittest.TestCase):
-    def test_row_rule_zeros_negative_real_positive(self):
-        tokens = deluxe_tokens()
-        clip = faceid_clip_embeds(tokens, FakeTorch)
-        self.assertEqual(clip.shape, (2, 1, 5, 16))
-        self.assertEqual(clip.data[0],
-                         _zeros_like_data(tokens.data))
-        self.assertEqual(clip.data[1], tokens.data)
-
-    def test_bad_token_shape_is_a_stated_failure(self):
-        with self.assertRaisesRegex(SwapError, 'hidden states'):
-            faceid_clip_embeds(DeluxeTokens([0.1] * 16), FakeTorch)
 
 
 class _RecordingGeneratePipe:
@@ -4335,323 +3504,8 @@ class _RecordingGeneratePipe:
         self.scale = scale
 
 
-class FaceIdDeluxeWiringTests(unittest.TestCase):
-    """The deluxe wiring at the adapter boundary: encoder
-    installed -> the Plus projection is KEPT and wired per
-    reference job (clip_embeds by the row rule, shortcut on, the
-    path named on the adapter); encoder absent -> the PR #67
-    plain swap, exactly as before; deluxe failure -> a stated
-    SwapError and the pipe is never called."""
-
-    def setUp(self):
-        import sys
-        from unittest import mock
-        self.mock = mock
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        folder = Path(self.temp.name) / 'faceid'
-        folder.mkdir()
-        (folder / FACEID_WEIGHT).write_bytes(b'x')
-        (folder / FACEID_LORA).write_bytes(b'x')
-        self.ip_path = str(folder / FACEID_WEIGHT)
-        embeddings = SimpleNamespace(
-            IPAdapterFaceIDImageProjection=
-            IPAdapterFaceIDImageProjection)
-        self.modules = {
-            'diffusers': SimpleNamespace(),
-            'diffusers.models': SimpleNamespace(),
-            'diffusers.models.embeddings': embeddings}
-
-    def make_pipe(self, layers):
-        multi = MultiIPAdapterImageProjection(layers)
-        return SimpleNamespace(
-            unet=SimpleNamespace(encoder_hid_proj=multi)), multi
-
-    def make_adapter(self, clip_path=None, tokens=None):
-        adapter = SdxlAdapter()
-        adapter._load_ctx = {'checkpoint': 'ckpt', 'loader': {},
-                             'controlnet_path': None,
-                             'ip_path': self.ip_path,
-                             'clip_path': clip_path}
-        if tokens is not None:
-            adapter._clip_tokens = lambda ref: tokens
-        return adapter
-
-    def test_clip_encoder_folder_resolution(self):
-        root = Path(self.temp.name) / 'enc'
-        folder = root / 'models' / 'image_encoder'
-        folder.mkdir(parents=True)
-        (folder / 'config.json').write_bytes(b'{}')
-        weight = folder / 'model.safetensors'
-        weight.write_bytes(b'x')
-        self.assertEqual(clip_encoder_folder(weight), folder)
-        self.assertEqual(clip_encoder_folder(folder), folder)
-        self.assertEqual(clip_encoder_folder(root), folder)
-        self.assertIsNone(
-            clip_encoder_folder(Path(self.temp.name) / 'nope'))
-
-    def test_deluxe_present_keeps_plus_and_wires(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        tokens = deluxe_tokens()
-        adapter = self.make_adapter(clip_path='enc', tokens=tokens)
-        adapter._apply_faceid_projection(pipe, self.ip_path)
-        # Kept, not swapped: the same Plus layer, deluxe armed,
-        # nothing recorded yet (the record is per reference job).
-        self.assertIs(multi.image_projection_layers[0], plus)
-        self.assertTrue(adapter._deluxe_available)
-        self.assertIsNone(adapter.faceid_projection)
-        import sys
-        with self.mock.patch.dict(sys.modules,
-                                  {'torch': FakeTorch}):
-            adapter._wire_deluxe_projection(pipe, 'ref.png')
-        clip = plus.clip_embeds
-        self.assertEqual(clip.shape, (2, 1, 5, 16))
-        self.assertEqual(clip.data[0], _zeros_like_data(tokens.data))
-        self.assertEqual(clip.data[1], tokens.data)
-        self.assertTrue(plus.shortcut)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_PLUS)
-        self.assertIn('deluxe clip wired', adapter.faceid_projection)
-
-    def test_deluxe_absent_plain_swap_exactly_as_before(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter(clip_path=None)
-        adapter._faceid_image_proj_state_dict = (
-            lambda folder, weight_name:
-            plus_shaped_image_proj_sd())
-        import sys
-        with self.mock.patch.dict(sys.modules, self.modules):
-            with self.assertLogs('studio_model_swap',
-                                 level='WARNING'):
-                adapter._apply_faceid_projection(pipe, self.ip_path)
-        self.assertIsInstance(multi.image_projection_layers[0],
-                              IPAdapterFaceIDImageProjection)
-        self.assertFalse(adapter._deluxe_available)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_PLAIN)
-
-    def test_deluxe_shape_mismatch_is_a_stated_failure(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        plus.proj_in = SimpleNamespace(in_features=99)
-        plus.parameters = lambda: iter(
-            [SimpleNamespace(dtype='fp16', device='cpu')])
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter(clip_path='enc',
-                                    tokens=deluxe_tokens(hidden=16))
-        import sys
-        with self.mock.patch.dict(sys.modules,
-                                  {'torch': FakeTorch}):
-            with self.assertRaisesRegex(SwapError, 'expects 99'):
-                adapter._wire_deluxe_projection(pipe, 'ref.png')
-        self.assertIsNone(plus.clip_embeds)
-        self.assertFalse(getattr(plus, 'shortcut', False))
-        self.assertIsNone(adapter.faceid_projection)
-
-    def make_generate_adapter(self, pipe, tokens=None,
-                              tokens_error=None):
-        adapter = SdxlAdapter()
-        adapter.pipe = pipe
-        adapter.loaded = 'image-sdxl-realvis'
-        adapter.pipe_variant = 'plain'
-        adapter.ip_loaded = True
-        # The resident build this helper models IS a faceid
-        # build (PR #70's build key): say so in the state field,
-        # or generate() would re-key it and rebuild.
-        adapter._build_faceid = True
-        adapter._deluxe_available = True
-        adapter._load_ctx = {'checkpoint': 'ckpt', 'loader': {},
-                             'controlnet_path': None,
-                             'ip_path': self.ip_path,
-                             'clip_path': 'enc'}
-        adapter._face_embedding = lambda ref: [0.02] * 512
-        if tokens_error is not None:
-            def boom(ref):
-                raise SwapError(tokens_error)
-            adapter._clip_tokens = boom
-        elif tokens is not None:
-            adapter._clip_tokens = lambda ref: tokens
-        return adapter
-
-    def test_deluxe_generate_wires_and_names_the_path(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe = _RecordingGeneratePipe([plus])
-        adapter = self.make_generate_adapter(
-            pipe, tokens=deluxe_tokens())
-        import sys
-        with self.mock.patch.dict(sys.modules,
-                                  {'torch': FakeTorch}):
-            image = adapter.generate('a portrait',
-                                     reference_image='ref.png')
-        self.assertEqual(image, 'img')
-        self.assertEqual(len(pipe.calls), 1)
-        self.assertIn('ip_adapter_image_embeds', pipe.calls[0])
-        self.assertEqual(plus.clip_embeds.shape, (2, 1, 5, 16))
-        self.assertTrue(plus.shortcut)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_PLUS)
-
-    def test_deluxe_failure_in_generate_never_reaches_the_pipe(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe = _RecordingGeneratePipe([plus])
-        adapter = self.make_generate_adapter(
-            pipe, tokens_error='deluxe FaceID CLIP encode failed: '
-                               'boom')
-        import sys
-        with self.mock.patch.dict(sys.modules,
-                                  {'torch': FakeTorch}):
-            with self.assertRaisesRegex(SwapError, 'CLIP encode '
-                                                 'failed'):
-                adapter.generate('a portrait',
-                                 reference_image='ref.png')
-        self.assertEqual(pipe.calls, [])
-        self.assertIsNone(plus.clip_embeds)
-        self.assertIsNone(adapter.faceid_projection)
 
 
-class FaceIdDeluxeDevicePlacementTests(unittest.TestCase):
-    """PR #69: clip_embeds must travel at CALL time. The pipe
-    runs under model CPU offload -- the layer's parameters move
-    to the execution device as the module runs, but a plain
-    attribute never rides along, so the wiring-time cast left
-    clip_embeds on CPU and proj_in's addmm died on the device
-    mismatch (live job ea7a04dc). The stand-in Plus layer
-    models exactly that choreography: its weight tag sits on
-    'cpu' at wiring, the incoming ID entry arrives tagged
-    'cuda:0', and the forward enforces the device contract
-    verbatim. The adapter's alignment pre-hook is the only
-    thing that can close the gap, and its lifecycle (re-wire /
-    plain swap / unload) must never stack or leak hooks."""
-
-    def setUp(self):
-        import sys
-        from unittest import mock
-        self.mock = mock
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        folder = Path(self.temp.name) / 'faceid'
-        folder.mkdir()
-        (folder / FACEID_WEIGHT).write_bytes(b'x')
-        (folder / FACEID_LORA).write_bytes(b'x')
-        self.ip_path = str(folder / FACEID_WEIGHT)
-
-    def make_pipe(self, layers):
-        multi = MultiIPAdapterImageProjection(layers)
-        return SimpleNamespace(
-            unet=SimpleNamespace(encoder_hid_proj=multi)), multi
-
-    def make_adapter(self, clip_path='enc'):
-        adapter = SdxlAdapter()
-        adapter._load_ctx = {'checkpoint': 'ckpt', 'loader': {},
-                             'controlnet_path': None,
-                             'ip_path': self.ip_path,
-                             'clip_path': clip_path}
-        adapter._clip_tokens = lambda ref: deluxe_tokens()
-        return adapter
-
-    def wire(self, adapter, pipe):
-        import sys
-        with self.mock.patch.dict(sys.modules,
-                                  {'torch': FakeTorch}):
-            adapter._wire_deluxe_projection(pipe, 'ref.png')
-
-    def cuda_entry(self):
-        import sys
-        with self.mock.patch.dict(sys.modules,
-                                  {'torch': FakeTorch}):
-            entry = faceid_embeds_entry([0.01] * 512, FakeTorch)
-        # The pipeline places its tensors on the execution
-        # device/dtype before the UNet call: the entry arrives
-        # on cuda:0 fp16 even though it was built on CPU.
-        return entry.to(dtype='float16', device='cuda:0')
-
-    def test_call_aligns_clip_embeds_after_the_offload_flip(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter()
-        adapter._apply_faceid_projection(pipe, self.ip_path)
-        self.assertTrue(adapter._deluxe_available)
-        self.wire(adapter, pipe)
-        # One hook, on the layer and on the adapter's books.
-        self.assertEqual(len(plus._forward_pre_hooks), 1)
-        self.assertEqual(len(adapter._deluxe_hooks), 1)
-        # Wiring-time placement: the layer legitimately sits on
-        # CPU under offload, so the cast lands there -- this is
-        # the exact state the live job died in.
-        self.assertEqual(plus.clip_embeds.device, 'cpu')
-        # The call: forward is reached with clip_embeds aligned
-        # to the incoming entry's device AND dtype.
-        result = multi([self.cuda_entry()])
-        self.assertEqual(result[0][0], 'plus-projected')
-        self.assertIs(result[0][1], plus.clip_embeds)
-        self.assertEqual(plus.clip_embeds.device, 'cuda:0')
-        self.assertEqual(plus.clip_embeds.dtype, 'float16')
-
-    def test_without_the_hook_the_flip_is_the_live_error(self):
-        # Negative control at the stand-in boundary: assign the
-        # way PR #68 did (no hook) and the flipped call dies
-        # with the live job's error, verbatim.
-        plus = IPAdapterFaceIDPlusImageProjection()
-        import sys
-        with self.mock.patch.dict(sys.modules,
-                                  {'torch': FakeTorch}):
-            plus.clip_embeds = faceid_clip_embeds(
-                deluxe_tokens(), FakeTorch)
-        plus.shortcut = True
-        self.assertEqual(plus.clip_embeds.device, 'cpu')
-        with self.assertRaisesRegex(RuntimeError,
-                                    'same device.*mat1 is on '
-                                    'cpu.*cuda:0'):
-            plus(self.cuda_entry())
-
-    def test_rewire_replaces_hooks_instead_of_stacking(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter()
-        self.wire(adapter, pipe)
-        self.wire(adapter, pipe)
-        self.assertEqual(len(plus._forward_pre_hooks), 1)
-        self.assertEqual(len(adapter._deluxe_hooks), 1)
-
-    def test_unload_removes_every_hook(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter()
-        adapter.loaded = 'image-sdxl-realvis'
-        self.wire(adapter, pipe)
-        self.assertEqual(len(plus._forward_pre_hooks), 1)
-        adapter.unload('image-sdxl-realvis')
-        self.assertEqual(plus._forward_pre_hooks, [])
-        self.assertEqual(adapter._deluxe_hooks, [])
-
-    def test_plain_swap_registers_no_hooks(self):
-        plus = IPAdapterFaceIDPlusImageProjection()
-        pipe, multi = self.make_pipe([plus])
-        adapter = self.make_adapter(clip_path=None)
-        adapter._faceid_image_proj_state_dict = (
-            lambda folder, weight_name:
-            plus_shaped_image_proj_sd())
-        embeddings = SimpleNamespace(
-            IPAdapterFaceIDImageProjection=
-            IPAdapterFaceIDImageProjection)
-        modules = {'diffusers': SimpleNamespace(),
-                   'diffusers.models': SimpleNamespace(),
-                   'diffusers.models.embeddings': embeddings}
-        import sys
-        with self.mock.patch.dict(sys.modules, modules):
-            with self.assertLogs('studio_model_swap',
-                                 level='WARNING'):
-                adapter._apply_faceid_projection(pipe,
-                                                 self.ip_path)
-        self.assertEqual(adapter.faceid_projection,
-                         FACEID_PROJECTION_PLAIN)
-        self.assertEqual(adapter._deluxe_hooks, [])
-        plain = multi.image_projection_layers[0]
-        self.assertIsInstance(plain,
-                              IPAdapterFaceIDImageProjection)
-        self.assertEqual(
-            getattr(plain, '_forward_pre_hooks', []), [])
 
 
 class FaceIdDeluxeRealStackTests(unittest.TestCase):

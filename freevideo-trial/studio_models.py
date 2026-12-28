@@ -79,43 +79,15 @@ CATALOG={
  # program's no-SDXL-LoRA scope is about identity/training LoRAs.
  # 'file' names the primary weights file (the installed record
  # path); 'files' pins the exact download set for plan().
- 'image-sdxl-ipadapter-faceid':dict(engine='image-sdxl',name='SDXL · IP-Adapter FaceID Plus v2 (identity)',repo='h94/IP-Adapter-FaceID',revision='43907e6f44d079bf1a9102d9a6e56aef7a219bae',file='ip-adapter-faceid-plusv2_sdxl.bin',files=['ip-adapter-faceid-plusv2_sdxl.bin','ip-adapter-faceid-plusv2_sdxl_lora.safetensors'],license='Apache 2.0 (adapter code); checkpoint terms per model card',gpu_mib=1200,kind='image',adapter='sdxl-diffusers',precision='fp16',loader={'offload':'model-cpu-offload','text_encoders':'cpu'},component='ip-adapter-faceid'),
- # The DELUXE half of FaceID Plus v2 (PR: deluxe FaceID build,
- # Eli-approved 2026-12-24 after the plain projection's live
- # identity grip proved weak): the CLIP ViT-H/14 image encoder
- # whose penultimate hidden states the Plus projection's
- # resampler attends to (its clip_embeds -- the attribute
- # diffusers 0.40 never assigns; the adapter wires it per
- # reference job in studio_model_swap). SOURCE VERIFIED against
- # the repo's own HF API listing + the pinned config.json on
- # 2026-12-24: h94/IP-Adapter @ 018e4027, subfolder
- # models/image_encoder -- CLIPVisionModelWithProjection,
- # hidden_size 1280, 32 layers, patch 14, image 224 (the
- # clip_config declared below, asserted by the catalog tests).
- # The sibling sdxl_models/image_encoder was REJECTED as the
- # source: its config is hidden_size 1664 (the ViT-bigG text-side
- # tower), which the Plus proj_in (2048x1280) cannot consume.
- # 'files' pins exactly the pair CLIPVisionModelWithProjection
- # .from_pretrained consumes: models/image_encoder/config.json
- # (560 B) + models/image_encoder/model.safetensors
- # (2,528,373,448 B, sha256 6ca9667da1ca9e0b0f75e46bb030f7e01
- # 1f44f86cbfb8d5a36590fcd7507b030); total 2,528,374,008 B.
- # The folder ships NO preprocessor_config.json, so the adapter
- # builds its CLIPImageProcessor from the pinned config's
- # image_size + the standard CLIP normalization constants --
- # deterministic, no extra download. OPTIONAL component: SDXL
- # jobs resolve and run without it (the PR #67 plain-projection
- # downgrade stands); resolved_entry omits it from the resolved
- # components when no install record exists, and the adapter
- # records on every job which identity path it took. It runs
- # CPU-side and short-lived (encode once per reference, tokens
- # cached), never through ModelResidency, so gpu_mib=0 is
- # literal; its real footprint is system RAM (fp32 weights),
- # declared ram_mib.
- 'image-sdxl-faceid-clip-vith':dict(engine='image-sdxl',name='SDXL · FaceID Plus CLIP ViT-H/14 image encoder (deluxe identity)',repo='h94/IP-Adapter',revision='018e402774aeeddd60609b4ecdb7e298259dc729',file='models/image_encoder/model.safetensors',files=['models/image_encoder/config.json','models/image_encoder/model.safetensors'],license='Apache 2.0 (adapter code); checkpoint terms per model card',gpu_mib=0,ram_mib=3072,kind='image',adapter='sdxl-diffusers',precision='fp32',loader={'offload':'cpu','runtime':'clip-image-encoder'},component='faceid-clip-encoder',optional=True,clip_config={'hidden_size':1280,'image_size':224,'patch_size':14,'num_hidden_layers':32,'projection_dim':1024}),
- # --- PuLID identity (PR #91, 2026-12-26): the SECOND SDXL
- # identity route, added beside FaceID under Eli's side-by-side
- # law -- FaceID's rows and paths are untouched, a job selects
+ # (The FaceID rows that stood here -- the Plus v2 adapter
+ # and its deluxe CLIP ViT-H encoder -- were removed with
+ # the FaceID route in PR #107, Eli's order 2026-12-28.
+ # Their installed files stay loose on disk; nothing reads
+ # them.)
+ # --- PuLID identity (PR #91, 2026-12-26): added as the
+ # SECOND SDXL identity route beside FaceID under Eli's
+ # side-by-side law; since PR #107 removed FaceID it is the
+ # ONLY identity route -- a job selects
  # exactly one route (settings.identity_route), and the study
  # behind the choice is research_notes/sdxl-proper-use-study-
  # 20261226-1103/report.md section 4.4 (PuLID: top-tier identity
@@ -419,13 +391,13 @@ class Models:
   for an SDXL checkpoint with every catalog id replaced by the
   installed file path from this root's install records (the Studio
   data tree). paths becomes the checkpoint's own installed path;
-  each declared component (IP-Adapter FaceID, OpenPose ControlNet)
+  each declared component (OpenPose ControlNet)
   resolves to its component row's installed path. Strict: a
   component that is not installed, or whose installed file is gone,
   raises ValueError naming the component and its catalog id, so the
   caller fails the job clean before any load -- nothing ever falls
   back to a catalog id or a guessed path. The one exception is a
-  component row marked optional (the deluxe FaceID CLIP encoder):
+  component row marked optional (the PuLID pair):
   with no install record it is OMITTED from the resolved components
   -- the adapter reads the omission as 'deluxe unavailable' and
   records the fallback identity path on the job; a record whose
@@ -437,10 +409,10 @@ class Models:
   def installed_path(cid,component):
    record=self.state['installed'].get(cid)
    if not record:
-    # An OPTIONAL component (the deluxe FaceID CLIP encoder) is
-    # simply absent from the resolved entry when it has no
-    # install record: the adapter reads that absence as 'deluxe
-    # unavailable' and takes the named fallback path. A record
+    # An OPTIONAL component (the PuLID pair) is simply
+    # absent from the resolved entry when it has no install
+    # record: the adapter reads that absence at job time and
+    # refuses by name when a job selects the route. A record
     # that exists but whose file is gone is a corrupt install
     # and still fails strict, optional or not.
     if CATALOG[cid].get('optional'):return None
