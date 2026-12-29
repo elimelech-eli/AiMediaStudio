@@ -212,7 +212,17 @@ _FRAMES = re.compile(r'frame=\s*(\d+)')
 def probe(path, ffmpeg):
     """Width/height/fps/duration/frames for a video file, from
     the bundled ffmpeg's own output. Frames are counted with a
-    null decode (which also proves the file decodes)."""
+    null decode (which also proves the file decodes): the
+    decode's final status line carries the frame total.
+
+    The count run's shape is load-bearing (PR #116, the first
+    real job's finding): NO '-v error' -- it suppresses the
+    status line this parses -- and NO '-count_frames' -- the
+    option was removed in ffmpeg 7, where the run dies on an
+    unrecognized option before decoding anything. The shipped
+    probe carried both, so it failed on every real file while
+    every unit test stubbed it; the real-ffmpeg test in
+    test_studio_video_polish now stands where the stub stood."""
     banner = subprocess.run([str(ffmpeg), '-hide_banner', '-i', str(path)],
                             capture_output=True, text=True, timeout=120,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -224,8 +234,8 @@ def probe(path, ffmpeg):
     seconds = None
     if duration:
         seconds = int(duration.group(1)) * 3600 + int(duration.group(2)) * 60 + float(duration.group(3))
-    count = subprocess.run([str(ffmpeg), '-v', 'error', '-i', str(path), '-map', '0:v:0',
-                            '-count_frames', '-f', 'null', '-'],
+    count = subprocess.run([str(ffmpeg), '-i', str(path), '-map', '0:v:0',
+                            '-f', 'null', '-'],
                            capture_output=True, text=True, timeout=3600,
                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     frames = _FRAMES.findall(count.stderr or '')
