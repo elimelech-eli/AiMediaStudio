@@ -1980,7 +1980,9 @@ class WanAdapter:
         return self.pipe is not None and self.loaded == model_id
 
     def generate_segment(self, prompt, image=None,
-                         negative_prompt='', seed=None, **overrides):
+                         negative_prompt='', seed=None,
+                         lora_path=None, lora_scale=1.0,
+                         **overrides):
         """One segment's frames through the resident pipeline.
 
         image=None is text-to-video; an image makes it
@@ -2114,7 +2116,47 @@ class WanAdapter:
             'denoising steps at %dx%d, %d frames'
             % (steps_total, int(opts['width']),
                int(opts['height']), int(opts['num_frames'])))
-        frames = self.pipe(**kwargs).frames[0]
+        # Per-job LoRA (PR #118): the pipeline is RESIDENT and
+        # shared, so a job's LoRA loads for this call and comes
+        # off in the finally on EVERY exit -- success, failure,
+        # cooperative abort -- because a leaked adapter would
+        # silently contaminate the next job's render. The load
+        # itself is a stated refusal before any step runs (a
+        # file in a format this build cannot consume -- e.g. a
+        # ComfyUI-ecosystem release awaiting conversion -- fails
+        # named here, never as a quietly un-LoRA'd generation),
+        # and a half-load is cleaned up before the refusal
+        # propagates. The scale is applied per job via
+        # set_adapters, never inherited from a previous job.
+        lora_loaded = False
+        if lora_path is not None:
+            try:
+                self.pipe.load_lora_weights(
+                    lora_path, adapter_name='job_lora')
+                self.pipe.set_adapters(
+                    ['job_lora'],
+                    adapter_weights=[float(lora_scale)])
+            except Exception as exc:
+                try:
+                    self.pipe.unload_lora_weights()
+                except Exception:
+                    pass
+                raise SwapError(
+                    'Wan 2.2 LoRA failed to load (%s): %s; the '
+                    'job does not generate without the LoRA it '
+                    'named' % (lora_path, exc))
+            lora_loaded = True
+            self._report('LoRA loaded for this job: %s at '
+                         'scale %.3g' % (lora_path,
+                                         float(lora_scale)))
+        try:
+            frames = self.pipe(**kwargs).frames[0]
+        finally:
+            if lora_loaded:
+                try:
+                    self.pipe.unload_lora_weights()
+                except Exception:
+                    pass
         self._report('pipeline call returned: sampling and '
                      'decode complete')
         return frames

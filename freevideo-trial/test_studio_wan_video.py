@@ -1239,5 +1239,89 @@ class WanLegacyGoldenTests(WanVideoCase):
                                   if k != 'settings'})
 
 
+class HopLoraPipe:
+    """A recording pipe for the Wan LoRA hop: the LoRA surface
+    plus a plain call returning one frame list."""
+
+    def __init__(self):
+        self.calls = []
+
+    def load_lora_weights(self, path, adapter_name=None):
+        self.calls.append(('load', path, adapter_name))
+
+    def set_adapters(self, names, adapter_weights=None):
+        self.calls.append(('set', list(names),
+                           list(adapter_weights or [])))
+
+    def unload_lora_weights(self):
+        self.calls.append(('unload',))
+
+    def __call__(self, **kwargs):
+        self.calls.append(('call',))
+        return SimpleNamespace(frames=[['frame']])
+
+
+@unittest.skipUnless(REAL_PIL, 'frame execution needs a real Pillow')
+class WanLoraHopTests(WanVideoCase):
+    """PR #118, the full hop: a Wan job naming a catalog LoRA
+    dispatches through the real queue and Studio, the REAL
+    WanAdapter loads it onto the recording pipe at the job's
+    scale and unloads it after, and the job record names the
+    LoRA, its scale and the verified SHA."""
+
+    def setUp(self):
+        super().setUp()
+        # The REAL adapter builds the job's seed generator from
+        # torch; the bare test env has none. The stand-in covers
+        # exactly that surface (the WanCancelTests pattern).
+        class FakeGenerator:
+            def __init__(self, device=None):
+                self.device = device
+
+            def manual_seed(self, seed):
+                self.seed = seed
+                return self
+
+        self.torch_patch = mock.patch.dict(
+            sys.modules,
+            {'torch': SimpleNamespace(Generator=FakeGenerator)})
+        self.torch_patch.start()
+        self.addCleanup(self.torch_patch.stop)
+        self.pipe = HopLoraPipe()
+        self.residency.adapter = SteppingWanAdapter(self.pipe)
+        import hashlib
+        body = b'wan-lora-bytes'
+        lora_file = self.root / 'lusty-5b.safetensors'
+        lora_file.write_bytes(body)
+        self.entry = {'id': 'lusty-5b', 'name': 'lusty-5b',
+                      'path': str(lora_file), 'bytes': len(body),
+                      'sha256': hashlib.sha256(body).hexdigest(),
+                      'source': 'external',
+                      'arch': 'wan22_ti2v_5b'}
+        root = self.queue.training.root
+        root.mkdir(parents=True, exist_ok=True)
+        (root / 'catalog.json').write_text(
+            json.dumps([self.entry]), encoding='utf-8')
+
+    def test_wan_lora_job_rides_and_records(self):
+        submitted = self.queue.enqueue(
+            self.workspace, 'video',
+            dict(owner='user', prompt='a clip', model_id=WAN_ID,
+                 image='frame.png', seed=7, lora='lusty-5b',
+                 lora_scale=1.0))
+        self.queue.tick()
+        row = self.wait_job(submitted['id'])
+        self.assertEqual(row['status'], 'completed')
+        self.assertEqual(
+            self.pipe.calls,
+            [('load', self.entry['path'], 'job_lora'),
+             ('set', ['job_lora'], [1.0]),
+             ('call',),
+             ('unload',)])
+        self.assertEqual(row['lora'], 'lusty-5b')
+        self.assertEqual(row['lora_scale'], 1.0)
+        self.assertEqual(row['lora_sha256'], self.entry['sha256'])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1190,6 +1190,12 @@ class Studio:
         value=dict(prompt=prompt,seed=seed,model_id=model_id,image=frame_ref,task='ti2v')
         for key in ('width','height','fps','steps','num_frames','guidance','negative_prompt'):
             if options.get(key) is not None:value[key]=options[key]
+        # The LoRA stamps the queue resolver verified (PR #118)
+        # ride value into finish_wan_video; value is built field
+        # by field here, so they are threaded explicitly -- an
+        # unstamped lora id in options rides nothing.
+        if options.get('_lora_path'):
+            value['_lora_path']=options['_lora_path'];value['_lora_sha256']=options.get('_lora_sha256');value['lora']=options.get('lora');value['lora_scale']=options.get('lora_scale',1.0)
         if value.get('num_frames') is None and options.get('frames') is not None:value['num_frames']=options['frames']
         if value.get('guidance') is None and options.get('guidance_scale') is not None:value['guidance']=options['guidance_scale']
         identifier=options.get('_queued_id') or time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
@@ -1294,6 +1300,12 @@ class Studio:
             call=dict(prompt=value['prompt'],image=frame,seed=value['seed'])
             for key in ('width','height','num_frames','fps','steps','guidance','negative_prompt'):
                 if value.get(key) is not None:call[key]=value[key]
+            # Per-job LoRA (PR #118): the queue resolver's
+            # verified stamps thread into the adapter call; the
+            # adapter loads the file for this generation only
+            # and unloads it in its finally.
+            if value.get('_lora_path'):
+                call['lora_path']=value['_lora_path'];call['lora_scale']=value.get('lora_scale',1.0)
             # Heartbeat wiring (PR #88): the adapter's progress
             # hook lands in the events log under THIS job, so a
             # running Wan generation reports its stage/step as
@@ -1327,6 +1339,11 @@ class Studio:
             adapter.write_segment(result,folder)
             if not (folder/'video.mp4').is_file():raise ValueError('Wan adapter finished without producing video.mp4')
             row.update(status='completed')
+            if value.get('_lora_path'):
+                # The record names what rode (PR #118), like
+                # the H3 route's record: id, scale, and the
+                # catalog-pinned SHA the dispatch verified.
+                row['lora']=value.get('lora');row['lora_scale']=float(value.get('lora_scale',1.0));row['lora_sha256']=value.get('_lora_sha256')
             self._polish_completed_video(folder,row)
         except Exception as exc:
             if getattr(adapter,'abort_event',None) is not None and adapter.abort_event.is_set():
