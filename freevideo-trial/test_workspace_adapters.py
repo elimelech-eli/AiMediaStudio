@@ -8,7 +8,7 @@ class AdapterTests(unittest.TestCase):
   from PIL import Image
   with tempfile.TemporaryDirectory(dir=Path(__file__).parent/'tmp') as tmp:
    root=Path(tmp);store=WorkspaceStore(root/'work');atomic(store.root/'migration.json',{'state':'complete'});hub=StudioHub(store.root);source=root/'reference.png';Image.new('RGB',(8,8),'red').save(source)
-   asset=hub.store.import_file('free-work',source);hub.queue.enqueue('free-work','video',{'prompt':'Pending render'})
+   asset=hub.store.import_file('free-work',source);hub.queue.enqueue('free-work','video',{'prompt':'Pending render','owner':'user'})
    result=hub.mutate_asset('free-work',{'action':'use','id':asset['id']});self.assertTrue(result['image'].endswith('.png'))
    with self.assertRaisesRegex(ValueError,'active workspace'):hub.mutate_asset('free-work',{'action':'trash','id':asset['id']})
  def test_workspace_paths_are_owned_by_request_and_worker(self):

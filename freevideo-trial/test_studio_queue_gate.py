@@ -132,7 +132,7 @@ class QueueGateSwapOrderingTests(unittest.TestCase):
         self.preload_sdxl()
         self.assertEqual(self.card.used(), 7605)
         submitted = self.queue.enqueue(
-            self.w, 'video', dict(prompt='A clip', model_id=WAN))
+            self.w, 'video', dict(owner='user',prompt='A clip', model_id=WAN))
         self.assertFalse(JobQueue.available_gpu(self.queue,
                                                 self.row(submitted)))
         self.queue.tick()
@@ -148,7 +148,7 @@ class QueueGateSwapOrderingTests(unittest.TestCase):
         self.sdxl.footprint = 6000  # gate's legacy need fits alongside
         self.preload_sdxl()
         submitted = self.queue.enqueue(
-            self.w, 'image', dict(prompt='A portrait', model_id=SDXL))
+            self.w, 'image', dict(owner='user',prompt='A portrait', model_id=SDXL))
         self.queue.tick()
         job = self.row(submitted)
         self.assertEqual(job['status'], 'running')
@@ -162,7 +162,7 @@ class QueueGateSwapOrderingTests(unittest.TestCase):
         # dispatches once the pressure actually clears.
         self.card.external = 7605
         submitted = self.queue.enqueue(
-            self.w, 'video', dict(prompt='A clip', model_id=WAN))
+            self.w, 'video', dict(owner='user',prompt='A clip', model_id=WAN))
         self.queue.tick()
         self.queue.tick()
         job = self.row(submitted)
@@ -184,7 +184,7 @@ class QueueGateSwapOrderingTests(unittest.TestCase):
         self.preload_sdxl()
         self.card.external = 7000  # used 7605 before, 7000 after evict
         submitted = self.queue.enqueue(
-            self.w, 'video', dict(prompt='A clip', model_id=WAN))
+            self.w, 'video', dict(owner='user',prompt='A clip', model_id=WAN))
         self.queue.tick()
         job = self.row(submitted)
         self.assertEqual(job['status'], 'queued')
@@ -205,7 +205,7 @@ class QueueGateSwapOrderingTests(unittest.TestCase):
         self.preload_sdxl()
         self.queue.available_gpu = lambda row: False
         submitted = self.queue.enqueue(
-            self.w, 'video', dict(prompt='A clip'))
+            self.w, 'video', dict(owner='user',prompt='A clip'))
         self.queue.tick()
         job = self.row(submitted)
         self.assertEqual(job['status'], 'queued')
@@ -226,7 +226,7 @@ class QueueGateSwapOrderingTests(unittest.TestCase):
                              'resume_c': 74},
             state=lambda: {})
         submitted = self.queue.enqueue(
-            self.w, 'video', dict(prompt='A clip', model_id=WAN))
+            self.w, 'video', dict(owner='user',prompt='A clip', model_id=WAN))
         self.queue.tick()
         job = self.row(submitted)
         self.assertEqual(job['status'], 'queued')
@@ -242,7 +242,7 @@ class QueueGateSwapOrderingTests(unittest.TestCase):
         self.queue.available_gpu = lambda row: True
         submitted = self.queue.enqueue(
             self.w, 'image',
-            dict(prompt='A portrait', model_id='no-such-model'))
+            dict(owner='user',prompt='A portrait', model_id='no-such-model'))
         self.queue.tick()
         job = self.row(submitted)
         self.assertEqual(job['status'], 'failed')
@@ -263,7 +263,7 @@ class QueueGateSwapOrderingTests(unittest.TestCase):
             ensure=lambda mid, e: None)
         self.queue.available_gpu = lambda row: True
         submitted = self.queue.enqueue(
-            self.w, 'video', dict(prompt='A clip', model_id=WAN))
+            self.w, 'video', dict(owner='user',prompt='A clip', model_id=WAN))
         self.queue.tick()
         job = self.row(submitted)
         self.assertEqual(job['status'], 'failed')

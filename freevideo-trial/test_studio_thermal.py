@@ -91,7 +91,7 @@ class QueueThermalTests(unittest.TestCase):
    cancel=lambda:None,cancel_image=lambda:None,image_service=None)
   hub.studio=lambda w:st;self.queue=JobQueue(hub);self.queue.available_gpu=lambda row:True
  def submit(self):
-  return self.queue.enqueue(self.w,'video',dict(prompt='clip'))
+  return self.queue.enqueue(self.w,'video',dict(owner='user',prompt='clip'))
  def set_temp(self,temp):
   self.queue.thermal.sensor=FakeSensor([temp]*50)
  def test_dispatch_held_while_hot_then_starts(self):

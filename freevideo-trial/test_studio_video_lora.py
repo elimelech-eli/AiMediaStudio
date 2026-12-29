@@ -136,6 +136,7 @@ class VideoQueueLoraTests(unittest.TestCase):
         self.entries = {e['id']: e for e in entries}
 
     def dispatch(self, settings, engine='video'):
+        settings = dict(settings); settings.setdefault('owner', 'user')
         row = self.queue.enqueue(self.w, engine, settings)
         self.queue.tick()
         return next(j for j in self.queue.doc['jobs'] if j['id'] == row['id'])

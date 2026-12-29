@@ -160,14 +160,38 @@ class JobQueue:
   return drained
  def enqueue(self,w,engine,value):
   if engine not in PATHS:raise ValueError('Unsupported queued engine')
+  # Owner attribution (Eli's order, 2026-12-29): a job without
+  # an owner does not launch. Three jobs completed on
+  # 2026-12-28 with nobody able to say whose they were. The
+  # refusal lives HERE, at the single capture point every
+  # submission passes through -- Space, UI, API, scripts all
+  # funnel into enqueue -- and every retry re-enters through
+  # it carrying its stored settings, so a post-order row's
+  # retry inherits its owner by construction. The owner is the
+  # submitter's own statement: 'user' for a manual launch
+  # through the Space or UI, the launching girl's name
+  # otherwise. The server never invents one -- a client that
+  # forgets doesn't launch. Historical rows keep their blank;
+  # there is no backfill.
+  owner=value.get('owner') if isinstance(value,dict) else None
+  if not isinstance(owner,str) or not owner.strip():
+   raise ValueError("Jobs require an owner: name who launched this job ('user' for a manual launch through the Space or UI, otherwise the launching girl's name); a job without an owner does not launch")
+  owner=owner.strip()
   doc=self.hub.store.get(w)
   if doc.get('archived') or doc.get('deleted'):raise ValueError('Restore the project first')
   if w in self.hub.store.operation_pins:raise ValueError('Wait for the project file operation')
   if engine=='training':
    from studio_training import validate_params
    value=dict(validate_params(value,smoke=bool(value.get('smoke'))))
+   # validate_params builds a fresh dict from its own fields;
+   # the owner rides through it, not around it.
+   value['owner']=owner
    value['prompt']='LoRA training · '+value['trigger']+(' · smoke test' if value['smoke'] else '')
    value['model_spec']={'name':'AI-Toolkit · SDXL LoRA' if value.get('arch')=='sdxl' else 'AI-Toolkit · Qwen Image 2.1 LoRA','gpu_mib':7168}
+  if engine!='training':
+   # The recorded owner is the stripped statement, whatever
+   # padding the payload carried.
+   value=dict(value);value['owner']=owner
   prompt=value.get('text' if engine=='voice' else 'prompt')
   if not isinstance(prompt,str) or not prompt.strip():raise ValueError('Enter a prompt or script')
   with self.hub.gate,self.lock,self.hub.store.lock:
