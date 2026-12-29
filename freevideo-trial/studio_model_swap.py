@@ -1979,6 +1979,39 @@ class WanAdapter:
     def ready(self, model_id):
         return self.pipe is not None and self.loaded == model_id
 
+    def _lora_params_to_bf16(self):
+        """Upcast the injected adapter's weights to bf16;
+        return how many were cast (PR #119).
+
+        The transformer's fp8 STORAGE layerwise casting
+        (PR #89) swallows the PEFT adapter weights injected
+        by load_lora_weights: they land Float8_e4m3fn, and
+        PEFT's LoRA branch calls F.linear directly on them --
+        CUDA has no addmm kernel for fp8, so the first
+        denoising step dies NotImplementedError (canary job
+        62be937d, 2026-12-29). The base model handles its
+        own fp8 storage on its own path; the adapter branch
+        does not. Adapter weights are small and compute-
+        bound here, so bf16 is their working dtype. Only
+        parameters whose names carry 'lora_' are touched --
+        the base model's fp8 storage is never the target."""
+        try:
+            import torch
+        except Exception:
+            return 0
+        cast = 0
+        for attr in ('transformer', 'transformer_2'):
+            root = getattr(self.pipe, attr, None)
+            if root is None:
+                continue
+            for name, param in root.named_parameters():
+                if 'lora_' not in name:
+                    continue
+                if param.dtype != torch.bfloat16:
+                    param.data = param.data.to(torch.bfloat16)
+                    cast += 1
+        return cast
+
     def generate_segment(self, prompt, image=None,
                          negative_prompt='', seed=None,
                          lora_path=None, lora_scale=1.0,
@@ -2133,6 +2166,7 @@ class WanAdapter:
             try:
                 self.pipe.load_lora_weights(
                     lora_path, adapter_name='job_lora')
+                upcast = self._lora_params_to_bf16()
                 self.pipe.set_adapters(
                     ['job_lora'],
                     adapter_weights=[float(lora_scale)])
@@ -2147,8 +2181,9 @@ class WanAdapter:
                     'named' % (lora_path, exc))
             lora_loaded = True
             self._report('LoRA loaded for this job: %s at '
-                         'scale %.3g' % (lora_path,
-                                         float(lora_scale)))
+                         'scale %.3g; %d adapter weights cast '
+                         'to bf16' % (lora_path,
+                                      float(lora_scale), upcast))
         try:
             frames = self.pipe(**kwargs).frames[0]
         finally:

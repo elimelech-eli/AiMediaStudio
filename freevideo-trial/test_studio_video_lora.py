@@ -18,11 +18,13 @@ without it.
 """
 import hashlib
 import json
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import studio
 from studio_model_swap import SwapError, WanAbortError, WanAdapter
@@ -269,6 +271,38 @@ class VideoQueueLoraTests(unittest.TestCase):
         self.assertIn('minimax_h3', row['message'])
 
 
+class FakeLoraParam:
+    """A torch-parameter stand-in for the dtype tests:
+    dtype reads through .data the way a real tensor's does,
+    and .to() returns a new param of the target dtype."""
+
+    def __init__(self, dtype):
+        self._dtype = dtype
+
+    @property
+    def dtype(self):
+        return self._dtype
+
+    @property
+    def data(self):
+        return self
+
+    @data.setter
+    def data(self, value):
+        self._dtype = value._dtype
+
+    def to(self, dtype):
+        return FakeLoraParam(dtype)
+
+
+class FakeTransformer:
+    def __init__(self, params):
+        self._params = params
+
+    def named_parameters(self):
+        return iter(self._params)
+
+
 class RecordingLoraPipe:
     """A fake diffusers pipeline for the Wan adapter tests:
     records the LoRA surface calls in order, returns one
@@ -278,6 +312,7 @@ class RecordingLoraPipe:
         self.calls = []
         self.fail_load = fail_load
         self.fail_call = fail_call
+        self.transformer = None
 
     def load_lora_weights(self, path, adapter_name=None):
         self.calls.append(('load', path, adapter_name))
@@ -374,6 +409,56 @@ class WanAdapterLoraTests(unittest.TestCase):
         adapter = self._adapter(pipe)
         adapter.generate_segment('plain')
         self.assertEqual(pipe.calls, [('call',)])
+
+    def _fp8_pipe(self):
+        """A pipe whose transformer carries the canary's
+        shape (PR #119): the fp8 storage casting swallowed
+        the injected adapter weights, so the LoRA params sit
+        at float8 beside fp8 base weights."""
+        pipe = RecordingLoraPipe()
+        self.params = {
+            'blocks.0.attn1.lora_A.job_lora.weight':
+                FakeLoraParam('float8_e4m3fn'),
+            'blocks.0.attn1.lora_B.job_lora.weight':
+                FakeLoraParam('float8_e4m3fn'),
+            'blocks.0.attn2.lora_A.job_lora.weight':
+                FakeLoraParam('BF16'),
+            'blocks.0.attn1.to_q.weight':
+                FakeLoraParam('float8_e4m3fn')}
+        pipe.transformer = FakeTransformer(
+            list(self.params.items()))
+        return pipe
+
+    def test_lora_weights_cast_to_bf16_base_untouched(self):
+        pipe = self._fp8_pipe()
+        adapter = self._adapter(pipe)
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': SimpleNamespace(bfloat16='BF16')}):
+            adapter.generate_segment(
+                'a clip', lora_path='/loras/lusty.safetensors')
+        # Every adapter weight works in bf16 after the load...
+        self.assertEqual(
+            self.params['blocks.0.attn1.lora_A.job_lora.weight']
+            .dtype, 'BF16')
+        self.assertEqual(
+            self.params['blocks.0.attn1.lora_B.job_lora.weight']
+            .dtype, 'BF16')
+        # ...and the base model's fp8 storage is NOT the
+        # target: it stays exactly as the casting left it.
+        self.assertEqual(
+            self.params['blocks.0.attn1.to_q.weight'].dtype,
+            'float8_e4m3fn')
+        self.assertEqual(pipe.calls[-1], ('unload',))
+
+    def test_cast_count_names_only_the_fp8_adapter_weights(self):
+        pipe = self._fp8_pipe()
+        adapter = self._adapter(pipe)
+        with mock.patch.dict(
+                sys.modules,
+                {'torch': SimpleNamespace(bfloat16='BF16')}):
+            cast = adapter._lora_params_to_bf16()
+        self.assertEqual(cast, 2)
 
 
 if __name__ == '__main__':
