@@ -357,8 +357,25 @@ class RealProbeTests(unittest.TestCase):
     encoder and asserts probe() reads them true."""
 
     def _ffmpeg(self):
+        """A real ffmpeg, or the test FAILS -- never skips
+        (PR #117). A guard that goes silently green when its
+        tool is missing is the same shape as the defect it
+        guards: PR #116's deploy canary skipped both tests on
+        a bare PATH before passing genuinely with the bundled
+        binary added. Look on PATH, then at the Studio's
+        bundled locations inside the tree."""
         import shutil
-        return shutil.which('ffmpeg')
+        found = shutil.which('ffmpeg')
+        if found:
+            return found
+        here = Path(__file__).resolve().parent
+        for candidate in (here / 'runtime' / 'ffmpeg' / 'ffmpeg.exe',
+                          here / 'runtime' / 'ffmpeg' / 'ffmpeg'):
+            if candidate.is_file():
+                return str(candidate)
+        self.fail('RealProbeTests require a real ffmpeg (PATH or '
+                  'the Studio bundled runtime/ffmpeg) -- refusing '
+                  'to skip the probe guard silently')
 
     def _make_clip(self, folder, name, size, rate, seconds,
                    audio=False):
@@ -378,10 +395,21 @@ class RealProbeTests(unittest.TestCase):
         subprocess.run(args, check=True, capture_output=True)
         return target
 
+    def test_ffmpeg_absence_fails_loud(self):
+        # The fail-loud path itself, exercised (Kavya's review
+        # condition): with the PATH lookup and every bundled
+        # candidate made to miss, _ffmpeg() must raise the
+        # named failure -- not return None, not skip.
+        import shutil
+        from unittest import mock
+        with mock.patch.object(shutil, 'which', return_value=None), \
+                mock.patch.object(Path, 'is_file', return_value=False):
+            with self.assertRaises(AssertionError) as caught:
+                self._ffmpeg()
+        self.assertIn('require a real ffmpeg', str(caught.exception))
+
     def test_probe_reads_a_real_video_only_clip(self):
         ffmpeg = self._ffmpeg()
-        if not ffmpeg:
-            self.skipTest('no ffmpeg on PATH')
         with tempfile.TemporaryDirectory() as tmp:
             clip = self._make_clip(tmp, 'v.mp4', '320x240', 10, 1)
             info = polish.probe(clip, ffmpeg)
@@ -394,8 +422,6 @@ class RealProbeTests(unittest.TestCase):
         # The H3 output shape that failed in production: a
         # video stream with a native audio track beside it.
         ffmpeg = self._ffmpeg()
-        if not ffmpeg:
-            self.skipTest('no ffmpeg on PATH')
         with tempfile.TemporaryDirectory() as tmp:
             clip = self._make_clip(tmp, 'av.mp4', '640x576', 24, 2,
                                    audio=True)
