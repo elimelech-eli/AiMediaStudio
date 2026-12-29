@@ -230,6 +230,23 @@ class EnsureToolsTests(unittest.TestCase):
             finally:
                 polish.TOOLS, polish.tools_root = original_tools, original_root
 
+    def test_installs_with_an_uppercase_pinned_hash(self):
+        # Same case rule as the catalog resolvers (Eli's ruling,
+        # 2026-12-29): the pin's letter case is not information;
+        # the bytes still have to be the pinned archive.
+        with tempfile.TemporaryDirectory() as tmp:
+            row, data = self.fixture(tmp)
+            row['sha256'] = row['sha256'].upper()
+            root = Path(tmp) / 'tools'
+            original_tools, original_root = polish.TOOLS, polish.tools_root
+            polish.TOOLS = [row]
+            polish.tools_root = lambda: root
+            try:
+                polish.ensure_tools(download=lambda url, dest: Path(dest).write_bytes(data))
+                self.assertTrue((root / 'fixture-tool' / 'tool.exe').is_file())
+            finally:
+                polish.TOOLS, polish.tools_root = original_tools, original_root
+
     def test_rejects_a_corrupt_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
             row, data = self.fixture(tmp, corrupt=True)

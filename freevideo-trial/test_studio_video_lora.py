@@ -152,6 +152,39 @@ class VideoQueueLoraTests(unittest.TestCase):
         self.assertEqual(settings['_lora_sha256'], entry['sha256'])
         self.assertEqual(settings['lora_scale'], 0.7)
 
+    def _rewrite_catalog(self, lora_id, **changes):
+        entries = [dict(e) for e in self.entries.values()]
+        for entry in entries:
+            if entry['id'] == lora_id:
+                entry.update(changes)
+        root = self.queue.training.root
+        (root / 'catalog.json').write_text(json.dumps(entries),
+                                           encoding='utf-8')
+
+    def test_uppercase_pinned_hash_resolves(self):
+        # Eli's ruling (2026-12-29, from Nyxie's first live fire):
+        # a hand-written catalog row pasted from Get-FileHash
+        # carries the pin in UPPERCASE. A hex digest is the same
+        # bytes in either case -- the row resolves.
+        entry = self.entries['hmnsfw-v4-h3']
+        self._rewrite_catalog('hmnsfw-v4-h3',
+                              sha256=entry['sha256'].upper())
+        row = self.dispatch(dict(prompt='a clip', lora='hmnsfw-v4-h3',
+                                 seed=1))
+        self.assertEqual(row['status'], 'running')
+        self.assertEqual(len(self.starts), 1)
+
+    def test_wrong_hash_still_refuses_by_name(self):
+        # The normalization forgives case, never content: a pin
+        # naming DIFFERENT bytes refuses exactly as before.
+        wrong = hashlib.sha256(b'not-the-lora').hexdigest().upper()
+        self._rewrite_catalog('hmnsfw-v4-h3', sha256=wrong)
+        row = self.dispatch(dict(prompt='a clip', lora='hmnsfw-v4-h3',
+                                 seed=1))
+        self.assertEqual(row['status'], 'failed')
+        self.assertIn('failed SHA-256 verification', row['message'])
+        self.assertEqual(self.starts, [])
+
     def test_h3_lora_resolves_with_h3_model_id(self):
         row = self.dispatch(dict(prompt='a clip', lora='hmnsfw-v4-h3',
                                  model_id='video-h3', seed=1))

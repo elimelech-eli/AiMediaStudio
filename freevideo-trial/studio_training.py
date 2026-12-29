@@ -740,7 +740,13 @@ def resolve_catalog_lora(root, lora_id, arch=None):
                     'catalog LoRA %r is recorded but its file is '
                     'missing: %s' % (lora_id, path))
             actual = digest(path)
-            if actual != entry.get('sha256'):
+            # Case-normalized on both sides (Eli's ruling,
+            # 2026-12-29): a hex digest is the same bytes in
+            # either case, and hand-written catalog rows arrive
+            # pasted from tools like Get-FileHash that print
+            # UPPERCASE -- the check keeps its teeth (the bytes
+            # must BE the pinned hash) and loses the case trap.
+            if actual.lower() != str(entry.get('sha256') or '').lower():
                 raise ValueError(
                     'catalog LoRA %r failed SHA-256 verification '
                     '(catalog pins %s, the file hashes %s); refusing '
