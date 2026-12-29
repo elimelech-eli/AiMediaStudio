@@ -55,8 +55,11 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
+import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 import zipfile
@@ -115,12 +118,64 @@ def tool_paths():
     return dict(esrgan=esrgan, rife=rife, rife_model=rife_model, ffmpeg=ffmpeg)
 
 
-def ensure_tools(download=urllib.request.urlretrieve):
+def _cert_failure(exc):
+    """A URLError that is specifically certificate verification
+    failing (the reason is an SSLCertVerificationError, or the
+    CERTIFICATE_VERIFY_FAILED marker rides the text)."""
+    return isinstance(getattr(exc, 'reason', None),
+                      ssl.SSLCertVerificationError) \
+        or 'CERTIFICATE_VERIFY_FAILED' in str(exc)
+
+
+def _default_download(url, dest):
+    """Fetch one pinned archive. urllib first; on a
+    certificate-verification failure under Windows -- the
+    #108 deploy finding: the unified env's bundled cert store
+    rejects github.com ('certificate has expired') while the
+    machine's own store is fine -- retry through curl.exe,
+    which verifies against the Windows certificate store, and
+    judge it by its exit code. Every other failure, and a curl
+    failure, is a PolishError: a fallback that swallowed other
+    errors would be a silent-downgrade machine, and the size +
+    SHA-256 verification in ensure_tools remains the bar either
+    transport must clear."""
+    try:
+        urllib.request.urlretrieve(url, dest)
+        return
+    except urllib.error.URLError as exc:
+        if not _cert_failure(exc):
+            raise PolishError('tool download failed: %s' % (exc,))
+        if sys.platform != 'win32':
+            raise PolishError(
+                'tool download failed: certificate verification '
+                'failed (%s); the curl retry is Windows-only' % (exc,))
+    curl = shutil.which('curl.exe') or shutil.which('curl')
+    if not curl:
+        raise PolishError(
+            'tool download failed: certificate verification failed '
+            'and no curl is available to retry through the Windows '
+            'certificate store')
+    result = subprocess.run(
+        [curl, '-fL', '-o', str(dest), url],
+        capture_output=True, text=True, timeout=3600,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if result.returncode != 0:
+        raise PolishError('tool download failed: curl exited %d (%s)'
+                          % (result.returncode,
+                             (result.stderr or '').strip()[:200]))
+
+
+def ensure_tools(download=None):
     """Install any missing pinned tool archive, verified by
     size + SHA-256 before extraction. Returns the tool paths.
     Called at install/update time and by the deploy canary --
     never from a job (a job that finds no tools marks itself
-    'unavailable' instead of stalling on a download)."""
+    'unavailable' instead of stalling on a download). The
+    default transport is _default_download; a caller may still
+    supply its own download(url, dest) (the seam the #108
+    deploy used)."""
+    if download is None:
+        download = _default_download
     for row in TOOLS:
         folder = _tool_dir(row)
         exe = folder / row['exe']
