@@ -516,7 +516,7 @@ class Models:
       if self.cancel.is_set():raise InterruptedError('Model download cancelled')
       outgoing.write(block);sha.update(block);git.update(block);self.download['done']+=len(block)
      outgoing.flush();os.fsync(outgoing.fileno())
-    if path.stat().st_size!=row['bytes'] or (row.get('sha256') and sha.hexdigest()!=row['sha256']) or (not row.get('sha256') and git.hexdigest()!=row['blob']):raise ValueError('Model checksum or size verification failed')
+    if path.stat().st_size!=row['bytes'] or (row.get('sha256') and sha.hexdigest().lower()!=str(row['sha256']).lower()) or (not row.get('sha256') and git.hexdigest().lower()!=str(row['blob']).lower()):raise ValueError('Model checksum or size verification failed')
    target=self.root/id
    if target.exists():raise ValueError('Model destination already exists; no overwrite performed')
    atomic(stage/'verified-model.json',plan);os.replace(stage,target)
@@ -615,10 +615,10 @@ class Models:
     file=contained(folder,folder/row['file'])
     if not file.is_file() or file.stat().st_size!=row['bytes']:raise ValueError('Recovered model is incomplete; do not activate it')
     if row.get('sha256'):
-     if digest(file)!=row['sha256']:raise ValueError('Recovered model checksum mismatch')
+     if digest(file).lower()!=str(row['sha256']).lower():raise ValueError('Recovered model checksum mismatch')
     else:
      h=hashlib.sha1();h.update(('blob '+str(row['bytes'])+'\0').encode());h.update(file.read_bytes())
-     if h.hexdigest()!=row['blob']:raise ValueError('Recovered model metadata mismatch')
+     if h.hexdigest().lower()!=str(row['blob']).lower():raise ValueError('Recovered model metadata mismatch')
    self.state['installed'][id]['verified']=True;atomic(self.path,self.state)
   finally:self.verification=None
 

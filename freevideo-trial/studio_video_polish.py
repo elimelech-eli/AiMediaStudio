@@ -185,7 +185,7 @@ def ensure_tools(download=None):
         archive = folder / 'tool.zip'
         download(row['url'], str(archive))
         data = archive.read_bytes()
-        if len(data) != row['bytes'] or hashlib.sha256(data).hexdigest() != row['sha256']:
+        if len(data) != row['bytes'] or hashlib.sha256(data).hexdigest().lower() != str(row['sha256']).lower():
             archive.unlink(missing_ok=True)
             raise PolishError('tool archive failed verification: ' + row['id'])
         with zipfile.ZipFile(archive) as bundle:

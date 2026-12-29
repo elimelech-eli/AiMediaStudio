@@ -430,7 +430,7 @@ class Worker:
      raise
     outgoing.flush();os.fsync(outgoing.fileno())
   size=path.stat().st_size
-  if size!=total or (file_row.get('sha256') and sha.hexdigest()!=file_row['sha256']) or (not file_row.get('sha256') and git.hexdigest()!=file_row['blob']):
+  if size!=total or (file_row.get('sha256') and sha.hexdigest().lower()!=str(file_row['sha256']).lower()) or (not file_row.get('sha256') and git.hexdigest().lower()!=str(file_row['blob']).lower()):
    if size==total:
     # Complete-length but wrong bytes: no append can ever turn
     # this partial into the pinned file, and keeping it would
