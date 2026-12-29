@@ -693,14 +693,28 @@ class Studio:
         status={}
         try:status=json.loads((DATA/'image-install.json').read_text(encoding='utf-8'))
         except (OSError,ValueError):pass
+        # PR-3 (readiness visibility): a not-ready verdict now
+        # carries its evidence -- which files are not intact and
+        # why (missing / size / drift), via image_pack.problems --
+        # and a pack check that itself fails is LOGGED and named
+        # in pack_error, instead of the bare ready=False that made
+        # the 2026-12-28 wedge indistinguishable from a genuine
+        # not-ready in every record that existed.
+        problems=None;pack_error=None
         try:
             machine=json.loads((ROOT/'runtime/machine.json').read_text(encoding='utf-8'))
-            ready=image_pack.ready(machine['model_root'])
-        except Exception:
+            ready=image_pack.status(machine['model_root'])['ready']
+            if not ready:problems=image_pack.problems(machine['model_root'])
+        except Exception as exc:
             ready=False
+            pack_error='%s: %s'%(type(exc).__name__,exc)
+            try:
+                from studio_diagnostics import LOG
+                LOG.record('error','image','Image pack readiness check failed: '+pack_error)
+            except Exception:pass
         try:model=image_pack.catalog()['repo']
         except Exception:model=None
-        return dict(ready=ready,model=model,install=status)
+        return dict(ready=ready,model=model,install=status,problems=problems,pack_error=pack_error)
 
     def gpu_holder(self):
         # PR-1 (Eli's addition): when the card reads occupied,
@@ -763,7 +777,20 @@ class Studio:
             # the queue verifies the Base pack file is installed
             # and stamps '_dit_mode' from the model_id alone.
             if model_id=='image-dit-base' and not options.get('_dit_mode'):raise ValueError("Base DiT model 'image-dit-base' is not resolved; per-job DiT jobs must run through the queue so the base DiT install is verified and the mode is stamped at dispatch first.")
-            if not self.image_info()['ready']:raise ValueError('Image model is still downloading or needs repair.')
+            # PR-3: the refusal names the evidence image_info
+            # surfaced -- the not-intact files with their reason
+            # class, or the pack check's own failure -- instead of
+            # a bare 'needs repair' the next wedge would have to
+            # guess at.
+            info=self.image_info()
+            if not info['ready']:
+                reason=''
+                if info.get('pack_error'):reason=' Pack check failed: '+info['pack_error']
+                elif info.get('problems'):
+                    named=', '.join('%s (%s)'%(p['file'],p['reason']) for p in info['problems'][:5])
+                    if len(info['problems'])>5:named+=' and %d more'%(len(info['problems'])-5)
+                    reason=' Not intact: '+named+'.'
+                raise ValueError('Image model is still downloading or needs repair.'+reason)
             from freevideo_engine.image_gen.service import Service
             if self.image_service is None:
                 machine=json.loads((ROOT/'runtime/machine.json').read_text(encoding='utf-8'))
