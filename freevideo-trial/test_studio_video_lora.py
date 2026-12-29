@@ -25,6 +25,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import studio
+from studio_model_swap import SwapError, WanAbortError, WanAdapter
 from studio_queue import JobQueue
 from studio_workspaces import WorkspaceStore
 
@@ -120,6 +121,7 @@ class VideoQueueLoraTests(unittest.TestCase):
         entries = []
         for lora_id, arch, body in (
                 ('hmnsfw-v4-h3', 'minimax_h3', b'h3-lora-bytes'),
+                ('lusty-5b', 'wan22_ti2v_5b', b'wan-lora-bytes'),
                 ('nyxie-qwen-500', 'qwen_image_2', b'qwen-lora-bytes'),
                 ('mystery-lora', None, b'noarch-lora-bytes')):
             path = Path(self.temp.name) / (lora_id + '.safetensors')
@@ -191,12 +193,35 @@ class VideoQueueLoraTests(unittest.TestCase):
         self.assertEqual(row['status'], 'running')
         self.assertEqual(len(self.starts), 1)
 
-    def test_wan_job_refuses_lora_by_name(self):
+    def test_wan_lora_resolves_and_stamps(self):
+        # PR #118: a Wan-model job resolves under the Wan arch
+        # and carries the same verified stamps the H3 route
+        # carries -- the adapter consumes them per job.
+        row = self.dispatch(dict(prompt='a clip', lora='lusty-5b',
+                                 lora_scale=1.0, model_id=WAN_ID,
+                                 seed=1))
+        self.assertEqual(row['status'], 'running')
+        self.assertEqual(len(self.starts), 1)
+        settings = self.starts[0]
+        entry = self.entries['lusty-5b']
+        self.assertEqual(settings['_lora_path'], entry['path'])
+        self.assertEqual(settings['_lora_sha256'], entry['sha256'])
+        self.assertEqual(settings['lora_scale'], 1.0)
+
+    def test_wan_job_refuses_h3_lora_by_name(self):
         row = self.dispatch(dict(prompt='a clip', lora='hmnsfw-v4-h3',
                                  model_id=WAN_ID, seed=1))
         self.assertEqual(row['status'], 'failed')
-        self.assertIn('Wan', row['message'])
-        self.assertIn('refusing by name', row['message'])
+        self.assertIn('minimax_h3', row['message'])
+        self.assertIn('wan22_ti2v_5b', row['message'])
+        self.assertEqual(self.starts, [])
+
+    def test_h3_job_refuses_wan_lora_by_name(self):
+        row = self.dispatch(dict(prompt='a clip', lora='lusty-5b',
+                                 seed=1))
+        self.assertEqual(row['status'], 'failed')
+        self.assertIn('wan22_ti2v_5b', row['message'])
+        self.assertIn('minimax_h3', row['message'])
         self.assertEqual(self.starts, [])
 
     def test_cross_arch_lora_refuses_by_name(self):
@@ -242,6 +267,113 @@ class VideoQueueLoraTests(unittest.TestCase):
                                  seed=1), engine='image')
         self.assertEqual(row['status'], 'failed')
         self.assertIn('minimax_h3', row['message'])
+
+
+class RecordingLoraPipe:
+    """A fake diffusers pipeline for the Wan adapter tests:
+    records the LoRA surface calls in order, returns one
+    frame list, and can be told to fail at load or mid-call."""
+
+    def __init__(self, fail_load=False, fail_call=None):
+        self.calls = []
+        self.fail_load = fail_load
+        self.fail_call = fail_call
+
+    def load_lora_weights(self, path, adapter_name=None):
+        self.calls.append(('load', path, adapter_name))
+        if self.fail_load:
+            raise ValueError('unexpected LoRA keys')
+
+    def set_adapters(self, names, adapter_weights=None):
+        self.calls.append(('set', list(names),
+                           list(adapter_weights or [])))
+
+    def unload_lora_weights(self):
+        self.calls.append(('unload',))
+
+    def __call__(self, **kwargs):
+        self.calls.append(('call',))
+        if self.fail_call is not None:
+            raise self.fail_call
+        return SimpleNamespace(frames=[['frame']])
+
+
+class WanAdapterLoraTests(unittest.TestCase):
+    """PR #118, adapter side: a job's LoRA loads onto the
+    RESIDENT pipe for one generation and comes off in the
+    finally on every terminal path -- Kavya's watch-point 1,
+    pinned path by path, because a leaked adapter would
+    silently contaminate the next job on the shared pipe."""
+
+    def _adapter(self, pipe):
+        adapter = WanAdapter()
+        adapter.pipe = pipe
+        adapter.loaded = 'video-wan22-ti2v-5b'
+        adapter.pipeline_class = 'WanPipeline'
+        return adapter
+
+    def test_loads_scales_generates_unloads_in_order(self):
+        pipe = RecordingLoraPipe()
+        adapter = self._adapter(pipe)
+        frames = adapter.generate_segment(
+            'a clip', lora_path='/loras/lusty.safetensors',
+            lora_scale=0.7)
+        self.assertEqual(frames, ['frame'])
+        self.assertEqual(
+            pipe.calls,
+            [('load', '/loras/lusty.safetensors', 'job_lora'),
+             ('set', ['job_lora'], [0.7]),
+             ('call',),
+             ('unload',)])
+
+    def test_generation_failure_still_unloads(self):
+        pipe = RecordingLoraPipe(
+            fail_call=RuntimeError('native death mid-segment'))
+        adapter = self._adapter(pipe)
+        with self.assertRaises(RuntimeError):
+            adapter.generate_segment(
+                'a clip', lora_path='/loras/lusty.safetensors')
+        self.assertEqual(pipe.calls[-1], ('unload',))
+
+    def test_abort_still_unloads(self):
+        pipe = RecordingLoraPipe(
+            fail_call=WanAbortError('cooperative cancel'))
+        adapter = self._adapter(pipe)
+        with self.assertRaises(WanAbortError):
+            adapter.generate_segment(
+                'a clip', lora_path='/loras/lusty.safetensors')
+        self.assertEqual(pipe.calls[-1], ('unload',))
+
+    def test_load_failure_refuses_named_and_cleans_up(self):
+        pipe = RecordingLoraPipe(fail_load=True)
+        adapter = self._adapter(pipe)
+        with self.assertRaises(SwapError) as caught:
+            adapter.generate_segment(
+                'a clip', lora_path='/loras/dream.safetensors')
+        self.assertIn('failed to load', str(caught.exception))
+        self.assertIn('dream.safetensors', str(caught.exception))
+        kinds = [c[0] for c in pipe.calls]
+        self.assertNotIn('call', kinds)
+        # The half-load cleanup ran before the refusal.
+        self.assertIn('unload', kinds)
+
+    def test_scale_is_per_job_never_inherited(self):
+        pipe = RecordingLoraPipe()
+        adapter = self._adapter(pipe)
+        adapter.generate_segment('one', lora_path='/l.safetensors',
+                                 lora_scale=0.5)
+        adapter.generate_segment('two', lora_path='/l.safetensors',
+                                 lora_scale=1.5)
+        sets = [c for c in pipe.calls if c[0] == 'set']
+        self.assertEqual([s[2] for s in sets], [[0.5], [1.5]])
+        unloads = [c for c in pipe.calls if c[0] == 'unload']
+        self.assertEqual(len(unloads), 2)
+
+    def test_no_lora_no_lora_calls(self):
+        pipe = RecordingLoraPipe()
+        adapter = self._adapter(pipe)
+        adapter.generate_segment('plain')
+        self.assertEqual(pipe.calls, [('call',)])
 
 
 if __name__ == '__main__':
