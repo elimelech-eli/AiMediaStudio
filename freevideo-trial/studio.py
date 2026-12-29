@@ -408,18 +408,35 @@ def prepare(options, folder):
         action=action.replace('\r','').replace('\n',' ')
         wrapped=wrapped.replace('[Shot 1] ','[Shot 1] Primary scene/action: '+action+'. Show this action visibly. Reference images and character descriptions guide appearance; their poses and body language must not replace the requested action. ',1)
         wrapped=wrapped.replace('\noverall_soundscape:', ' Main action throughout this shot: '+action+'.\noverall_soundscape:',1)
+    # Video LoRA (this PR): a job whose settings.lora the queue
+    # resolved at dispatch carries the verified stamp pair
+    # (_lora_path/_lora_sha256, minted by the queue's resolver --
+    # enqueue strips both from payloads, so their presence here
+    # means the catalog resolution and SHA verification already
+    # happened). The pair rides media.json's 'loras' field, the
+    # engine's own LoRA surface: media_request verifies the file
+    # by digest at load, and generate.py prepares the adapter
+    # cache (lora_cache) and generates against it. The id alone
+    # without the stamp (a direct start() call that bypassed the
+    # queue) names NO LoRA here -- resolution is the queue's job,
+    # and an unverified path is never honored.
+    lora_id=options.get('lora');lora_path=options.get('_lora_path');lora_sha256=options.get('_lora_sha256')
+    lora_scale=options.get('lora_scale',1.0)
+    if lora_id and lora_path and lora_sha256:
+        media['loras']=[{'path':lora_path,'strength':float(lora_scale)}]
     (folder/'prompt.txt').write_text(wrapped, encoding='utf-8')
     write_json(folder/'media.json', media)
     command = [str(ROOT/'runtime/envs/unified/Scripts/python.exe'), '-B', '-u', '-m', 'freevideo_engine.managed',
                '--root', str(ROOT/'runtime'), 'generate', '--prompt-file', str(folder/'prompt.txt'),
                '--task', task, '--width', str(width), '--height', str(height), '--frames', str(frames),
                '--seed', str(seed), *QUALITY[quality], '--out', str(folder/'video.mp4')]
-    if image or video or identity_mode or character_guidance:
+    if image or video or identity_mode or character_guidance or media.get('loras'):
         command += ['--media', str(folder/'media.json')]
     return command, dict(prompt=prompt, quality=quality, size=size, seed=seed, frames=frames,
                          seconds=round(frames/24,2), resolution=[width,height], task=task,
                          image=options.get('image'), video=options.get('video'),continue_from=parent,
-                         appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,scene_snapshot=options.get('scene_snapshot'))
+                         appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,scene_snapshot=options.get('scene_snapshot'),
+                         lora=lora_id if media.get('loras') else None,lora_scale=float(lora_scale) if media.get('loras') else None,lora_sha256=lora_sha256 if media.get('loras') else None)
 
 def tail(path, limit=120000):
     if not path.is_file():
