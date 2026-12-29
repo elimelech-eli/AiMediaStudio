@@ -685,6 +685,30 @@ class Studio:
         except Exception:model=None
         return dict(ready=ready,model=model,install=status)
 
+    def gpu_holder(self):
+        # PR-1 (Eli's addition): when the card reads occupied,
+        # /api/state names the holder -- a Studio worker by pid and
+        # MiB held, or an external process by pid -- instead of the
+        # next job dying as no_memory confetti against an anonymous
+        # card. Best-effort by construction: any failure to query
+        # (no machine.json yet, NVML unavailable) reads as None --
+        # no holder named -- and never an error in the state
+        # response itself. Only the LARGEST holder is named: the
+        # one a decision would be about.
+        try:
+            from freevideo_engine.background_room import Gpu,family
+            machine=json.loads((ROOT/'runtime/machine.json').read_text(encoding='utf-8'))
+            rows=Gpu(machine.get('gpu_uuid')).processes()
+            if not rows:return None
+            studio_pids=set()
+            service=getattr(self,'image_service',None)
+            process=getattr(service,'process',None) if service else None
+            if process is not None and process.poll() is None:studio_pids.update(family(process.pid))
+            pid,size=max(rows.items(),key=lambda item:item[1] or 0)
+            return dict(pid=pid,mib=round(size/(1024*1024)) if size else None,kind='studio' if pid in studio_pids else 'external')
+        except Exception:
+            return None
+
     def start_image(self, options):
         with self.lock:
             if self.current or self.image_current or self.voice.current:raise ValueError('Wait for the current image or video to finish first.')
@@ -842,6 +866,15 @@ class Studio:
                     # -- a worker_exit without it is what left the
                     # 2026-12-24 dual-backend failures unprovable.
                     if state.get('worker_stderr_tail'):row['worker_stderr_tail']=state['worker_stderr_tail']
+                    # The failure's last-progress and exit-code
+                    # stamps (PR-1): where the worker had got to
+                    # when it died or was stopped at the deadline,
+                    # and the code its process actually exited
+                    # with -- the pair that separates 'killed at
+                    # 600s during decode' from 'crashed at load'
+                    # in one read of the record.
+                    if state.get('last_progress'):row['last_progress']=state['last_progress']
+                    if state.get('worker_exit_code') is not None:row['worker_exit_code']=state['worker_exit_code']
                     break
                 try:write_json(folder/'job.json',row)
                 except PermissionError as exc:LOG.record('warning','image','Progress-file update delayed by Windows',row['settings'].get('workspace_id'),row['id'],str(exc))
@@ -1721,7 +1754,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/state':
             hub=getattr(self.server,'hub',None)
             extra=hub.workspace_state(self.headers.get('X-Studio-Workspace') or self.studio.workspace_id) if hub else {}
-            return self.json({'jobs':self.studio.history(),'images':self.studio.images(),'image_model':self.studio.image_info(),'voices':self.studio.voice.state(),'active':self.studio.current or self.studio.image_current or self.studio.voice.current or (hub.active()['id'] if hub and hub.active() else None),'video_active':self.studio.current,'image_active':self.studio.image_current,'chat':(hub.conversations.instance(self.studio.workspace_id,self.headers.get('X-Studio-Chat')).state() if hub and self.headers.get('X-Studio-Chat') else self.studio.chat.state()),'thermal':hub.queue.thermal.state() if hub else None,'version':53,'audits':_active_audits(),'library':_library_state(),**extra})
+            return self.json({'jobs':self.studio.history(),'images':self.studio.images(),'image_model':self.studio.image_info(),'voices':self.studio.voice.state(),'active':self.studio.current or self.studio.image_current or self.studio.voice.current or (hub.active()['id'] if hub and hub.active() else None),'video_active':self.studio.current,'image_active':self.studio.image_current,'chat':(hub.conversations.instance(self.studio.workspace_id,self.headers.get('X-Studio-Chat')).state() if hub and self.headers.get('X-Studio-Chat') else self.studio.chat.state()),'thermal':hub.queue.thermal.state() if hub else None,'gpu_holder':self.studio.gpu_holder(),'version':53,'audits':_active_audits(),'library':_library_state(),**extra})
         if path.startswith('/audio/') or path.startswith('/audio-chain/') or path.startswith('/voice-reference/'):
             parts=path.split('/')
             try:file=self.studio.voice.file('profiles',parts[2],'reference.wav') if path.startswith('/voice-reference/') and len(parts)==3 else self.studio.voice.file('jobs',parts[2],'combined.wav' if path.startswith('/audio-chain/') else 'audio.wav') if len(parts)==3 else None

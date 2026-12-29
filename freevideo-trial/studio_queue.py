@@ -5,6 +5,15 @@ from studio_thermal import Governor
 
 PATHS={'video':'jobs','image':'image-jobs','voice':'voices/jobs','training':'lora-training'}
 TERMINAL={'paused','completed','failed','cancelled','canceled','interrupted'}
+# PR-1 stall watchdog bound: a queued row older than this with
+# nothing active and no dispatch earns ONE error line naming the
+# state (log-only -- the watchdog never settles, fails or moves a
+# row; the fix for a stall waits until the records name its
+# mechanism). 900s sits far above every honest wait the queue
+# knows (dispatch is seconds; thermal cooling has its own phase
+# and is excluded below) and far below the ~1h05m the 2026-12-29
+# wedge sat silent.
+STALL_LOG_SECONDS=900
 from studio_files import read_json as _read_job_file
 # _read_job_file is the queue's name for the shared reader
 # (studio_files.read_json): a job's worker thread rewrites its
@@ -36,6 +45,7 @@ class JobQueue:
   from studio_diagnostics import LOG
   self.thermal=Governor(hub.store.root/'thermal.json',log=lambda level,component,message:LOG.record(level,component,message))
   self.thermal_job=None;self.thermal_since=None;self.thermal_pause_failed=None
+  self._stall_logged=set()
   from studio_training import TrainingService
   self.training=TrainingService(hub.store.root/'lora-training',thermal=self.thermal,log=lambda level,component,message,**kw:LOG.record(level,component,message,workspace=kw.get('workspace'),job=kw.get('job'),details=kw.get('details')),models=getattr(hub,'models',None))
   try:hub.training=self.training
@@ -589,9 +599,40 @@ class JobQueue:
     with action_scope(running.get('action')):
      LOG.record('warning','thermal',f"GPU hot but job cannot checkpoint-pause ({exc}); letting it finish",workspace=running['workspace'],job=running['id'],details=exc_details(exc))
   return False
+ def _watch_stalled(self,thermal):
+  # PR-1 log-only stall watchdog. The 2026-12-29 wedge: two rows
+  # queued at 01:12, nothing active, GPU idle, tick never
+  # dispatched for ~1h05m until a backend restart -- and no record
+  # anywhere named the state while it lasted. This watchdog is
+  # that record: when every KNOWN legitimate blocker is absent
+  # (not paused, not cooling, hub neither reserved nor busy, no
+  # row running, workspace not pinned) yet a row has sat queued
+  # past STALL_LOG_SECONDS, one error line names the state. It
+  # takes NO action on the row -- no settle, no fail, no dispatch
+  # -- because the stall's mechanism is still unnamed; the line
+  # exists so its next occurrence names itself. Once per row per
+  # stall: the id leaves the set when the row leaves the queue's
+  # pending list.
+  if self.doc.get('paused') or thermal['cooling'] or self.hub.reserved:return
+  try:
+   if self.hub.busy(include_queue=False):return
+  except Exception:return
+  if any(j['status'] in ('running','cancelling','pausing') for j in self.doc['jobs']):return
+  pending=self.pending()
+  self._stall_logged.intersection_update({j['id'] for j in pending})
+  now=time.time()
+  for row in pending:
+   age=now-row.get('submitted',now)
+   if age<STALL_LOG_SECONDS or row['id'] in self._stall_logged:continue
+   if row['workspace'] in self.hub.store.operation_pins:continue
+   self._stall_logged.add(row['id'])
+   from studio_diagnostics import LOG,action_scope
+   with action_scope(row.get('action')):
+    LOG.record('error','queue','Job queued %ds with nothing active and no dispatch (stall watchdog: log-only, no action taken)'%age,workspace=row['workspace'],job=row['id'],details='engine=%s message=%r'%(row['engine'],row.get('message')))
  def tick(self):
   with self.hub.gate,self.lock:
    thermal=self.thermal.refresh()
+   self._watch_stalled(thermal)
    if self._thermal_tick(thermal):return
    running=next((j for j in self.doc['jobs'] if j['status'] in ('running','cancelling','pausing')),None)
    if running:

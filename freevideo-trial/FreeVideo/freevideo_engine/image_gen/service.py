@@ -27,6 +27,25 @@ INFER_DEADLINE_SECONDS = 600.
 STDERR_TAIL_CHARS = 16 * 1024
 
 
+class _InferTimeout(TimeoutError):
+    """The infer deadline expired -- NOT a worker death (PR-1).
+
+    The deadline previously raised a bare TimeoutError('worker_exit'),
+    so a job the supervisor killed at 600 s filed the same record as
+    a worker that had genuinely crashed: no error_detail, and the
+    live progress the worker had been reporting (stage/fraction,
+    visible in the service state moments earlier) was discarded when
+    the failed state overwrote it. This exception carries the last
+    progress the worker reported, so work() can file the failure
+    under its own name (worker_timeout) with the evidence attached.
+    """
+
+    def __init__(self, stage, fraction):
+        super().__init__('worker_timeout')
+        self.stage = stage
+        self.fraction = fraction
+
+
 def _blocking_failure(error):
     """Name a BlockingIOError from the image worker thread honestly.
 
@@ -164,6 +183,7 @@ class Service:
         self.worker = None
         self.key = None
         self.state = {}
+        self._infer_progress = None
         self._busy = False
         self.closed = False
         self.yielding = False
@@ -356,6 +376,7 @@ class Service:
             self.key = secrets.token_urlsafe(24)
             self.stop.clear()
             self.state = dict(phase='starting')
+            self._infer_progress = None
             self._busy = True
             if self.thread is None or not self.thread.is_alive():
                 self.session_stop = threading.Event()
@@ -518,6 +539,7 @@ class Service:
         session = None
         failure = 'worker_exit'
         failure_detail = None
+        timeout_progress = None
         try:
             from ..background_compile import COMPILE
             from ..encoder_prewarm import IDLE
@@ -590,6 +612,19 @@ class Service:
                         processes.stop(session.process, grace=5)
                         session.process.wait()
                         session.close()
+        except _InferTimeout as error:
+            # The deadline, named as itself (PR-1): the worker did
+            # not exit -- the supervisor stopped it when the clock
+            # ran out -- and the record says where it had got to.
+            failure = 'worker_timeout'
+            timeout_progress = (error.stage, error.fraction)
+            if error.stage is not None and error.fraction is not None:
+                where = "stage '%s' at %.0f%%" % (error.stage, error.fraction * 100)
+            else:
+                where = 'before its first progress report'
+            failure_detail = ('Inference deadline of %ds expired %s; the worker was '
+                              'stopped at the deadline (it did not exit on its own).'
+                              % (INFER_DEADLINE_SECONDS, where))
         except BlockingIOError as error:
             failure = _blocking_failure(error)
             if failure != 'busy_video':
@@ -604,6 +639,20 @@ class Service:
             # is the freshest session (a recycle swaps it under mutex),
             # the work()-local session is the fallback.
             tail = _stderr_tail_of(self.worker) or _stderr_tail_of(session)
+            # The worker process's exit code at settle (PR-1): read
+            # BEFORE the worker reference is cleared, from the
+            # freshest session like the tail. The lease block's
+            # finally has already stopped the session on the common
+            # paths, so the code is final here; a process somehow
+            # still running polls None and stamps nothing (honest
+            # absence, never a guessed code).
+            exit_code = None
+            for candidate in (self.worker, session):
+                process = getattr(candidate, 'process', None)
+                if process is not None:
+                    exit_code = process.poll()
+                    if exit_code is not None:
+                        break
             with self.mutex:
                 self.process = self.worker = None
                 self.session_stop.set()
@@ -616,12 +665,26 @@ class Service:
                             self.state['error_detail'] = failure_detail
                         if tail:
                             self.state['worker_stderr_tail'] = tail
+                        # The last progress the worker reported
+                        # (PR-1): the deadline path's own carried
+                        # values win; any other failure reads what
+                        # infer() tracked. A failure before the
+                        # first progress report stamps nothing.
+                        progress = timeout_progress if timeout_progress is not None \
+                            else self._infer_progress
+                        if progress is not None and progress[0] is not None:
+                            self.state['last_progress'] = dict(
+                                stage=progress[0], fraction=progress[1],
+                                at_deadline=failure == 'worker_timeout')
+                        if exit_code is not None:
+                            self.state['worker_exit_code'] = exit_code
                     self._busy = False
 
     def infer(self, session, value, action='generate', recycle=None):
         session.send(action=action, **value)
         cancelled_at = None
         deadline = time.monotonic() + INFER_DEADLINE_SECONDS
+        last_stage = last_fraction = None
         while True:
             if self.stop.is_set() and cancelled_at is None:
                 session.send(action='cancel')
@@ -631,7 +694,7 @@ class Service:
             if self.session_stop.is_set():
                 return session
             if time.monotonic() > deadline:
-                raise TimeoutError('worker_exit')
+                raise _InferTimeout(last_stage, last_fraction)
             try:
                 row = session.rows.get(timeout=.05)
             except queue.Empty:
@@ -643,7 +706,9 @@ class Service:
                 stage, fraction = row.get('stage'), row.get('fraction')
                 if (stage in ('load', 'text', 'encode', 'denoise', 'decode') and type(fraction) in (int, float)
                         and math.isfinite(fraction) and 0 <= fraction <= 1):
+                    last_stage, last_fraction = stage, fraction
                     with self.mutex:
+                        self._infer_progress = (stage, fraction)
                         self.state.update(phase='cancelling' if self.stop.is_set() else 'progress',
                                           stage=stage, fraction=fraction)
             elif phase == 'paused':
