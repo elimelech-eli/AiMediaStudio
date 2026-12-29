@@ -3,6 +3,7 @@ import atexit
 from contextlib import contextmanager
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import secrets
@@ -19,6 +20,20 @@ MAX_IMAGES = 4
 ERRORS = {'no_memory', 'cancelled', 'generation_failed', 'invalid_request', 'busy'}
 LEASE_WAIT_SECONDS = 90.
 INFER_DEADLINE_SECONDS = 600.
+# PR-2 death recovery: after a worker death, the next admission
+# waits for the card to actually free before its preflight verdict
+# stands -- the 2026-12-28 follow-on jobs died at +10s/+29s on a
+# preflight that read memory the just-killed worker had not yet
+# released. The bound is generous against driver teardown of a
+# full card (observed holds were tens of seconds) and finite, so
+# a genuinely occupied card still fails no_memory -- truthfully,
+# after the wait, with PR-1's holder naming saying who holds it.
+RECOVERY_WAIT_SECONDS = 120.
+RECOVERY_POLL_SECONDS = 2.
+# The worker module's exact command-line token, as minted by
+# processes.module_command in spawn() below: the startup reap
+# matches this token exactly, and nothing else (PR-2).
+WORKER_MODULE = 'freevideo_engine.image_gen.worker'
 # The stderr tail retained per worker for the failure record. 16 KiB of
 # text holds the business end of several full Python tracebacks, while
 # job.json is polled through /api/state and must stay small. Only the
@@ -44,6 +59,23 @@ class _InferTimeout(TimeoutError):
         super().__init__('worker_timeout')
         self.stage = stage
         self.fraction = fraction
+
+
+def _orphan_worker_pids(candidates, own_pids):
+    """Which candidate pids are orphaned Studio image workers (PR-2).
+
+    ``candidates`` is an iterable of (pid, cmdline tokens). A pid
+    qualifies only when the worker module appears as an EXACT
+    command-line token -- the shape processes.module_command mints
+    in spawn() -- and the pid is not one of ours. Near-misses do
+    not qualify: a different module whose name merely extends ours,
+    the module's file path as an argument, an editor with the file
+    open. The reap's boundary is this function, and it is pinned
+    with decoys: a process that merely resembles a worker is
+    Eli's own business and survives.
+    """
+    return [pid for pid, tokens in candidates
+            if pid not in own_pids and WORKER_MODULE in (tokens or ())]
 
 
 def _blocking_failure(error):
@@ -184,6 +216,9 @@ class Service:
         self.key = None
         self.state = {}
         self._infer_progress = None
+        self._session_died = False
+        self._dead_process = None
+        self._startup_reap_done = False
         self._busy = False
         self.closed = False
         self.yielding = False
@@ -354,6 +389,9 @@ class Service:
         with self.mutex:
             if self.closed:
                 raise ValueError('closed')
+            if not self._startup_reap_done:
+                self._startup_reap_done = True
+                self._reap_orphaned_workers()
             if self.yielding or self.video_busy():
                 raise ValueError('busy_video')
             if self.busy() or self.thread is not None and self.thread.is_alive() and self.session_stop.is_set():
@@ -372,7 +410,7 @@ class Service:
                 from .chroma_refine import require_installed
                 require_installed(image_pack.base(machine['model_root']))
             if checkpoint_directory is not None:value['checkpoint_directory']=str(checkpoint_directory)
-            self.preflight(machine, value)
+            self._admit_preflight(machine, value)
             self.key = secrets.token_urlsafe(24)
             self.stop.clear()
             self.state = dict(phase='starting')
@@ -428,6 +466,122 @@ class Service:
             return open_bounded(read, .5)
         except (OSError, RuntimeError, AttributeError, ValueError):
             return None
+
+    def _admit_preflight(self, machine, value):
+        """Admission preflight, with death recovery when owed (PR-2).
+
+        After a worker death (timeout or crash), the corpse's
+        memory does not return to the card instantly: the
+        2026-12-28 follow-on jobs failed preflight at +10s and
+        +29s against memory the just-killed worker still held (or
+        the driver still showed held -- the wait covers both, and
+        does not need to know which). So when the previous session
+        died, admission first reaps the dead worker's tree, then
+        retries the memory verdict inside a bounded wait: a job
+        fails no_memory only if the memory genuinely never comes
+        back inside the bound. Without a preceding death, preflight
+        runs exactly as before -- an external holder's contention
+        keeps its immediate verdict.
+        """
+        died = self._session_died
+        self._session_died = False
+        if died:
+            self._reap_dead_worker()
+        deadline = time.monotonic() + RECOVERY_WAIT_SECONDS
+        while True:
+            try:
+                self.preflight(machine, value)
+                return
+            except ValueError as error:
+                if (not died or error.args[:1] != ('no_memory',)
+                        or time.monotonic() >= deadline):
+                    raise
+                time.sleep(RECOVERY_POLL_SECONDS)
+
+    def _reap_dead_worker(self):
+        """Stop the dead session's process tree, best-effort (PR-2).
+
+        work()'s lease finally already stops the session on the
+        common paths; this is the supervisor's verification pass
+        before the next admission, for the paths where the stop
+        raced or children outlived the worker. It must never break
+        admission: every failure here is swallowed, and the
+        preflight wait that follows is the real judge of whether
+        the card came back.
+        """
+        process, self._dead_process = self._dead_process, None
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                from .. import processes
+                try:
+                    processes.stop(process, grace=5)
+                except Exception:
+                    process.kill()
+                    process.wait(timeout=5)
+        except Exception:
+            pass
+        try:
+            from ..background_room import family
+            for pid in family(process.pid) - {process.pid}:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def _reap_orphaned_workers(self, candidates=None):
+        """Reap image workers a previous backend incarnation left
+        behind (PR-2): Studio worker processes ONLY, identified by
+        the exact module token _orphan_worker_pids pins -- never
+        Eli's own applications, never this incarnation's processes.
+
+        Runs once per Service, at its first admission: a backend
+        that died with a worker still holding the card would
+        otherwise leave every later job to fail against a corpse
+        nobody reaps. ``candidates`` (pid, cmdline tokens) is the
+        test seam; live, the process table is read through psutil
+        (a Studio dependency), and without it the reap is a no-op
+        rather than a guess.
+        """
+        own = {os.getpid()}
+        if self.process is not None:
+            own.add(self.process.pid)
+        if candidates is None:
+            try:
+                import psutil
+            except ImportError:
+                return
+            candidates = []
+            for proc in psutil.process_iter(['pid', 'cmdline']):
+                try:
+                    candidates.append((proc.pid, proc.info.get('cmdline') or ()))
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+        try:
+            import psutil
+        except ImportError:
+            return
+        victims = []
+        for pid in _orphan_worker_pids(candidates, own):
+            try:
+                victims.append(psutil.Process(pid))
+            except psutil.NoSuchProcess:
+                continue
+        for proc in victims:
+            try:
+                proc.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if victims:
+            _, alive = psutil.wait_procs(victims, timeout=3)
+            for proc in alive:
+                try:
+                    proc.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
 
     def preflight(self, machine, value):
         budget = self.memory_budget(machine)
@@ -647,12 +801,14 @@ class Service:
             # still running polls None and stamps nothing (honest
             # absence, never a guessed code).
             exit_code = None
+            dead_process = None
             for candidate in (self.worker, session):
                 process = getattr(candidate, 'process', None)
                 if process is not None:
-                    exit_code = process.poll()
-                    if exit_code is not None:
-                        break
+                    if dead_process is None:
+                        dead_process = process
+                    if exit_code is None:
+                        exit_code = process.poll()
             with self.mutex:
                 self.process = self.worker = None
                 self.session_stop.set()
@@ -678,12 +834,31 @@ class Service:
                                 at_deadline=failure == 'worker_timeout')
                         if exit_code is not None:
                             self.state['worker_exit_code'] = exit_code
+                    # PR-2: a busy session that ended failed or
+                    # cancelled leaves a corpse the next admission
+                    # must recover from (reap + wait + retry), so
+                    # the death is remembered with its process.
+                    # A paused session released the card by design
+                    # (checkpoint contract) and owes no recovery.
+                    if self.state.get('phase') in ('failed', 'cancelled'):
+                        self._session_died = True
+                        self._dead_process = dead_process
                     self._busy = False
 
     def infer(self, session, value, action='generate', recycle=None):
         session.send(action=action, **value)
         cancelled_at = None
+        # PR-2: the deadline from send is the LOAD bound only. The
+        # inference clock starts when the worker reports its load
+        # stage complete (its first non-load progress): a cold
+        # start no longer eats the job's budget -- on the sick
+        # 2026-12-28 evening, load alone took 2m23s of the 600s
+        # before the job's own stages began, and the deadline
+        # killed the job in decode for time it never had. A load
+        # that itself exceeds the bound still times out, filed
+        # under stage 'load' by PR-1's records.
         deadline = time.monotonic() + INFER_DEADLINE_SECONDS
+        load_complete = False
         last_stage = last_fraction = None
         while True:
             if self.stop.is_set() and cancelled_at is None:
@@ -707,6 +882,9 @@ class Service:
                 if (stage in ('load', 'text', 'encode', 'denoise', 'decode') and type(fraction) in (int, float)
                         and math.isfinite(fraction) and 0 <= fraction <= 1):
                     last_stage, last_fraction = stage, fraction
+                    if stage != 'load' and not load_complete:
+                        load_complete = True
+                        deadline = time.monotonic() + INFER_DEADLINE_SECONDS
                     with self.mutex:
                         self._infer_progress = (stage, fraction)
                         self.state.update(phase='cancelling' if self.stop.is_set() else 'progress',
