@@ -237,3 +237,54 @@ class QueueTests(unittest.TestCase):
  def test_retry_never_carries_resume_flag_to_a_new_job(self):
   self.submit();row=self.queue.doc['jobs'][0];row.update(status='failed');row['settings']['_resume']=True
   retry=self.queue.action(dict(action='retry',id=row['id']));self.assertNotIn('_resume',retry['settings'])
+
+class StallWatchdogTests(unittest.TestCase):
+ # PR-1 log-only stall watchdog: the 2026-12-29 wedge (rows
+ # queued 01:12, nothing active, GPU idle, no dispatch for
+ # ~1h05m, no record anywhere) must name itself next time. The
+ # watchdog fires ONE error line per stalled row and takes NO
+ # action on it -- the mechanism is still unnamed, and settling
+ # or failing rows on an unnamed mechanism is how records lie.
+ def setUp(self):
+  self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.store=WorkspaceStore(Path(self.temp.name));self.w=self.store.create('Watchdog test')['id']
+  self.hub=SimpleNamespace(store=self.store,gate=threading.RLock(),reserved=False,instances={},busy=lambda **kw:False)
+  st=SimpleNamespace(chat=SimpleNamespace(stop=lambda:None),start=lambda v:None,start_image=lambda v:None,voice=SimpleNamespace(start=lambda v:None,cancel=lambda:None),cancel=lambda:None,cancel_image=lambda:None,image_service=None)
+  self.hub.studio=lambda w:st;self.queue=JobQueue(self.hub);self.queue.available_gpu=lambda row:False
+ def _records(self):
+  from unittest import mock
+  from studio_diagnostics import LOG
+  calls=[]
+  patcher=mock.patch.object(LOG,'record',lambda *a,**kw:calls.append((a,kw)))
+  patcher.start();self.addCleanup(patcher.stop)
+  return calls
+ def _stall_records(self,calls):
+  return [c for c in calls if 'stall watchdog' in (c[0][2] if len(c[0])>2 else '')]
+ def test_fires_once_past_bound_and_takes_no_action(self):
+  import time
+  self.queue.enqueue(self.w,'video',dict(prompt='stuck'))
+  row=self.queue.doc['jobs'][0];row['submitted']=time.time()-1001
+  calls=self._records()
+  for _ in range(3):self.queue.tick()
+  stalls=self._stall_records(calls)
+  self.assertEqual(len(stalls),1)
+  self.assertEqual(stalls[0][0][0],'error');self.assertEqual(stalls[0][1].get('job'),row['id'])
+  self.assertEqual(row['status'],'queued')
+ def test_silent_before_bound(self):
+  self.queue.enqueue(self.w,'video',dict(prompt='fresh'))
+  calls=self._records();self.queue.tick()
+  self.assertEqual(self._stall_records(calls),[])
+ def test_silent_while_a_row_is_running(self):
+  import time
+  self.queue.enqueue(self.w,'video',dict(prompt='old'))
+  self.queue.enqueue(self.w,'video',dict(prompt='busy'))
+  old,running=self.queue.doc['jobs'];old['submitted']=time.time()-1001;running['status']='running'
+  self.queue._watch_stalled({'cooling':False})
+  self.assertNotIn(old['id'],self.queue._stall_logged)
+ def test_silent_when_paused_or_cooling(self):
+  import time
+  self.queue.enqueue(self.w,'video',dict(prompt='held'))
+  row=self.queue.doc['jobs'][0];row['submitted']=time.time()-1001
+  self.queue.doc['paused']=True;self.queue._watch_stalled({'cooling':False})
+  self.assertEqual(self.queue._stall_logged,set())
+  self.queue.doc['paused']=False;self.queue._watch_stalled({'cooling':True})
+  self.assertEqual(self.queue._stall_logged,set())

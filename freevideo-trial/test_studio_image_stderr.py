@@ -271,6 +271,73 @@ class WorkFailureTests(unittest.TestCase):
         self.assertEqual(state['worker_stderr_tail'], FAIL_TEXT)
 
 
+PROGRESS_THEN_HANG_CHILD = (
+    'import json, sys, time\n'
+    "print(json.dumps({'phase': 'progress', 'stage': 'decode', 'fraction': 0.9}), flush=True)\n"
+    'while True:\n'
+    '    time.sleep(60)\n'
+)
+PROGRESS_THEN_DIE_CHILD = (
+    'import json, sys\n'
+    "print(json.dumps({'phase': 'progress', 'stage': 'denoise', 'fraction': 0.5}), flush=True)\n"
+    'sys.exit(3)\n'
+)
+
+
+class FailureRecordTests(unittest.TestCase):
+    """PR-1: a failure record names its own mechanism.
+
+    The 2026-12-28 job 665884a8 died DURING DECODE at 608 s on the
+    infer deadline's signature and filed as a bare 'worker_exit' --
+    the deadline impersonating a death, the live progress
+    discarded, the exit code never read. These pins drive work()
+    with real children (the WorkFailureTests posture): the
+    deadline kill files as worker_timeout WITH its evidence, a
+    genuine mid-job death files as worker_exit WITH its evidence,
+    and a death before any progress stamps no progress at all.
+    """
+
+    def _run_work(self, child, **patches):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        service = make_service()
+        service.spawn = lambda root, machine, env, descriptor: spawn_child(child)
+        service._busy = True
+        service.requests.put(dict(
+            prompt='a portrait', width=256, height=256, seed=1,
+            images=[], loras=[], path=str(Path(tmp.name) / 'out.png')))
+        with mock.patch.object(service_module, 'INFER_DEADLINE_SECONDS',
+                               patches.get('deadline', 600.)):
+            service.work(Path(tmp.name), {'model_root': tmp.name,
+                                          'device_backend': 'cpu'})
+        return service.state
+
+    def test_deadline_kill_files_as_worker_timeout_with_evidence(self):
+        state = self._run_work(PROGRESS_THEN_HANG_CHILD, deadline=2.)
+        self.assertEqual(state['phase'], 'failed')
+        self.assertEqual(state['error'], 'worker_timeout')
+        self.assertIn('decode', state['error_detail'])
+        self.assertIn('90%', state['error_detail'])
+        self.assertEqual(state['last_progress'],
+                         {'stage': 'decode', 'fraction': 0.9, 'at_deadline': True})
+        self.assertIsInstance(state['worker_exit_code'], int)
+        self.assertNotEqual(state['worker_exit_code'], 0)
+
+    def test_genuine_death_files_as_worker_exit_with_evidence(self):
+        state = self._run_work(PROGRESS_THEN_DIE_CHILD)
+        self.assertEqual(state['phase'], 'failed')
+        self.assertEqual(state['error'], 'worker_exit')
+        self.assertEqual(state['last_progress'],
+                         {'stage': 'denoise', 'fraction': 0.5, 'at_deadline': False})
+        self.assertEqual(state['worker_exit_code'], 3)
+
+    def test_death_before_progress_stamps_no_progress(self):
+        state = self._run_work(FAIL_CHILD)
+        self.assertEqual(state['error'], 'worker_exit')
+        self.assertEqual(state['worker_exit_code'], 3)
+        self.assertNotIn('last_progress', state)
+
+
 class ErrorRowTests(unittest.TestCase):
     """A worker-reported error row gains the tail beside error_detail;
     sessions that keep no tail (the pre-#75 shape) gain nothing."""
@@ -430,6 +497,25 @@ class FinishImageRecordTests(unittest.TestCase):
         self.assertEqual(record['error_detail'], 'RuntimeError: bang')
         self.assertNotIn('worker_stderr_tail', record)
 
+    def test_failed_record_carries_progress_and_exit_code(self):
+        # PR-1 at the record: the service state's failure evidence
+        # (last progress + exit code) lands on job.json beside
+        # error_detail, and a worker_timeout keeps its own name as
+        # the record's message instead of impersonating a death.
+        app = self._app([{'phase': 'failed', 'error': 'worker_timeout',
+                          'error_detail': 'Inference deadline of 600s expired during decode',
+                          'last_progress': {'stage': 'decode', 'fraction': 0.9,
+                                            'at_deadline': True},
+                          'worker_exit_code': -9}])
+        row = dict(id='job', status='running', started=0,
+                   settings={'workspace_id': 'fixture'})
+        record = self._run(app, row)
+        self.assertEqual(record['status'], 'failed')
+        self.assertEqual(record['message'], 'worker_timeout')
+        self.assertEqual(record['last_progress'],
+                         {'stage': 'decode', 'fraction': 0.9, 'at_deadline': True})
+        self.assertEqual(record['worker_exit_code'], -9)
+
     def test_completed_job_record_has_no_tail(self):
         output = self.root / 'uploads/freevideo-image/result.png'
         output.parent.mkdir(parents=True)
@@ -441,6 +527,71 @@ class FinishImageRecordTests(unittest.TestCase):
         record = self._run(app, row)
         self.assertEqual(record['status'], 'completed')
         self.assertNotIn('worker_stderr_tail', record)
+
+
+class GpuHolderTests(unittest.TestCase):
+    """PR-1 (Eli's addition): /api/state names the card's holder.
+
+    The query machinery (NVML via background_room.Gpu) is faked at
+    the module seam; the classification under test is studio's:
+    the largest process on the card, named 'studio' when it is the
+    image worker's own family, 'external' otherwise -- and None
+    whenever the card is free or the query cannot run, because the
+    state response must never break over a holder it cannot name.
+    """
+
+    def _app(self, rows, worker_pid=None, gpu_error=False):
+        app = studio.Studio.__new__(studio.Studio)
+        process = None
+        if worker_pid is not None:
+            process = types.SimpleNamespace(pid=worker_pid, poll=lambda: None)
+        app.image_service = types.SimpleNamespace(process=process)
+        room = types.ModuleType('freevideo_engine.background_room')
+
+        class _Gpu:
+            def __init__(self, uuid):
+                pass
+
+            def processes(self):
+                if gpu_error:
+                    raise RuntimeError('nvml gone')
+                return rows
+
+        room.Gpu = _Gpu
+        room.family = lambda pid: {pid, pid + 1000}
+        self._room = room
+        return app
+
+    def _holder(self, app):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        app.directory = root
+        (root / 'runtime').mkdir(parents=True)
+        (root / 'runtime' / 'machine.json').write_text(
+            json.dumps({'gpu_uuid': 'GPU-fixture'}), encoding='utf-8')
+        with mock.patch.dict(sys.modules,
+                             {'freevideo_engine.background_room': self._room}), \
+                mock.patch.object(studio, 'ROOT', root):
+            return app.gpu_holder()
+
+    def test_external_holder_named_with_size(self):
+        app = self._app({4242: 3 * 1024 ** 3, 777: 128 * 1024 ** 2})
+        self.assertEqual(self._holder(app),
+                         {'pid': 4242, 'mib': 3072, 'kind': 'external'})
+
+    def test_studio_worker_named_as_studio(self):
+        app = self._app({222: 512 * 1024 ** 2}, worker_pid=222)
+        self.assertEqual(self._holder(app),
+                         {'pid': 222, 'mib': 512, 'kind': 'studio'})
+
+    def test_free_card_names_nobody(self):
+        app = self._app({})
+        self.assertIsNone(self._holder(app))
+
+    def test_query_failure_names_nobody(self):
+        app = self._app(None, gpu_error=True)
+        self.assertIsNone(self._holder(app))
 
 
 if __name__ == '__main__':
