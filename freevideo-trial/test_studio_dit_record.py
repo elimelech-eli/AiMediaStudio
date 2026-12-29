@@ -651,7 +651,7 @@ class QueueStripTests(unittest.TestCase):
         self.queue = JobQueue(hub)
 
     def test_enqueue_strips_all_four_internal_keys(self):
-        settings = dict(prompt='A portrait', seed=3)
+        settings = dict(owner='user', prompt='A portrait', seed=3)
         settings.update(self.FORGED)
         returned = self.queue.enqueue(self.w, 'image', settings)
         for key in self.FORGED:
@@ -666,7 +666,7 @@ class QueueStripTests(unittest.TestCase):
 
     def test_enqueue_strips_on_other_engines_too(self):
         returned = self.queue.enqueue(
-            self.w, 'video', dict(prompt='A clip', _dit_mode='base',
+            self.w, 'video', dict(owner='user', prompt='A clip', _dit_mode='base',
                                   _lora_path='/evil'))
         self.assertNotIn('_dit_mode', returned['settings'])
         self.assertNotIn('_lora_path', returned['settings'])
@@ -686,7 +686,7 @@ class QueueStripTests(unittest.TestCase):
         self.app.image_service = service
         self.app.image_info = lambda: {'ready': True, 'model': 'qwen',
                                        'install': {}}
-        settings = dict(prompt='A portrait',
+        settings = dict(owner='user', prompt='A portrait',
                         model_id='image-dit-base', seed=3)
         settings.update(self.FORGED)
         with mock.patch.dict(sys.modules, _engine_stub_modules()):

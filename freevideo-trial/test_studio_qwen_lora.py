@@ -373,6 +373,7 @@ class QwenQueueLoraTests(unittest.TestCase):
         arm_studio_teardown(self, lambda: self.app)
 
     def dispatch(self, settings, engine='image'):
+        settings = dict(settings); settings.setdefault('owner', 'user')
         with mock.patch.dict(sys.modules, _engine_stub_modules()):
             row = self.queue.enqueue(self.w, engine, settings)
             self.queue.tick()
@@ -871,6 +872,7 @@ class QwenStackLoraTests(unittest.TestCase):
         arm_studio_teardown(self, lambda: self.app)
 
     def dispatch(self, settings, engine='image'):
+        settings = dict(settings); settings.setdefault('owner', 'user')
         with mock.patch.dict(sys.modules, _engine_stub_modules()):
             row = self.queue.enqueue(self.w, engine, settings)
             self.queue.tick()

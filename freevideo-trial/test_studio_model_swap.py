@@ -316,7 +316,7 @@ class QueueSwapWiringTests(unittest.TestCase):
         self.queue.available_gpu = lambda row: True
 
     def submit_image(self, **settings):
-        value = dict(prompt='A portrait', **settings)
+        value = dict(owner='user', prompt='A portrait', **settings)
         return self.queue.enqueue(self.w, 'image', value)
 
     def test_job_without_model_id_dispatches_as_before(self):
@@ -671,7 +671,7 @@ class QueueContentPackWiringTests(unittest.TestCase):
 
     def submit(self, model_id):
         return self.queue.enqueue(self.w, 'image',
-                                  dict(prompt='A portrait',
+                                  dict(owner='user', prompt='A portrait',
                                        model_id=model_id))
 
     def job(self, row):
@@ -2215,7 +2215,7 @@ class QueueWanWiringTests(unittest.TestCase):
             ensure=lambda mid, e: seen.append((mid, e)))
         row = self.queue.enqueue(
             self.w, 'video',
-            dict(prompt='she dances', model_id=WAN_ID,
+            dict(owner='user', prompt='she dances', model_id=WAN_ID,
                  continue_from='segment-prev'))
         self.queue.tick()
         self.assertEqual(len(self.launched), 1)
@@ -2230,7 +2230,7 @@ class QueueWanWiringTests(unittest.TestCase):
 
     def test_wan_not_installed_fails_clean_named_no_dispatch(self):
         row = self.queue.enqueue(self.w, 'video',
-                                 dict(prompt='she dances',
+                                 dict(owner='user', prompt='she dances',
                                       model_id=WAN_ID))
         self.queue.tick()
         job = self.job(row)
@@ -2240,7 +2240,7 @@ class QueueWanWiringTests(unittest.TestCase):
 
     def test_h3_job_without_model_id_dispatches_as_before(self):
         row = self.queue.enqueue(self.w, 'video',
-                                 dict(prompt='she dances'))
+                                 dict(owner='user', prompt='she dances'))
         self.queue.tick()
         self.assertEqual(len(self.launched), 1)
         self.assertEqual(self.job(row)['status'], 'running')
@@ -2612,7 +2612,7 @@ class SdxlLastHopTests(unittest.TestCase):
     def test_adapter_failure_fails_clean_and_releases_lock(self):
         self.adapter.fail = 'FaceID weights are not installed (fake)'
         row = self.app.start_image(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=1))
         self.wait_done()
         saved = self.saved(row)
@@ -2623,7 +2623,7 @@ class SdxlLastHopTests(unittest.TestCase):
         # The lock is truly released: a follow-up job runs.
         self.adapter.fail = None
         row2 = self.app.start_image(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=2))
         self.wait_done()
         self.assertEqual(self.saved(row2)['status'], 'completed')
@@ -2716,7 +2716,7 @@ class SdxlQueueHopTests(unittest.TestCase):
 
     def test_queue_dispatched_sdxl_job_completes_via_adapter(self):
         row = self.queue.enqueue(self.w, 'image', dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=['anchor.png'], seed=424242))
         self.queue.tick()
         from studio_test_support import wait_for_job
@@ -2751,7 +2751,7 @@ class SdxlQueueHopTests(unittest.TestCase):
         # records are history, new ones are truth.
         self.adapter.faceid_projection = 'plus (deluxe clip wired)'
         row = self.queue.enqueue(self.w, 'image', dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=['anchor.png'], seed=424242))
         self.queue.tick()
         from studio_test_support import wait_for_job
@@ -3298,6 +3298,7 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
         arm_studio_teardown(self, lambda: self.app)
 
     def dispatch(self, settings):
+        settings = dict(settings); settings.setdefault('owner', 'user')
         row = self.queue.enqueue(self.w, 'image', settings)
         self.queue.tick()
         from studio_test_support import wait_for_job
@@ -3315,7 +3316,7 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
 
     def test_lora_job_resolves_stamps_and_records(self):
         row = self.dispatch(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=424242, lora='nyxie-sdxl-500',
             lora_scale=0.8))
         saved = self.saved_job(row)
@@ -3336,7 +3337,7 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
 
     def test_unknown_lora_id_fails_clean_no_generation(self):
         row = self.dispatch(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=424242, lora='no-such-lora'))
         failed = self.queue_row(row)
         self.assertEqual(failed['status'], 'failed')
@@ -3347,7 +3348,7 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
     def test_sha_mismatch_fails_clean_no_generation(self):
         Path(self.entry['path']).write_bytes(b'tampered bytes')
         row = self.dispatch(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=424242, lora='nyxie-sdxl-500'))
         failed = self.queue_row(row)
         self.assertEqual(failed['status'], 'failed')
@@ -3356,7 +3357,7 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
 
     def test_out_of_range_scale_fails_clean_no_generation(self):
         row = self.dispatch(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=424242, lora='nyxie-sdxl-500',
             lora_scale=3.5))
         failed = self.queue_row(row)
@@ -3366,7 +3367,7 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
 
     def test_no_lora_job_is_the_pre_77_hop(self):
         row = self.dispatch(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=424242))
         saved = self.saved_job(row)
         self.assertEqual(saved['status'], 'completed',
@@ -3386,7 +3387,7 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
 
     def test_stack_job_resolves_stamps_and_records(self):
         row = self.dispatch(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=424242,
             loras=[{'id': 'nyxie-sdxl-500', 'scale': 0.8},
                    {'id': 'nyxie-sdxl-detail', 'scale': 0.5}]))
@@ -3411,7 +3412,7 @@ class SdxlLoraQueueHopTests(unittest.TestCase):
 
     def test_both_surfaces_refuse_by_name_no_generation(self):
         row = self.dispatch(dict(
-            prompt='A portrait', model_id='image-sdxl-realvis',
+            owner='user', prompt='A portrait', model_id='image-sdxl-realvis',
             images=[], seed=424242, lora='nyxie-sdxl-500',
             loras=[{'id': 'nyxie-sdxl-detail'}]))
         failed = self.queue_row(row)

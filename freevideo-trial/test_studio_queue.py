@@ -13,7 +13,7 @@ class QueueTests(unittest.TestCase):
   st=SimpleNamespace(chat=SimpleNamespace(stop=lambda:None),start=lambda v:start('video',v),start_image=lambda v:start('image',v),voice=SimpleNamespace(start=lambda v:start('voice',v),cancel=lambda:None),cancel=lambda:None,cancel_image=lambda:None,image_service=None)
   self.hub.studio=lambda w:st;self.queue=JobQueue(self.hub);self.queue.available_gpu=lambda row:True
  def submit(self,engine='video'):
-  return self.queue.enqueue(self.w,engine,dict(prompt='Original prompt',text='Original script',model_spec={'id':'original'},context_snapshot={'revision':2}))
+  return self.queue.enqueue(self.w,engine,dict(owner='user',prompt='Original prompt',text='Original script',model_spec={'id':'original'},context_snapshot={'revision':2}))
  def _settle_order_events(self):
   # Shared recorder for the emit-order pins: wraps the
   # diagnostics record and the queue save with markers on one
@@ -144,7 +144,7 @@ class QueueTests(unittest.TestCase):
   self.submit();self.submit();self.queue.available_gpu=lambda row:False;self.queue.tick();self.assertFalse(self.launched);self.queue.available_gpu=lambda row:True;self.hub.busy=lambda **kw:True;self.queue.tick();self.assertFalse(self.launched);self.hub.busy=lambda **kw:False
   self.hub.studio=lambda w:(_ for _ in ()).throw(ValueError('Input unavailable'));self.queue.tick();self.assertEqual(self.queue.doc['jobs'][0]['status'],'failed');self.assertEqual(self.queue.pending()[0]['status'],'queued')
  def test_pending_project_is_pinned_and_request_is_deep_copied(self):
-  value=dict(prompt='Before',model_spec={'id':'chosen'});a=self.queue.enqueue(self.w,'video',value);value['model_spec']['id']='later';self.assertEqual(a['settings']['model_spec']['id'],'chosen')
+  value=dict(owner='user',prompt='Before',model_spec={'id':'chosen'});a=self.queue.enqueue(self.w,'video',value);value['model_spec']['id']='later';self.assertEqual(a['settings']['model_spec']['id'],'chosen')
   with self.assertRaisesRegex(ValueError,'active job'):self.store.update(self.w,{'deleted':True})
  def test_pause_survives_restart_and_orphan_submission_is_recoverable(self):
   a=self.submit();self.queue.action({'action':'pause'});self.queue.tick();self.assertFalse(self.launched)
@@ -156,11 +156,11 @@ class QueueTests(unittest.TestCase):
   calls=[]
   self.queue.training=SimpleNamespace(start=lambda row,settings,file:calls.append(('start',row['id'],settings,file)),
    cancel=lambda id:calls.append(('cancel',id)))
-  row=self.queue.enqueue(self.w,'training',dict(dataset='nyxie',trigger='nyxieprime',smoke=True))
+  row=self.queue.enqueue(self.w,'training',dict(owner='user',dataset='nyxie',trigger='nyxieprime',smoke=True))
   self.assertEqual(row['settings']['steps'],20);self.assertEqual(row['settings']['full_steps'],1500)
   self.assertIn('smoke test',row['settings']['prompt'])
   with self.assertRaisesRegex(ValueError,'Trigger word'):
-   self.queue.enqueue(self.w,'training',dict(dataset='nyxie',trigger='1bad'))
+   self.queue.enqueue(self.w,'training',dict(owner='user',dataset='nyxie',trigger='1bad'))
   self.queue.tick();self.assertEqual(calls[0][0],'start');self.assertEqual(calls[0][2]['dataset'],'nyxie')
   # The fake worker left the job file queued; simulate the service running it.
   atomic(self.queue.file(self.queue.doc['jobs'][0]),dict(id=row['id'],status='running',settings=self.queue.doc['jobs'][0]['settings']))
@@ -177,12 +177,12 @@ class QueueTests(unittest.TestCase):
   calls=[]
   self.queue.training=SimpleNamespace(start=lambda row,settings,file:calls.append(('start',row['id'],settings,file)),
    cancel=lambda id:calls.append(('cancel',id)))
-  row=self.queue.enqueue(self.w,'training',dict(dataset='nyxie',trigger='nyxieprime',arch='sdxl',steps=500,save_every=250))
+  row=self.queue.enqueue(self.w,'training',dict(owner='user',dataset='nyxie',trigger='nyxieprime',arch='sdxl',steps=500,save_every=250))
   self.assertEqual(row['settings']['arch'],'sdxl');self.assertEqual(row['settings']['model'],'image-sdxl-realvis')
   self.assertEqual(row['settings']['model_spec']['name'],'AI-Toolkit · SDXL LoRA')
   self.queue.tick();self.assertEqual(calls[0][0],'start');self.assertEqual(calls[0][2]['arch'],'sdxl')
   with self.assertRaisesRegex(ValueError,'arch must be one of'):
-   self.queue.enqueue(self.w,'training',dict(dataset='nyxie',arch='flux'))
+   self.queue.enqueue(self.w,'training',dict(owner='user',dataset='nyxie',arch='flux'))
 
  def test_gpu_admission_accepts_null_model_memory(self):
   from unittest.mock import patch
@@ -261,7 +261,7 @@ class StallWatchdogTests(unittest.TestCase):
   return [c for c in calls if 'stall watchdog' in (c[0][2] if len(c[0])>2 else '')]
  def test_fires_once_past_bound_and_takes_no_action(self):
   import time
-  self.queue.enqueue(self.w,'video',dict(prompt='stuck'))
+  self.queue.enqueue(self.w,'video',dict(owner='user',prompt='stuck'))
   row=self.queue.doc['jobs'][0];row['submitted']=time.time()-1001
   calls=self._records()
   for _ in range(3):self.queue.tick()
@@ -270,19 +270,19 @@ class StallWatchdogTests(unittest.TestCase):
   self.assertEqual(stalls[0][0][0],'error');self.assertEqual(stalls[0][1].get('job'),row['id'])
   self.assertEqual(row['status'],'queued')
  def test_silent_before_bound(self):
-  self.queue.enqueue(self.w,'video',dict(prompt='fresh'))
+  self.queue.enqueue(self.w,'video',dict(owner='user',prompt='fresh'))
   calls=self._records();self.queue.tick()
   self.assertEqual(self._stall_records(calls),[])
  def test_silent_while_a_row_is_running(self):
   import time
-  self.queue.enqueue(self.w,'video',dict(prompt='old'))
-  self.queue.enqueue(self.w,'video',dict(prompt='busy'))
+  self.queue.enqueue(self.w,'video',dict(owner='user',prompt='old'))
+  self.queue.enqueue(self.w,'video',dict(owner='user',prompt='busy'))
   old,running=self.queue.doc['jobs'];old['submitted']=time.time()-1001;running['status']='running'
   self.queue._watch_stalled({'cooling':False})
   self.assertNotIn(old['id'],self.queue._stall_logged)
  def test_silent_when_paused_or_cooling(self):
   import time
-  self.queue.enqueue(self.w,'video',dict(prompt='held'))
+  self.queue.enqueue(self.w,'video',dict(owner='user',prompt='held'))
   row=self.queue.doc['jobs'][0];row['submitted']=time.time()-1001
   self.queue.doc['paused']=True;self.queue._watch_stalled({'cooling':False})
   self.assertEqual(self.queue._stall_logged,set())

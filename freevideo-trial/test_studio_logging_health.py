@@ -170,7 +170,7 @@ class QueueFailureRecordTests(unittest.TestCase):
                 from studio_queue import JobQueue
                 queue = JobQueue(_FakeHub(root))
                 queue.available_gpu = lambda row: True
-                row = queue.enqueue('free-work', 'video', {'prompt': 'x'})
+                row = queue.enqueue('free-work', 'video', {'prompt': 'x', 'owner': 'user'})
                 queue.tick()
             failed = next(j for j in queue.doc['jobs']
                           if j['id'] == row['id'])
@@ -1131,7 +1131,7 @@ class ActionCorrelationTests(unittest.TestCase):
                                           timeout=30)
         conn.request('POST', '/api/image/generate',
                      body=json.dumps(
-                         {'prompt': 'x',
+                         {'prompt': 'x', 'owner': 'user',
                           'model_id': 'image-sdxl-realvis'}),
                      headers={'Host': '127.0.0.1:%d' % port,
                               'Origin': 'http://127.0.0.1:%d' % port,

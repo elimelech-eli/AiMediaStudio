@@ -364,7 +364,7 @@ class WanHttpIntegrationTests(WanVideoCase):
         return status, json.loads(payload) if payload else {}
 
     def test_wan_named_post_dispatches_to_wan_branch(self):
-        body = {'prompt': 'she turns to camera and smiles',
+        body = {'owner': 'user', 'prompt': 'she turns to camera and smiles',
                 'model_id': WAN_ID, 'images': ['frame.png'],
                 'seed': 424242}
         status, payload = self.post('/api/generate', body)
@@ -421,7 +421,7 @@ class WanRefusalTests(WanVideoCase):
                 studio, 'prepare',
                 side_effect=AssertionError('prepare must not run')):
             with self.assertRaises(ValueError) as caught:
-                self.app.start({'prompt': 'a stranger appears',
+                self.app.start({'owner': 'user', 'prompt': 'a stranger appears',
                                 'model_id': WAN_ID, 'seed': 424242})
         message = str(caught.exception)
         self.assertIn(WAN_ID, message)
@@ -439,7 +439,7 @@ class WanRefusalTests(WanVideoCase):
                 studio, 'prepare',
                 side_effect=AssertionError('prepare must not run')):
             with self.assertRaises(ValueError) as caught:
-                self.app.start({'prompt': 'a stranger appears',
+                self.app.start({'owner': 'user', 'prompt': 'a stranger appears',
                                 'model_id': WAN_ID, 'images': [],
                                 'image': '', 'seed': 424242})
         message = str(caught.exception)
@@ -460,7 +460,7 @@ class WanRefusalTests(WanVideoCase):
                     side_effect=AssertionError('prepare must not run')):
                 with self.assertRaises(ValueError) as caught:
                     self.app.start(
-                        {'prompt': 'she turns to camera',
+                        {'owner': 'user', 'prompt': 'she turns to camera',
                          'model_id': WAN_ID, 'images': ['frame.png'],
                          'seed': 424242})
             message = str(caught.exception)
@@ -485,7 +485,7 @@ class WanSingularFrameTests(WanVideoCase):
 
     def test_singular_image_field_supplies_the_frame(self):
         row = self.start_and_wait(
-            {'prompt': 'she turns to camera and smiles',
+            {'owner': 'user', 'prompt': 'she turns to camera and smiles',
              'model_id': WAN_ID, 'image': 'frame.png',
              'seed': 424242})
         self.assertEqual(row['status'], 'completed')
@@ -505,7 +505,7 @@ class WanSingularFrameTests(WanVideoCase):
     def test_images_list_wins_over_singular_image(self):
         (self.folder / 'uploads' / 'other.png').write_bytes(PNG_1PX)
         row = self.start_and_wait(
-            {'prompt': 'she turns to camera and smiles',
+            {'owner': 'user', 'prompt': 'she turns to camera and smiles',
              'model_id': WAN_ID, 'images': ['other.png'],
              'image': 'frame.png', 'seed': 424242})
         self.assertEqual(row['status'], 'completed')
@@ -549,6 +549,7 @@ class WanCaptureShapeTests(WanVideoCase):
         hub_store.context(w, dict(revision=0,
                                   references=[asset_row['id']]))
         captured = hub.capture(w, 'video', {
+            'owner': 'user',
             'prompt': 'she turns to camera and smiles',
             'model_id': WAN_ID, 'seed': 424242})
         # The shape capture actually produces: no images[] key at
@@ -602,7 +603,7 @@ class WanEngineMismatchTests(WanVideoCase):
                     side_effect=AssertionError('prepare must not run')):
             submitted = self.queue.enqueue(
                 self.workspace, 'video',
-                {'prompt': 'a clip', 'model_id': 'image-sdxl-realvis',
+                {'owner': 'user', 'prompt': 'a clip', 'model_id': 'image-sdxl-realvis',
                  'seed': 424242})
             self.queue.tick()
         start_mock.assert_not_called()
@@ -622,7 +623,7 @@ class WanEngineMismatchTests(WanVideoCase):
                 studio.Studio, 'start_image') as start_image_mock:
             submitted = self.queue.enqueue(
                 self.workspace, 'image',
-                {'prompt': 'a portrait', 'model_id': WAN_ID,
+                {'owner': 'user', 'prompt': 'a portrait', 'model_id': WAN_ID,
                  'seed': 424242})
             self.queue.tick()
         # start_image is the Qwen Service's only door: uncalled
@@ -683,7 +684,7 @@ class WanSettleTests(WanVideoCase):
         self.queue.residency = FakeResidency(FailingWanAdapter())
         submitted = self.queue.enqueue(
             self.workspace, 'video',
-            {'prompt': 'she turns to camera and smiles',
+            {'owner': 'user', 'prompt': 'she turns to camera and smiles',
              'model_id': WAN_ID, 'images': ['frame.png'],
              'seed': 424242})
         self.queue.tick()  # the dispatch tick alone
@@ -706,7 +707,7 @@ class WanSettleTests(WanVideoCase):
     def test_wan_success_keeps_the_poll_settle(self):
         submitted = self.queue.enqueue(
             self.workspace, 'video',
-            {'prompt': 'she turns to camera and smiles',
+            {'owner': 'user', 'prompt': 'she turns to camera and smiles',
              'model_id': WAN_ID, 'images': ['frame.png'],
              'seed': 424242})
         self.queue.tick()
@@ -728,7 +729,7 @@ class WanSettleTests(WanVideoCase):
     def test_settle_terminal_only_settles_rows_in_flight(self):
         submitted = self.queue.enqueue(
             self.workspace, 'video',
-            {'prompt': 'a clip', 'model_id': WAN_ID,
+            {'owner': 'user', 'prompt': 'a clip', 'model_id': WAN_ID,
              'images': ['frame.png'], 'seed': 424242})
         # A queued row is not in flight: refused, untouched.
         self.assertFalse(self.queue.settle_terminal(
@@ -843,7 +844,7 @@ class WanPeakTelemetryTests(WanVideoCase):
     def submit(self):
         submitted = self.queue.enqueue(
             self.workspace, 'video',
-            {'prompt': 'she turns to camera and smiles',
+            {'owner': 'user', 'prompt': 'she turns to camera and smiles',
              'model_id': WAN_ID, 'images': ['frame.png'],
              'seed': 424242})
         self.queue.tick()
@@ -1134,7 +1135,7 @@ class WanCancelTests(WanVideoCase):
             SteppingWanAdapter(pipe))
         submitted = self.queue.enqueue(
             self.workspace, 'video',
-            {'prompt': 'she turns to camera and smiles',
+            {'owner': 'user', 'prompt': 'she turns to camera and smiles',
              'model_id': WAN_ID, 'images': ['frame.png'],
              'seed': 424242})
         self.queue.tick()
@@ -1206,7 +1207,7 @@ class WanLegacyGoldenTests(WanVideoCase):
     prepare()'s own output for the same payload, golden-style."""
 
     def test_model_less_video_keeps_prepare_settings(self):
-        payload = {'prompt': 'a quiet lake at dawn', 'seed': 777,
+        payload = {'owner': 'user', 'prompt': 'a quiet lake at dawn', 'seed': 777,
                    'model_spec': {'id': 'video-h3',
                                   'name': 'VDN-H3 (legacy)'}}
         golden_folder = self.root / 'golden'

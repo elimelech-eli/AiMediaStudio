@@ -518,6 +518,7 @@ class QueueDitTests(unittest.TestCase):
                                        'install': {}}
 
     def dispatch(self, settings, engine='image'):
+        settings = dict(settings); settings.setdefault('owner', 'user')
         with mock.patch.dict(sys.modules, _engine_stub_modules()):
             row = self.queue.enqueue(self.w, engine, settings)
             deadline = _time.time() + 30
@@ -726,7 +727,7 @@ class QueueDitTests(unittest.TestCase):
                         13, 'Permission denied (injected storm)')
             return real_replace(src, dst)
 
-        settings = dict(prompt='A portrait',
+        settings = dict(owner='user', prompt='A portrait',
                         model_id='image-dit-base',
                         lora='nyxie-qwen-500', lora_scale=0.9,
                         seed=5)
