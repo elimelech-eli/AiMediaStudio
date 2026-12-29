@@ -323,6 +323,47 @@ def status(root=None):
                 state='ready' if available else 'partial' if downloaded else 'missing')
 
 
+def _problem(path, row, ledger):
+    """Why one pack file is not intact, in the readiness
+    vocabulary (PR-3): 'missing' (no file at the target), 'size'
+    (the file's bytes differ from the catalog pin), 'drift' (the
+    size matches but the ledger identity does not -- the file was
+    replaced under the ledger, or the ledger was never stamped
+    for these bytes), 'error' (the check itself failed). None
+    when the file is intact: the classes are _intact's own
+    checks, taken one at a time so the failing one can be named.
+    Readiness used to answer a bare False, and the Dec 2026 wedge
+    investigations burned hours on the difference between these.
+    """
+    try:
+        if not path.is_file():
+            return 'missing'
+        if path.stat().st_size != row['bytes']:
+            return 'size'
+        prior = ledger.get(str(path), {})
+        if not isinstance(prior, dict) or not all(
+                prior.get(k) == v for k, v in provision.file_identity(path, row).items()):
+            return 'drift'
+        return None
+    except Exception:
+        return 'error'
+
+
+def problems(root=None):
+    """The not-intact required files, each with its reason class
+    (see _problem): [{'file': ..., 'reason': ...}]. Mirrors
+    status()'s iteration over the required rows; status() itself
+    keeps its exact shape for its existing consumers."""
+    folder = base(root)
+    ledger = _read(folder, LEDGER)
+    found = []
+    for row in rows():
+        reason = _problem(target(row, root), row, ledger)
+        if reason is not None:
+            found.append(dict(file=row['file'], reason=reason))
+    return found
+
+
 def ready(root=None):
     return status(root)['ready']
 
