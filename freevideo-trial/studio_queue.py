@@ -406,10 +406,57 @@ class JobQueue:
   """Route a job's trained-LoRA surface: settings.loras (the
   two-LoRA stack) when the job names it, else the legacy
   settings.lora path, byte-for-byte the pre-stack dispatch.
-  A job naming neither resolves nothing, exactly as before."""
+  A video row's singular LoRA routes to the video resolver
+  (the H3 media surface); the stack stays image-only and its
+  resolver refuses a video row by name. A job naming neither
+  resolves nothing, exactly as before."""
   if row['settings'].get('loras') is not None:
    return self._resolve_job_loras(row,route)
+  if row.get('engine')=='video':
+   return self._resolve_job_video_lora(row)
   return self._resolve_job_lora(row,route)
+ def _resolve_job_video_lora(self,row):
+  """Resolve a VIDEO job's settings.lora (H3 route): the same
+  dispatch discipline as the image routes -- a training-catalog
+  id only, never a payload path; the entry's arch must be the
+  H3 video arch ('minimax_h3', the vocabulary's base-model
+  naming beside 'qwen_image_2'/'sdxl'); the file's bytes are
+  SHA-verified against the catalog pin by the same resolver.
+  The verified pair rides the row settings as
+  _lora_path/_lora_sha256, and prepare() writes it into
+  media.json's 'loras' -- the engine's own LoRA surface, which
+  digest-verifies the file again at load and prepares the
+  adapter cache before sampling. Returns None when the job
+  names no LoRA or the resolution verified, else the stated
+  failure reason.
+
+  Scope, stated: the singular surface only (a video job naming
+  settings.loras is refused by the stack resolver, unchanged),
+  and the H3 route only -- a Wan-model job refuses by name
+  below, because the Wan adapter does not consume the media
+  surface and a stamp it never reads would be a silent drop.
+  The scale contract is (0, 2]: the engine itself discards a
+  zero-strength adapter without a word, so a zero here is a
+  named refusal instead of a generation that quietly runs
+  without the LoRA the job asked for."""
+  settings=row['settings']
+  lora_id=settings.get('lora')
+  if not lora_id:return None
+  model_id=settings.get('model_id')
+  if model_id:
+   from studio_models import CATALOG
+   entry=CATALOG.get(model_id)
+   if entry is not None and entry.get('adapter')=='wan-diffusers':
+    return "Video LoRA failed: settings.lora rides the H3 route (media.json 'loras'); model_id %r is a Wan job and the Wan route does not consume a LoRA -- refusing by name rather than dropping it silently" % (model_id,)
+  scale=settings.get('lora_scale')
+  if scale is None:scale=1.0
+  if isinstance(scale,bool) or not isinstance(scale,(int,float)) or not 0<float(scale)<=2:
+   return 'Video LoRA failed: lora_scale must be a number greater than 0 and at most 2, got %r (a zero-strength adapter is discarded by the engine without a word; omit lora to generate without one)' % (scale,)
+  from studio_training import resolve_catalog_lora
+  try:resolved=resolve_catalog_lora(self.training.root,lora_id,arch='minimax_h3')
+  except ValueError as exc:return 'Video LoRA failed: %s' % exc
+  settings['_lora_path']=resolved['path'];settings['_lora_sha256']=resolved['sha256'];settings['lora_scale']=float(scale)
+  return None
  def _resolve_job_loras(self,row,route='sdxl'):
   """Resolve a job's settings.loras: a stack of trained
   catalog LoRAs, each {id, scale} (scale optional,
