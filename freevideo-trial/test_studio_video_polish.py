@@ -245,6 +245,90 @@ class EnsureToolsTests(unittest.TestCase):
                 polish.TOOLS, polish.tools_root = original_tools, original_root
 
 
+class TransportTests(unittest.TestCase):
+    """The default download transport (the #108 deploy defect):
+    the unified env's bundled cert store rejects github.com,
+    so a certificate-verification failure under Windows retries
+    through curl.exe (the Windows store) -- and nothing else
+    falls back, ever."""
+
+    def _cert_error(self):
+        import ssl
+        import urllib.error
+        return urllib.error.URLError(
+            ssl.SSLCertVerificationError(
+                '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'))
+
+    def _run(self, urlretrieve, platform='win32', which='curl.exe',
+             run_rc=0):
+        """Run _default_download INSIDE the patched context (the
+        patches die with the with block, so the call must happen
+        there). Returns (dest, curl argv list, error or None)."""
+        import subprocess as sp
+        import urllib.request
+        from unittest import mock
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(argv)
+            Path(argv[argv.index('-o') + 1]).write_bytes(b'ARCHIVE')
+            return sp.CompletedProcess(argv, run_rc, '', 'curl boom')
+
+        dest = Path(tempfile.mkdtemp()) / 'tool.zip'
+        error = None
+        with mock.patch.object(urllib.request, 'urlretrieve', urlretrieve), \
+                mock.patch.object(sys, 'platform', platform), \
+                mock.patch('shutil.which', lambda name: which), \
+                mock.patch.object(sp, 'run', fake_run):
+            try:
+                polish._default_download(
+                    'https://example.invalid/tool.zip', str(dest))
+            except polish.PolishError as exc:
+                error = exc
+        return dest, calls, error
+
+    def test_cert_failure_on_windows_retries_through_curl(self):
+        def fail(url, dest):
+            raise self._cert_error()
+        dest, calls, error = self._run(fail)
+        self.assertIsNone(error)
+        self.assertEqual(dest.read_bytes(), b'ARCHIVE')
+        self.assertEqual(len(calls), 1)
+        self.assertIn('-fL', calls[0])
+        self.assertIn('https://example.invalid/tool.zip', calls[0])
+
+    def test_curl_failure_is_a_polish_error(self):
+        def fail(url, dest):
+            raise self._cert_error()
+        dest, calls, error = self._run(fail, run_rc=22)
+        self.assertIsNotNone(error)
+        self.assertIn('curl exited 22', str(error))
+
+    def test_non_cert_failure_never_falls_back(self):
+        import urllib.error
+
+        def fail(url, dest):
+            raise urllib.error.URLError('connection refused')
+        dest, calls, error = self._run(fail)
+        self.assertIsNotNone(error)
+        self.assertEqual(calls, [])
+
+    def test_cert_failure_off_windows_never_falls_back(self):
+        def fail(url, dest):
+            raise self._cert_error()
+        dest, calls, error = self._run(fail, platform='linux')
+        self.assertIsNotNone(error)
+        self.assertEqual(calls, [])
+
+    def test_urllib_success_needs_no_curl(self):
+        def ok(url, dest):
+            Path(dest).write_bytes(b'ARCHIVE')
+        dest, calls, error = self._run(ok)
+        self.assertIsNone(error)
+        self.assertEqual(dest.read_bytes(), b'ARCHIVE')
+        self.assertEqual(calls, [])
+
+
 class FinishHookTests(unittest.TestCase):
     def test_polish_helper_stamps_the_row_and_restores_phase(self):
         import studio
