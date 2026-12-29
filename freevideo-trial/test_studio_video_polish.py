@@ -346,6 +346,66 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class RealProbeTests(unittest.TestCase):
+    """probe() against the REAL ffmpeg binary and REAL files --
+    no fakes anywhere near it (PR #116). The shipped probe
+    failed on every real file (its count run carried '-v error',
+    which suppresses the status line it parses, and
+    '-count_frames', removed in ffmpeg 7) while every other
+    test in this file stubbed the probe out. This class is the
+    standing antidote: it generates real clips with the real
+    encoder and asserts probe() reads them true."""
+
+    def _ffmpeg(self):
+        import shutil
+        return shutil.which('ffmpeg')
+
+    def _make_clip(self, folder, name, size, rate, seconds,
+                   audio=False):
+        ffmpeg = self._ffmpeg()
+        target = Path(folder) / name
+        args = [ffmpeg, '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i',
+                'testsrc=duration=%s:size=%s:rate=%s' % (seconds, size, rate)]
+        if audio:
+            args += ['-f', 'lavfi', '-i',
+                     'sine=frequency=440:duration=%s' % seconds]
+        args += ['-c:v', 'libx264', '-pix_fmt', 'yuv420p']
+        if audio:
+            args += ['-c:a', 'aac', '-shortest']
+        args += [str(target), '-y']
+        import subprocess
+        subprocess.run(args, check=True, capture_output=True)
+        return target
+
+    def test_probe_reads_a_real_video_only_clip(self):
+        ffmpeg = self._ffmpeg()
+        if not ffmpeg:
+            self.skipTest('no ffmpeg on PATH')
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = self._make_clip(tmp, 'v.mp4', '320x240', 10, 1)
+            info = polish.probe(clip, ffmpeg)
+        self.assertEqual((info['width'], info['height']), (320, 240))
+        self.assertEqual(info['fps'], 10.0)
+        self.assertEqual(info['frames'], 10)
+        self.assertAlmostEqual(info['duration'], 1.0, delta=0.2)
+
+    def test_probe_reads_a_real_clip_with_audio(self):
+        # The H3 output shape that failed in production: a
+        # video stream with a native audio track beside it.
+        ffmpeg = self._ffmpeg()
+        if not ffmpeg:
+            self.skipTest('no ffmpeg on PATH')
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = self._make_clip(tmp, 'av.mp4', '640x576', 24, 2,
+                                   audio=True)
+            info = polish.probe(clip, ffmpeg)
+        self.assertEqual((info['width'], info['height']), (640, 576))
+        self.assertEqual(info['fps'], 24.0)
+        self.assertEqual(info['frames'], 48)
+        self.assertAlmostEqual(info['duration'], 2.0, delta=0.2)
+
+
 class FinishHookTests(unittest.TestCase):
     def test_polish_helper_stamps_the_row_and_restores_phase(self):
         import studio
