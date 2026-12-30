@@ -1321,6 +1321,44 @@ class Studio:
             LOG.record('error','video','Face swap failed; pre-swap video kept: '+str(stamp.get('reason')),workspace_id,row['id'])
         if old_phase is None:row.pop('phase',None)
         else:row['phase']=old_phase
+    def _match_completed_video(self,folder,row):
+        # Automatic skin color-match (PR #123,
+        # studio_skin_match): step 5 of Eli's anti-drift
+        # spec, after the face swap -- the swap repaints
+        # face skin, then this stage nudges the whole
+        # frame's skin palette statistics back toward the
+        # character's enrolled anchor baseline (PR #122).
+        # The seam never raises and never loses the
+        # pre-match file; its stamp is its own field
+        # (row['skin_match']): 'matched', 'skipped' (no
+        # character named, or no baseline enrolled),
+        # 'unavailable' (ffmpeg/venv not installed), or
+        # 'failed' (pre-match file kept). Runs inside the
+        # finish thread, before attach_media and before
+        # any continuation join, like polish and the swap:
+        # segments are matched once, combined.mp4 is never
+        # re-matched.
+        from studio_auto_audit import job_character
+        character=job_character(row)
+        old_phase=row.get('phase')
+        try:
+            row['phase']='Skin match (palette correction)'
+            write_json(folder/'job.json',row)
+        except OSError:
+            pass
+        from studio_skin_match import match_stamp_for
+        from studio_video_polish import thermal_guard
+        stamp=match_stamp_for(folder/'video.mp4',character=character,guard=thermal_guard())
+        row['skin_match']=stamp
+        workspace_id=row['settings'].get('workspace_id')
+        if stamp.get('status')=='matched':
+            LOG.record('info','video','Skin matched toward %s (%s refs): %s of %s frames'%(
+                stamp['character'],stamp['baseline_refs'],
+                stamp['frames_matched'],stamp['frames']),workspace_id,row['id'])
+        elif stamp.get('status')=='failed':
+            LOG.record('error','video','Skin match failed; pre-match video kept: '+str(stamp.get('reason')),workspace_id,row['id'])
+        if old_phase is None:row.pop('phase',None)
+        else:row['phase']=old_phase
 
     def finish_wan_video(self,folder,row,adapter,value,frame_path):
         # The Wan hop's completion path: the resident adapter
@@ -1395,6 +1433,7 @@ class Studio:
                 row['lora']=value.get('lora');row['lora_scale']=float(value.get('lora_scale',1.0));row['lora_sha256']=value.get('_lora_sha256')
             self._polish_completed_video(folder,row)
             self._swap_completed_video(folder,row)
+            self._match_completed_video(folder,row)
         except Exception as exc:
             if getattr(adapter,'abort_event',None) is not None and adapter.abort_event.is_set():
                 # The throat (PR #88): Studio.cancel() reached
@@ -1527,6 +1566,11 @@ class Studio:
                 # combines swapped segments, combined.mp4 is
                 # never re-swapped.
                 self._swap_completed_video(folder,row)
+                # Skin match last (PR #123): it harmonizes
+                # the swapped pixels' skin palette; the join
+                # combines matched segments, combined.mp4 is
+                # never re-matched.
+                self._match_completed_video(folder,row)
             if row['status']=='completed' and row.get('settings',{}).get('continue_from'):
                 try:
                     join_continuation(folder,row['settings']['continue_from'])
