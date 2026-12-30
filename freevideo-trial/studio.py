@@ -447,7 +447,7 @@ def prepare(options, folder):
     return command, dict(prompt=prompt, quality=quality, size=size, seed=seed, frames=frames,
                          seconds=round(frames/24,2), resolution=[width,height], task=task,
                          image=options.get('image'), video=options.get('video'),continue_from=parent,
-                         appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,scene_snapshot=options.get('scene_snapshot'),
+                         appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,character_guidance_unresolved=options.get('character_guidance_unresolved'),scene_snapshot=options.get('scene_snapshot'),
                          lora=lora_id if media.get('loras') else None,lora_scale=float(lora_scale) if media.get('loras') else None,lora_sha256=lora_sha256 if media.get('loras') else None)
 
 def tail(path, limit=120000):
