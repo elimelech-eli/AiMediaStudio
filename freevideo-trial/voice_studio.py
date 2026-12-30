@@ -35,6 +35,20 @@ def join_audio(paths,target,gap_ms=250):
                     output.writeframesraw(block)
     with wave.open(str(target),'rb') as result:return result.getnframes()/result.getframerate()
 
+def _convert_reference(source,dest):
+    # The import converter runs under the voice venv python --
+    # the interpreter whose stack (soundfile, torchaudio)
+    # voice_import.py imports -- launched the way start()
+    # launches voice_job.py, judged by its exit code, with
+    # its stderr tail naming a failure.
+    python=ENGINE/'.venv/Scripts/python.exe'
+    if not python.is_file():raise ValueError('Voice runtime is not installed; run the Studio installer first')
+    done=subprocess.run([str(python),'-B','-u',str(ROOT/'voice_import.py'),str(source),str(dest)],capture_output=True,text=True,timeout=600,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if done.returncode!=0:
+        tail=(done.stderr or done.stdout or '').strip()[-300:]
+        raise ValueError('Recording could not be imported: '+tail)
+    return done
+
 class VoiceStudio:
     def __init__(self,directory,profiles=None,busy=lambda:False,release=lambda:None):
         self.root=Path(directory);self.jobs=self.root/'jobs';self.profiles=Path(profiles) if profiles else self.root/'profiles'
@@ -143,6 +157,45 @@ class VoiceStudio:
         shutil.copyfile(source,folder/'reference.wav')
         profile=dict(id=key,name=name.strip(),description=row['settings']['description'],reference_text=row['settings']['text'],sha256=hashlib.sha256(source.read_bytes()).hexdigest())
         write(folder/'profile.json',profile);return profile
+    def import_profile(self,source,name,reference_text,description='',convert=None):
+        # Voice-profile import (PR #121): a profile born from a
+        # supplied recording + its exact transcript, in the
+        # identical on-disk shape save_profile produces, so the
+        # read route clones from it unchanged (including the
+        # read-time SHA re-verification -- the sha256 written
+        # here is over the converted reference.wav itself).
+        # The recording is normalized to the design-born
+        # reference format (24 kHz mono PCM_16 WAV) by the
+        # voice venv (voice_import.py); validation refuses by
+        # name, and a refused import leaves no folder behind.
+        if not isinstance(name,str) or not 1<=len(name.strip())<=80:raise ValueError('Enter a voice name of up to 80 characters')
+        if not isinstance(reference_text,str) or not reference_text.strip():raise ValueError('Enter the exact transcript of the supplied recording')
+        if len(reference_text)>5000:raise ValueError('Transcript limit: 5,000 characters')
+        if not isinstance(description,str) or len(description)>2000:raise ValueError('Describe the voice in up to 2,000 characters')
+        source=Path(source)
+        if not source.is_file():raise ValueError('Supplied recording is missing')
+        convert=convert or _convert_reference
+        key=uuid.uuid4().hex;staging=self.local_profiles/('.import-'+key);staging.mkdir()
+        try:
+            convert(source,staging/'reference.wav')
+            reference=staging/'reference.wav'
+            if not reference.is_file():raise ValueError('Import produced no reference audio')
+            with wave.open(str(reference),'rb') as check:
+                rate=check.getframerate();channels=check.getnchannels();frames=check.getnframes()
+            if rate!=24000 or channels!=1:raise ValueError('Imported reference is not 24 kHz mono (got %s Hz, %s channels)'%(rate,channels))
+            seconds=frames/rate if rate else 0
+            if seconds<2:raise ValueError('Recording is too short to clone from (%.1f seconds; minimum 2)'%seconds)
+            if seconds>180:raise ValueError('Recording is too long for a voice reference (%.0f seconds; maximum 180)'%seconds)
+            per_second=len(reference_text.strip())/seconds
+            if not 3<=per_second<=40:raise ValueError('Transcript does not fit the recording: %.0f characters for %.1f seconds (%.1f/second; speech runs 3-40)'%(len(reference_text.strip()),seconds,per_second))
+            profile=dict(id=key,name=name.strip(),description=description,reference_text=reference_text.strip(),sha256=hashlib.sha256(reference.read_bytes()).hexdigest())
+            write(staging/'profile.json',profile)
+            staging.rename(self.local_profiles/key)
+        except Exception:
+            shutil.rmtree(staging,ignore_errors=True);raise
+        row=self.valid_profile(self.local_profiles/key)
+        if row is None:raise ValueError('Imported voice failed profile validation')
+        return row
     def start(self,value):
         with self.lock:
             if self.current or self.other_busy():raise ValueError('Wait for the current media job to finish first')
