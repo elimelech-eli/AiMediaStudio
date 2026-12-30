@@ -591,12 +591,17 @@ def load_refs(root, character):
 
 
 def build_refs(root, character, folder, detectors=None, progress=None):
-    """Embed the largest face of every image in FOLDER -> refs npz."""
+    """Embed the largest face of every image in FOLDER -> refs npz.
+
+    Also records one skin-stats row per accepted ref (the
+    skin-drift gate's baseline, PR #122); a ref whose skin
+    is unmeasurable carries a NaN row and is excluded from
+    the baseline, never from the identity refs."""
     import cv2
     import numpy as np
     detectors = detectors or Detectors(root)
     folder = Path(folder)
-    vectors, sources, skipped = [], [], []
+    vectors, sources, skipped, skin_rows = [], [], [], []
     images = [p for p in sorted(folder.iterdir())
               if p.suffix.lower() in IMAGE_SUFFIXES]
     for index, image_path in enumerate(images):
@@ -614,13 +619,20 @@ def build_refs(root, character, folder, detectors=None, progress=None):
                    * (f['bbox'][3] - f['bbox'][1]))
         vectors.append(best['embedding'])
         sources.append(image_path.name)
+        stats = skin_stats(image)
+        skin_rows.append(stats if stats is not None
+                         else [float('nan')] * 7)
     if not vectors:
         raise ValueError('no faces found in any reference image')
     target = refs_path(root, character)
     target.parent.mkdir(parents=True, exist_ok=True)
     np.savez(target, vectors=np.array(vectors, dtype=np.float32),
-             sources=np.array(sources))
+             sources=np.array(sources),
+             skin=np.array(skin_rows, dtype=np.float32))
     return {'character': character, 'references': len(vectors),
+            'skin_baseline_refs': sum(
+                1 for row in skin_rows
+                if not any(value != value for value in row)),
             'skipped': skipped, 'file': str(target)}
 
 
@@ -637,6 +649,179 @@ def identity_score(embedding, refs, audited_name):
         if best is None or score > best:
             best = score
     return best
+
+
+# ------------------------------------------------------------------ skin
+# Skin-drift gate (PR #122, the anti-drift long-video
+# pipeline): chained H3 segments inherit the previous
+# segment's pixels, and the observed failure mode is skin
+# texture/tone drift compounding link over link (clean ->
+# leathery -> mottled -> cheetah print over a 139s chain).
+# The gate compares a segment's skin-region statistics
+# against the character's enrolled anchor refs and flags
+# drift BEFORE the next link is generated from the drifted
+# pixels. It sees tone/texture drift in skin regions only --
+# identity remains the face checks' job, and non-skin drift
+# is out of its view by design.
+#
+# A stats row is 7 numbers over the skin-masked pixels:
+# [mean_L, mean_a, mean_b, std_L, std_a, std_b, texture]
+# in CIELAB, texture = mean absolute Laplacian response
+# (mottling/leather/cheetah all raise it; plastic
+# over-smoothing lowers it). build_refs records one row per
+# enrolled ref in the refs npz ('skin' key, NaN where a ref
+# had no measurable skin); older npz files have no baseline
+# and the gate reports 'no-baseline' rather than guessing.
+SKIN_MIN_FRACTION = 0.005   # of frame pixels, to judge a frame
+SKIN_MIN_PIXELS = 2000
+# Flag thresholds. These are PRIORS, stated as such: the
+# calibration run (the gate walked along the 139s failure
+# chain, segment by segment -- it must trip by ~25s in, not
+# at the end) is a PC-side canary, and the constants get
+# tuned by what it measures.
+SKIN_TONE_Z_MAX = 4.0       # Lab-mean distance, anchor sigmas
+SKIN_SPREAD_Z_MAX = 4.0     # std_L distance (mottling)
+SKIN_TEXTURE_MAX = 1.8      # texture ratio vs anchor mean
+SKIN_TEXTURE_MIN = 0.55     # below: plastic over-smoothing
+SKIN_STD_FLOOR = 2.0        # Lab units; avoids sigma blowups
+
+
+def skin_mask(image):
+    """Boolean mask of skin-colored pixels: the classic
+    YCrCb gate intersected with an HSV gate (either alone
+    admits too much background)."""
+    import cv2
+    import numpy as np
+    ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    cr = ycrcb[:, :, 1].astype(np.int16)
+    cb = ycrcb[:, :, 2].astype(np.int16)
+    hue = hsv[:, :, 0].astype(np.int16)
+    sat = hsv[:, :, 1].astype(np.int16)
+    val = hsv[:, :, 2].astype(np.int16)
+    return ((cr >= 133) & (cr <= 173) & (cb >= 77) & (cb <= 127)
+            & (hue <= 25) & (sat >= 40) & (sat <= 255)
+            & (val >= 60))
+
+
+def skin_stats(image):
+    """The 7-number skin stats row for one BGR frame, or
+    None when the frame holds too little measurable skin."""
+    import cv2
+    import numpy as np
+    mask = skin_mask(image)
+    count = int(mask.sum())
+    if count < SKIN_MIN_PIXELS or count < SKIN_MIN_FRACTION * mask.size:
+        return None
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2Lab).astype(np.float32)
+    # OpenCV Lab is L*255/100, a/b offset by 128; work in
+    # true Lab units so distances read as perceptual steps.
+    lab[:, :, 0] *= 100.0 / 255.0
+    lab[:, :, 1] -= 128.0
+    lab[:, :, 2] -= 128.0
+    pixels = lab[mask]
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    texture = float(np.abs(
+        cv2.Laplacian(gray, cv2.CV_32F))[mask].mean())
+    return [float(pixels[:, 0].mean()), float(pixels[:, 1].mean()),
+            float(pixels[:, 2].mean()), float(pixels[:, 0].std()),
+            float(pixels[:, 1].std()), float(pixels[:, 2].std()),
+            texture]
+
+
+def skin_baseline(rows):
+    """Aggregate per-ref stats rows into (mean, std, count),
+    NaN rows excluded; None when no ref carried skin."""
+    import numpy as np
+    valid = [row for row in rows
+             if row is not None and not any(
+                 value != value for value in row)]
+    if not valid:
+        return None
+    data = np.array(valid, dtype=np.float64)
+    return data.mean(axis=0), data.std(axis=0), len(valid)
+
+
+def load_skin_baseline(root, character):
+    """The character's skin baseline from the refs npz, or
+    None (no refs, or refs enrolled before baselines)."""
+    path = refs_path(root, character)
+    if not path.is_file():
+        return None
+    import numpy as np
+    data = np.load(path, allow_pickle=False)
+    if 'skin' not in data:
+        return None
+    return skin_baseline(
+        [[float(v) for v in row] for row in data['skin']])
+
+
+def skin_distances(stats, baseline):
+    """(tone_z, spread_z, texture_ratio) for one frame's
+    stats row against the baseline."""
+    mean, std, _count = baseline
+    floors = [SKIN_STD_FLOOR] * 6 + [max(1.0, mean[6] * 0.15)]
+    tone = sum(((stats[i] - mean[i]) / max(std[i], floors[i])) ** 2
+               for i in range(3)) ** 0.5
+    spread = abs(stats[3] - mean[3]) / max(std[3], floors[3])
+    ratio = stats[6] / mean[6] if mean[6] else 1.0
+    return tone, spread, ratio
+
+
+def evaluate_skin(frame_stats, baseline):
+    """The gate verdict over sampled frames' stats rows
+    (None rows = unmeasurable frames). Medians judge: one
+    odd frame never condemns a segment, and a segment whose
+    typical frame drifted always flags."""
+    import numpy as np
+    rows = [row for row in frame_stats if row is not None]
+    report = {'frames_sampled': len(frame_stats),
+              'frames_measurable': len(rows)}
+    if baseline is None:
+        return dict(report, status='no-baseline')
+    if len(rows) * 2 < len(frame_stats) or not rows:
+        return dict(report, status='unmeasurable')
+    distances = [skin_distances(row, baseline) for row in rows]
+    tone = float(np.median([d[0] for d in distances]))
+    spread = float(np.median([d[1] for d in distances]))
+    ratio = float(np.median([d[2] for d in distances]))
+    report.update(tone_z=round(tone, 2), spread_z=round(spread, 2),
+                  texture_ratio=round(ratio, 2),
+                  per_frame=[dict(tone_z=round(d[0], 2),
+                                  spread_z=round(d[1], 2),
+                                  texture_ratio=round(d[2], 2))
+                             for d in distances])
+    flagged = (tone > SKIN_TONE_Z_MAX or spread > SKIN_SPREAD_Z_MAX
+               or ratio > SKIN_TEXTURE_MAX or ratio < SKIN_TEXTURE_MIN)
+    return dict(report, status='flag' if flagged else 'pass')
+
+
+def skin_gate(root, character, video, frames=8):
+    """Sample FRAMES frames evenly across VIDEO and judge
+    their skin statistics against CHARACTER's enrolled
+    baseline. The chain driver's per-segment gate."""
+    import cv2
+    baseline = load_skin_baseline(root, character)
+    capture = cv2.VideoCapture(str(video))
+    if not capture.isOpened():
+        return {'status': 'error',
+                'reason': 'could not open video: %s' % video}
+    try:
+        total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total < 1:
+            return {'status': 'error',
+                    'reason': 'video reports no frames: %s' % video}
+        stats = []
+        for index in range(frames):
+            capture.set(cv2.CAP_PROP_POS_FRAMES,
+                        int(total * (index + 0.5) / frames))
+            ok, frame = capture.read()
+            stats.append(skin_stats(frame) if ok else None)
+    finally:
+        capture.release()
+    return dict(evaluate_skin(stats, baseline),
+                character=character, video=str(video),
+                baseline_refs=baseline[2] if baseline else 0)
 
 
 # ------------------------------------------------------------------ audit
@@ -854,6 +1039,20 @@ def main(argv=None):
     track = '--no-activity' not in argv
     if argv[0] == 'install':
         print(json.dumps(install_auditor(root), indent=1))
+        return 0
+    if argv[0] == 'skin-gate':
+        relaunch = _maybe_relaunch(argv, root)
+        if relaunch is not None:
+            return relaunch
+        character = _arg(argv, '--character')
+        video = _arg(argv, '--video')
+        if not character or not video:
+            print('skin-gate needs --character and --video')
+            return 2
+        frames = int(_arg(argv, '--frames', '8'))
+        print(json.dumps(
+            skin_gate(root, character, video, frames=frames),
+            indent=1))
         return 0
     if argv[0] == 'build-refs':
         relaunch = _maybe_relaunch(argv, root)
