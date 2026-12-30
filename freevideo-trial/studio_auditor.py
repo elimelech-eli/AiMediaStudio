@@ -674,15 +674,25 @@ def identity_score(embedding, refs, audited_name):
 # and the gate reports 'no-baseline' rather than guessing.
 SKIN_MIN_FRACTION = 0.005   # of frame pixels, to judge a frame
 SKIN_MIN_PIXELS = 2000
-# Flag thresholds. These are PRIORS, stated as such: the
-# calibration run (the gate walked along the 139s failure
-# chain, segment by segment -- it must trip by ~25s in, not
-# at the end) is a PC-side canary, and the constants get
-# tuned by what it measures.
+# Flag thresholds. Calibrated by the 2026-12-30 walk of
+# the 139s failure chain (PR #125): tone crossed 4.0 at
+# ~22-27s in -- the ~25s bar -- and tone/spread climbed
+# monotonically to ~6.5/~7.9, so those two stand as
+# measured. The texture FLOOR was recalibrated in the
+# same walk: baselines enroll from still photos (sharp
+# micro-texture) while the gate only ever judges video
+# frames, which are inherently smoother -- clean video
+# frames read texture_ratio 0.41-0.51 against a stills
+# baseline, so the original 0.55 floor condemned clean
+# video by construction. The floor below sits under the
+# measured clean band with headroom and still far above
+# a true plastic collapse (micro-texture nearly gone,
+# ratio ~0.1). The MAX side is medium-independent: drift
+# ADDS texture energy, which reads high in any medium.
 SKIN_TONE_Z_MAX = 4.0       # Lab-mean distance, anchor sigmas
 SKIN_SPREAD_Z_MAX = 4.0     # std_L distance (mottling)
 SKIN_TEXTURE_MAX = 1.8      # texture ratio vs anchor mean
-SKIN_TEXTURE_MIN = 0.55     # below: plastic over-smoothing
+SKIN_TEXTURE_MIN = 0.35     # video floor (see above)
 SKIN_STD_FLOOR = 2.0        # Lab units; avoids sigma blowups
 
 

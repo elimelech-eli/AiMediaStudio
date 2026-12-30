@@ -108,6 +108,25 @@ class EvaluateTests(unittest.TestCase):
         verdict = auditor.evaluate_skin([stats] * 8, self.baseline)
         self.assertEqual(verdict['status'], 'flag')
 
+    def test_video_clean_texture_passes(self):
+        # Calibration regression pin (PR #125): clean VIDEO
+        # frames read texture_ratio 0.41-0.51 against a
+        # stills baseline -- the old 0.55 floor flagged a
+        # chain's first clean segment on texture alone.
+        stats = clean_stats()
+        stats[6] *= 0.45
+        verdict = auditor.evaluate_skin([stats] * 8, self.baseline)
+        self.assertEqual(verdict['status'], 'pass')
+
+    def test_plastic_texture_still_flags(self):
+        # A true over-smoothing collapse loses nearly all
+        # micro-texture (~0.1-0.2) -- far under the video
+        # floor, so the min side keeps its teeth.
+        stats = clean_stats()
+        stats[6] *= 0.2
+        verdict = auditor.evaluate_skin([stats] * 8, self.baseline)
+        self.assertEqual(verdict['status'], 'flag')
+
     def test_median_judges_not_the_worst_frame(self):
         wild = clean_stats()
         wild[6] *= 3.0
