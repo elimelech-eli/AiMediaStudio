@@ -1,0 +1,276 @@
+"""Face-swap stage tests (PR #120).
+
+The stage mirrors the video polish: it hooks the video
+finish paths after polish, verifies before it swaps, keeps
+the pre-swap file on any failure, and stamps its own
+row['face_swap'] field. The worker subprocess runs under
+the auditor's venv python in production; here a fake runner
+stands at the subprocess seam (the polish suite's pattern)
+and the worker script itself is exercised for its named
+refusal when its dependencies are absent.
+"""
+import json
+import py_compile
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import studio
+import studio_face_swap
+from studio_face_swap import (
+    MODEL, SwapError, average_embedding, swap_stamp_for,
+    verify_swap)
+
+SOURCE_INFO = dict(width=640, height=576, fps=24.0,
+                   duration=5.17, frames=124)
+VECTORS = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 0.0]]
+
+
+def fake_probe(path, ffmpeg):
+    if Path(path).name == 'swapped.mp4':
+        return dict(SOURCE_INFO)
+    return dict(SOURCE_INFO)
+
+
+class SwapFakeRun:
+    """Stands at the subprocess seam: extraction writes the
+    source's frame count, the worker writes the same count
+    plus its report, assembly writes the swapped file."""
+
+    def __init__(self, fail_stage=None, drop_frames=0):
+        self.commands = []
+        self.fail_stage = fail_stage
+        self.drop_frames = drop_frames
+
+    def __call__(self, command, stage):
+        command = [str(part) for part in command]
+        self.commands.append((stage, command))
+        if self.fail_stage == stage:
+            raise SwapError('%s blew up' % stage)
+        if any('face_swap_worker.py' in part for part in command):
+            out = Path(command[command.index('--out') + 1])
+            frames = Path(command[command.index('--frames') + 1])
+            names = sorted(p.name for p in frames.glob('*.png'))
+            for name in names[:len(names) - self.drop_frames]:
+                (out / name).write_bytes(b'png')
+            report = Path(command[command.index('--report') + 1])
+            report.write_text(json.dumps(dict(
+                frames=len(names), swapped=100,
+                provider='CPUExecutionProvider')),
+                encoding='utf-8')
+        elif '-framerate' in command:
+            Path(command[-1]).write_bytes(b'swapped-video')
+        else:
+            pattern = Path(command[-1])
+            for index in range(1, SOURCE_INFO['frames'] + 1):
+                (pattern.parent / ('%06d.png' % index)).write_bytes(
+                    b'png')
+        return None
+
+
+class ManifestTests(unittest.TestCase):
+    def test_inswapper_pin(self):
+        # Measured 2026-12-30 from two independent community
+        # mirrors serving byte-identical files (no official
+        # public distribution exists).
+        self.assertEqual(MODEL['file'], 'inswapper_128.onnx')
+        self.assertEqual(MODEL['bytes'], 554253681)
+        self.assertEqual(
+            MODEL['sha256'],
+            'e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af')
+
+
+class AverageEmbeddingTests(unittest.TestCase):
+    def test_mean_is_renormalized(self):
+        result = average_embedding([[3.0, 0.0], [0.0, 4.0],
+                                    [3.0, 4.0], [0.0, 0.0]])
+        self.assertAlmostEqual(result[0], 0.6)
+        self.assertAlmostEqual(result[1], 0.8)
+
+    def test_degenerate_inputs(self):
+        self.assertIsNone(average_embedding([]))
+        self.assertIsNone(average_embedding([[0.0, 0.0]]))
+        self.assertIsNone(average_embedding([[1.0], [1.0, 2.0]]))
+
+
+class VerifySwapTests(unittest.TestCase):
+    def test_same_shape_passes(self):
+        self.assertIsNone(verify_swap(SOURCE_INFO, dict(SOURCE_INFO)))
+
+    def test_dimensions_must_match_exactly(self):
+        other = dict(SOURCE_INFO, width=1280)
+        self.assertIn('dimensions', verify_swap(SOURCE_INFO, other))
+
+    def test_frame_count_uses_polish_tolerances(self):
+        within = dict(SOURCE_INFO, frames=SOURCE_INFO['frames'] - 2)
+        self.assertIsNone(verify_swap(SOURCE_INFO, within))
+        beyond = dict(SOURCE_INFO, frames=SOURCE_INFO['frames'] - 5)
+        self.assertIn('frame count', verify_swap(SOURCE_INFO, beyond))
+
+    def test_duration_drift_fails(self):
+        other = dict(SOURCE_INFO, duration=SOURCE_INFO['duration'] + 1)
+        self.assertIn('duration', verify_swap(SOURCE_INFO, other))
+
+
+class SwapStampTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.source = Path(self.temp.name) / 'video.mp4'
+        self.source.write_bytes(b'original-video')
+        self.tools = dict(model=Path(self.temp.name) / 'inswapper_128.onnx',
+                          ffmpeg=Path('/fake/ffmpeg'))
+
+    def stamp(self, run=None, **kwargs):
+        kwargs.setdefault('tools', self.tools)
+        kwargs.setdefault('python', '/auditor-venv/python')
+        kwargs.setdefault('auditor_root', '/auditor')
+        kwargs.setdefault('vectors', VECTORS)
+        kwargs.setdefault('probe_fn', fake_probe)
+        kwargs.setdefault('run', run or SwapFakeRun())
+        return swap_stamp_for(self.source, character='Vexia',
+                              **kwargs)
+
+    def test_success_replaces_and_stamps(self):
+        stages = []
+        run = SwapFakeRun()
+        stamp = self.stamp(run=run,
+                           guard=lambda stage: stages.append(stage))
+        self.assertEqual(stamp['status'], 'swapped')
+        self.assertEqual(stamp['character'], 'Vexia')
+        self.assertEqual(stamp['model'], 'inswapper_128')
+        self.assertEqual(stamp['sources'], 4)
+        self.assertEqual(stamp['provider'], 'CPUExecutionProvider')
+        self.assertEqual(stamp['frames'], SOURCE_INFO['frames'])
+        self.assertEqual(stamp['frames_swapped'], 100)
+        self.assertEqual(self.source.read_bytes(), b'swapped-video')
+        self.assertEqual(stages, ['extract', 'swap', 'assemble'])
+        worker = next(cmd for stage, cmd in run.commands
+                      if stage == 'face swap')
+        self.assertEqual(worker[0], '/auditor-venv/python')
+        self.assertTrue(any('face_swap_worker.py' in part
+                            for part in worker))
+        self.assertIn(str(self.tools['model']), worker)
+
+    def test_no_character_skips_without_running(self):
+        run = SwapFakeRun()
+        stamp = swap_stamp_for(self.source, character=None,
+                               run=run)
+        self.assertEqual(stamp['status'], 'skipped')
+        self.assertEqual(run.commands, [])
+
+    def test_no_refs_skips(self):
+        with mock.patch.object(studio_face_swap, 'load_vectors',
+                               lambda character, root: None):
+            stamp = swap_stamp_for(
+                self.source, character='Vexia', tools=self.tools,
+                python='/venv/python', auditor_root='/auditor')
+        self.assertEqual(stamp['status'], 'skipped')
+        self.assertIn('no refs enrolled', stamp['reason'])
+
+    def test_too_few_refs_skips_naming_the_count(self):
+        stamp = self.stamp(vectors=VECTORS[:2])
+        self.assertEqual(stamp['status'], 'skipped')
+        self.assertIn('only 2 refs', stamp['reason'])
+        self.assertEqual(self.source.read_bytes(), b'original-video')
+
+    def test_tools_missing_is_unavailable(self):
+        stamp = swap_stamp_for(self.source, character='Vexia',
+                               tools=None)
+        self.assertEqual(stamp['status'], 'unavailable')
+
+    def test_worker_failure_keeps_original(self):
+        stamp = self.stamp(run=SwapFakeRun(fail_stage='face swap'))
+        self.assertEqual(stamp['status'], 'failed')
+        self.assertIn('blew up', stamp['reason'])
+        self.assertEqual(self.source.read_bytes(), b'original-video')
+
+    def test_dropped_frames_fail_verification(self):
+        # Watch-point 2: faceless frames pass through, but a
+        # worker that DROPS frames instead is caught -- here
+        # by the produced-count check before assembly.
+        stamp = self.stamp(run=SwapFakeRun(drop_frames=3))
+        self.assertEqual(stamp['status'], 'failed')
+        self.assertIn('produced', stamp['reason'])
+        self.assertEqual(self.source.read_bytes(), b'original-video')
+
+    def test_unverified_output_keeps_original(self):
+        def bad_probe(path, ffmpeg):
+            if Path(path).name == 'swapped.mp4':
+                return dict(SOURCE_INFO, width=320)
+            return dict(SOURCE_INFO)
+        stamp = self.stamp(probe_fn=bad_probe)
+        self.assertEqual(stamp['status'], 'failed')
+        self.assertIn('verification', stamp['reason'])
+        self.assertEqual(self.source.read_bytes(), b'original-video')
+
+
+class EnsureToolsTests(unittest.TestCase):
+    def test_installs_a_verified_file_and_rejects_a_corrupt_one(self):
+        import hashlib
+        body = b'model-bytes'
+        row = dict(MODEL, bytes=len(body),
+                   sha256=hashlib.sha256(body).hexdigest())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'face-swap'
+            with mock.patch.object(studio_face_swap, 'MODEL', row), \
+                    mock.patch.object(studio_face_swap, 'tools_root',
+                                      lambda: root):
+                studio_face_swap.ensure_tools(
+                    download=lambda url, dest: Path(dest).write_bytes(body))
+                self.assertEqual(
+                    (root / MODEL['file']).read_bytes(), body)
+                (root / MODEL['file']).unlink()
+                with self.assertRaises(SwapError):
+                    studio_face_swap.ensure_tools(
+                        download=lambda url, dest:
+                        Path(dest).write_bytes(b'corrupt'))
+
+
+class WorkerContractTests(unittest.TestCase):
+    def test_worker_compiles(self):
+        py_compile.compile(str(studio_face_swap.WORKER), doraise=True)
+
+    def test_worker_refuses_named_without_its_dependencies(self):
+        # The VM python has no insightface: the worker must
+        # exit nonzero with the reason named, not a traceback
+        # the stage cannot summarize.
+        done = subprocess.run(
+            [sys.executable, str(studio_face_swap.WORKER),
+             '--model', 'm', '--auditor-root', 'r', '--source', 's',
+             '--frames', 'f', '--out', 'o', '--report', 'rep'],
+            capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('missing dependency', done.stderr)
+
+
+class FinishHookTests(unittest.TestCase):
+    def test_hook_stamps_its_own_field(self):
+        # Watch-point 3: face_swap is its own row field; the
+        # hook adds nothing to polish's.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'video.mp4').write_bytes(b'video')
+            instance = studio.Studio.__new__(studio.Studio)
+            instance.directory = folder
+            row = dict(id='job1', settings=dict(
+                character='Vexia', workspace_id='w'))
+            fake = dict(status='swapped', character='Vexia',
+                        model='inswapper_128', sources=5,
+                        provider='CPUExecutionProvider',
+                        frames=10, frames_swapped=9)
+            with mock.patch.object(studio_face_swap,
+                                   'swap_stamp_for',
+                                   lambda *a, **k: fake), \
+                    mock.patch('studio_video_polish.thermal_guard',
+                               lambda: None):
+                instance._swap_completed_video(folder, row)
+            self.assertEqual(row['face_swap'], fake)
+            self.assertNotIn('polish', row)
+
+
+if __name__ == '__main__':
+    unittest.main()
