@@ -1273,6 +1273,43 @@ class Studio:
         if old_phase is None:row.pop('phase',None)
         else:row['phase']=old_phase
 
+    def _swap_completed_video(self,folder,row):
+        # Automatic face swap (PR #120, studio_face_swap): step
+        # 5 of the video pipeline, after polish -- H3 faces
+        # drift toward generic in motion, and the swap rescues
+        # the job's character identity from her enrolled
+        # auditor refs on the final (polished) pixels. The
+        # seam never raises and never loses the pre-swap file;
+        # its stamp is its own field (row['face_swap'], never
+        # nested into polish's): 'swapped', 'skipped' (no
+        # character named, or too few refs enrolled),
+        # 'unavailable' (tools/venv not installed), or 'failed'
+        # (pre-swap file kept). Runs inside the finish thread,
+        # before attach_media and before any continuation
+        # join, like polish: a continued job's new segment is
+        # swapped once, and combined.mp4 is never re-swapped.
+        from studio_auto_audit import job_character
+        character=job_character(row)
+        old_phase=row.get('phase')
+        try:
+            row['phase']='Face swap (identity rescue)'
+            write_json(folder/'job.json',row)
+        except OSError:
+            pass
+        from studio_face_swap import swap_stamp_for
+        from studio_video_polish import thermal_guard
+        stamp=swap_stamp_for(folder/'video.mp4',character=character,guard=thermal_guard())
+        row['face_swap']=stamp
+        workspace_id=row['settings'].get('workspace_id')
+        if stamp.get('status')=='swapped':
+            LOG.record('info','video','Face swapped toward %s (%s, %s refs, %s): %s of %s frames'%(
+                stamp['character'],stamp['model'],stamp['sources'],stamp['provider'],
+                stamp['frames_swapped'],stamp['frames']),workspace_id,row['id'])
+        elif stamp.get('status')=='failed':
+            LOG.record('error','video','Face swap failed; pre-swap video kept: '+str(stamp.get('reason')),workspace_id,row['id'])
+        if old_phase is None:row.pop('phase',None)
+        else:row['phase']=old_phase
+
     def finish_wan_video(self,folder,row,adapter,value,frame_path):
         # The Wan hop's completion path: the resident adapter
         # generates synchronously here (its pipeline is already
@@ -1345,6 +1382,7 @@ class Studio:
                 # catalog-pinned SHA the dispatch verified.
                 row['lora']=value.get('lora');row['lora_scale']=float(value.get('lora_scale',1.0));row['lora_sha256']=value.get('_lora_sha256')
             self._polish_completed_video(folder,row)
+            self._swap_completed_video(folder,row)
         except Exception as exc:
             if getattr(adapter,'abort_event',None) is not None and adapter.abort_event.is_set():
                 # The throat (PR #88): Studio.cancel() reached
@@ -1472,6 +1510,11 @@ class Studio:
                 # (PR #108): the join then combines polished
                 # segments, and combined.mp4 is never re-polished.
                 self._polish_completed_video(folder,row)
+                # Face swap after polish, before the join too
+                # (PR #120): segments are swapped once, the join
+                # combines swapped segments, combined.mp4 is
+                # never re-swapped.
+                self._swap_completed_video(folder,row)
             if row['status']=='completed' and row.get('settings',{}).get('continue_from'):
                 try:
                     join_continuation(folder,row['settings']['continue_from'])
