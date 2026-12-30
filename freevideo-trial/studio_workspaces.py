@@ -246,8 +246,9 @@ class StudioHub:
      if len(result['images'])>4:raise ValueError('Combined project and explicit references exceed four; disable project context or choose fewer references')
     elif images and not result.get('image') and not value.get('continue_from'):result['image']=images[0]
    elif engine=='voice' and not value.get('profile') and context.get('voice'):result['profile']=context['voice']
-  from studio_characters import enrich
+  from studio_characters import enrich,bridge_guidance_snapshot
   result=enrich(self,w,engine,result,value)
+  if engine=='video':result=bridge_guidance_snapshot(self,w,result)
   slot=('voice-design' if value.get('action')=='design' else 'voice-read') if engine=='voice' else 'writing' if engine=='chat' else engine
   if slot in self.models.state['selected']:result['model_spec']=self.models.selected(slot)
   if engine=='voice' and value.get('action')=='read':

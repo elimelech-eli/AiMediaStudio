@@ -266,3 +266,46 @@ def enrich(hub,w,engine,result,value):
  if engine in ('video','image') and len(result['prompt'])>(16000 if engine=='video' else 2000):raise ValueError('Prompt and character guidance exceed the engine prompt limit; shorten reference descriptions, appearance, state or body language')
  result['character_snapshot']=snapshot
  return result
+
+def bridge_guidance_snapshot(hub,w,result):
+ """Naming bridge (PR #124): a video payload may carry
+ character_guidance built by hand -- API scripts do exactly
+ this -- without the character_snapshot enrich mints for
+ the character_ids route. Such a job routes ref2va
+ correctly yet stays anonymous to the whole identity stack
+ (the auditor, the face-swap and skin stages all resolve
+ the job's character from the snapshot), so nothing ever
+ engages to make the clip HER. Resolve the names the
+ guidance entries carry against the workspace registry
+ (exact name or alias, case-insensitive, live definitions
+ only) and stamp the snapshot in enrich's own shape, so a
+ guidance-named job engages the identity stack exactly as
+ an id-named one does. The bridge NAMES; it does not
+ re-select: the guidance, the prompt, and the references
+ are untouched, and it never refuses a job -- a broken
+ fingerprint read degrades to an empty fingerprint map,
+ not a failed submission. Names that do not resolve are
+ stamped on the result as character_guidance_unresolved,
+ visible on the job record -- never silently anonymous."""
+ guidance=result.get('character_guidance')
+ if result.get('character_snapshot') or not isinstance(guidance,list) or not guidance:return result
+ names=[]
+ for entry in guidance:
+  if isinstance(entry,dict):
+   name=entry.get('character')
+   if isinstance(name,str) and name.strip() and name.strip() not in names:names.append(name.strip())
+ if not names:return result
+ doc=hub.store.get(w);available=[r for r in definitions(doc).values() if not r.get('trashed')]
+ rows=[];unresolved=[]
+ for name in names:
+  row=next((r for r in available if name.lower()==r['name'].lower() or name.lower() in [a.lower() for a in r.get('aliases',[]) if isinstance(a,str)]),None)
+  if row is None:unresolved.append(name);continue
+  if any(r['id']==row['id'] for r in rows):continue
+  row=copy.deepcopy(row);row.pop('history',None)
+  try:row['asset_fingerprints']={a:hub.store.asset(w,a)[0]['sha256'] for a in asset_ids(row)}
+  except Exception:row['asset_fingerprints']={}
+  rows.append(row)
+ if unresolved:result['character_guidance_unresolved']=unresolved
+ if not rows:return result
+ result['character_snapshot']=dict(version=1,characters=rows[:3],strict=True,use_references=True,roles='',warnings=['Character snapshot bridged from character_guidance names (PR #124).'])
+ return result
