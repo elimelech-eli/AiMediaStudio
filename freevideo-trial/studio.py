@@ -154,7 +154,7 @@ REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/',
 # here AND covered by test_studio_remote_parity.py -- a route that
 # only works on the local listener is a locked door, not a feature.
 ENGINE_SUBMIT_PATHS={'/api/generate','/api/image/generate','/api/voice/start'}
-REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voices/action','/api/join','/api/frame','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/library/ingest','/api/library/rescan','/api/library/update','/api/library/move','/api/library/trash','/api/library/restore','/api/library/purge','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}|ENGINE_SUBMIT_PATHS
+REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voice/import','/api/voices/action','/api/join','/api/frame','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/library/ingest','/api/library/rescan','/api/library/update','/api/library/move','/api/library/trash','/api/library/restore','/api/library/purge','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}|ENGINE_SUBMIT_PATHS
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
 _remote_failures={}
 _remote_failures_lock=threading.Lock()
@@ -329,6 +329,18 @@ def asset(value, kind):
     path = (uploads_root() / value).resolve()
     if not path.is_relative_to(uploads_root().resolve()) or path.suffix.lower() not in (IMAGE if kind == 'image' else VIDEO) or not path.is_file():
         raise ValueError('Reference not found')
+    return path
+
+AUDIO_UPLOAD={'.wav','.mp3','.flac','.ogg','.m4a'}
+def asset_audio(value):
+    # An uploaded recording for voice-profile import (PR #121):
+    # asset()'s containment discipline, with the audio suffix
+    # set the upload route itself accepts for kind='audio'.
+    if not isinstance(value,str) or Path(value).name!=value:
+        raise ValueError('Invalid uploaded recording')
+    path=(uploads_root()/value).resolve()
+    if not path.is_relative_to(uploads_root().resolve()) or path.suffix.lower() not in AUDIO_UPLOAD or not path.is_file():
+        raise ValueError('Uploaded recording not found')
     return path
 
 def prepare(options, folder):
@@ -2315,6 +2327,7 @@ class Handler(BaseHTTPRequestHandler):
                         doc['context']['voice']=None;doc['context']['revision']+=1;hub.store.save(doc)
                     return self.json(result)
             if path=='/api/voice/save':return self.json(self.studio.voice.save_profile(value.get('id'),value.get('name'),value.get('scope','workspace')))
+            if path=='/api/voice/import':return self.json(self.studio.voice.import_profile(asset_audio(value.get('upload')),value.get('name'),value.get('reference_text'),value.get('description') or ''))
             if path=='/api/voice/cancel':self.studio.voice.cancel();return self.json({'ok':True})
             if path=='/api/generate':return self.json(self.studio.start(value),202)
             if path=='/api/frame':return self.json(self.studio.export_frame(value.get('id')))
