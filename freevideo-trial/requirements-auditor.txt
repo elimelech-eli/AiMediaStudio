@@ -7,7 +7,20 @@
 # MediaPipe; onnxruntime is newer than the identity pin because
 # the pinned YOLO11 detector is stamped ONNX opset 22, which
 # onnxruntime 1.20 refuses to load.
+# The onnxruntime pin is the GPU build (PR #129): the face-swap
+# worker (face_swap_worker.py) shares this venv and requests
+# CUDA first -- on the CPU build its swaps ran ~9 minutes a clip
+# on CPUExecutionProvider with the card idle beside it. The
+# [cuda,cudnn] extras pull the pip CUDA 12 / cuDNN 9 runtimes
+# the GPU build auto-discovers; without them the CUDA provider
+# silently never appears. The AUDITOR is unaffected by the
+# build: its own sessions pin CPUExecutionProvider explicitly
+# (studio_auditor.py) and stay there. onnxruntime and
+# onnxruntime-gpu are two distributions of the same package
+# files and must never coexist -- the install hook removes
+# the CPU distribution when a dependency pulls it in beside
+# this pin (see _drop_cpu_onnxruntime in studio_auditor.py).
 numpy==1.26.4
-onnxruntime==1.23.2
+onnxruntime-gpu[cuda,cudnn]==1.23.2
 insightface==0.7.3
 mediapipe==0.10.21
