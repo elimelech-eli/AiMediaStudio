@@ -163,7 +163,7 @@ IMAGE = {'.png', '.jpg', '.jpeg', '.webp'}
 VIDEO = {'.mp4', '.mov', '.webm', '.mkv'}
 QUALITY = {'light': ['--two-pass', '--base-steps', '8', '--refine-steps', '3'],
            'high': ['--no-two-pass', '--base-steps', '16']}
-SIZES = {'source': (640,576), 'portrait': (512,768), 'landscape': (768,512)}
+SIZES = {'source': (640,576), 'portrait': (512,768), 'landscape': (768,512), 'large': (1024, 1024)}
 FFMPEG = RUNTIME/'ffmpeg/ffmpeg.exe'
 
 _workspace_directory=ContextVar('workspace_directory',default=None)
