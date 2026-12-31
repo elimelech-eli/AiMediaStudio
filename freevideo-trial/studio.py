@@ -215,6 +215,89 @@ def first_frame(source, target):
     if not target.is_file():
         raise ValueError('Could not extract the first frame')
 
+# ------------------------------------------------------------------
+# Parallel finish lane (PR #130)
+#
+# A completed generation used to run its finish stages
+# (polish -> face swap -> skin match) inside its own finish
+# thread, and the queue is strictly serial, so the whole
+# queue waited out every job's tail -- on a 24-link chain,
+# hours of dead time. Now generation settles its GENERATION:
+# the finish paths stamp the row 'finishing' and hand it to
+# this lane; the queue frees the dispatch slot (its mirror
+# treats 'finishing' as generation-settled) and the next
+# generation starts while the lane drains the tail FIFO.
+#
+# Stage admission is a headroom rule, measured live, never a
+# hard-coded schedule (Eli's shape, from the telemetry):
+# H3 generation peaks at ~6.0 of the card's 8 GB, leaving
+# ~2 GB beside a running generation. The swap's working set
+# (est. 1.2-1.8 GB) fits in that headroom, so the swap admits
+# on free VRAM >= SWAP_FINISH_VRAM_MIB and overlaps
+# generation. Polish's Vulkan working set (est. 2.5-4 GB)
+# does NOT fit, so polish waits for the card itself (no
+# generation slot held). CPU stages (skin match, and the
+# ffmpeg inside every stage) never wait. Every admission
+# wait is bounded; on timeout the stage proceeds -- the lane
+# never wedges on admission, and each stage's own failure
+# contract (verified replace, original kept) still applies.
+FINISH_ADMISSION_WAIT_S=1800
+FINISH_POLL_S=2.0
+SWAP_FINISH_VRAM_MIB=1792
+
+
+def free_vram_mib():
+    """Live free VRAM from nvidia-smi, or None when the probe
+    itself fails -- admission treats an unreadable card as
+    admissible rather than wedging the lane on a broken
+    probe."""
+    try:
+        result=subprocess.run(['nvidia-smi','--query-gpu=memory.free','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        return int(float(result.stdout.strip().splitlines()[0]))
+    except Exception:
+        return None
+
+
+class FinishLane:
+    """One FIFO worker draining 'finishing' rows for a Studio.
+
+    The worker thread exists only while the deque is
+    non-empty (spawned per drain through the tracked-thread
+    registry, so tests and shutdown can drain it like any
+    other job thread). Stage execution itself is
+    Studio._run_finish; the lane is ordering + lifecycle.
+    """
+
+    def __init__(self,studio):
+        self.studio=studio
+        self.pending=[]
+        self.lock=threading.Lock()
+        self.worker_alive=False
+
+    def submit(self,folder,row):
+        with self.lock:
+            self.pending.append((folder,row))
+            if self.worker_alive:return
+            self.worker_alive=True
+        from studio_diagnostics import ensure_action
+        self.studio._start_job_thread(ensure_action(),self._drain)
+
+    def _drain(self):
+        while True:
+            with self.lock:
+                if not self.pending:
+                    self.worker_alive=False
+                    return
+                folder,row=self.pending.pop(0)
+            try:
+                self.studio._run_finish(folder,row)
+            except Exception as exc:
+                # _run_finish is built to settle its own row on
+                # every path; this guard keeps one bad row from
+                # stranding the rows behind it.
+                LOG.record_error('video','Finish lane worker failed on a row',exc,row.get('settings',{}).get('workspace_id'),row.get('id'))
+
+
 def wait_for_job(job_id, timeout=1800, poll=2.0):
     # Terminal-record wait for a queued job this process
     # submitted (seam bridges, PR #127): the job's own
@@ -610,6 +693,7 @@ class Studio:
         self.queue_settler=None  # queue-owned JobQueue, set by JobQueue.tick per Wan video dispatch (PR #86 direct settle)
         self.image_states={}
         self._job_threads=set()  # tracked background job threads (PR #89): see _start_job_thread/drain_job_threads
+        self.finish_lane=FinishLane(self)  # PR #130: drains 'finishing' rows beside generation; see the lane's module note
         from voice_studio import VoiceStudio
         self.voice=VoiceStudio(voice_data_root(),profiles=self.shared_profiles,busy=lambda:bool(self.current or self.image_current),release=lambda:self.image_service.stop_for_generation() if self.image_service else None)
         for path in jobs_root().glob('*/job.json'):
@@ -940,6 +1024,124 @@ class Studio:
             return dict(pid=pid,mib=round(size/(1024*1024)) if size else None,kind='studio' if pid in studio_pids else 'external')
         except Exception:
             return None
+
+    # --------------------------------------------------
+    # Parallel finish lane (PR #130): the worker side.
+    # _run_finish executes one 'finishing' row's stages in
+    # the pipeline's order (polish -> face swap -> skin
+    # match), then the continuation join and media attach
+    # that used to ride the generation's finish thread, and
+    # writes the terminal record. The delivered file is not
+    # final until this settles: joins and continuations
+    # refuse a 'finishing' job through completed_job's
+    # existing completed-only contract, and the queue
+    # carries the row's media metadata at THIS settle, not
+    # at generation settle.
+    _FINISH_STAGES=('polish','swap','match')
+
+    def _finish_admission(self,stage,folder=None):
+        """Wait out a stage's headroom rule (bounded).
+
+        polish waits for the card itself (no generation
+        slot held: video, image, or voice); swap waits for
+        free VRAM >= SWAP_FINISH_VRAM_MIB OR a free
+        generation slot (between generations the card is
+        the desktop's alone, whatever a lagging driver
+        release still shows as used); every other stage
+        admits immediately. On timeout the stage proceeds
+        -- admission never wedges the lane. Returns False
+        when the job's finish-cancel landed while waiting:
+        a cancelled job must not sit in admission holding
+        the FIFO lane hostage (race audit, PR #130).
+        """
+        if stage not in ('polish','swap'):return True
+        deadline=time.time()+FINISH_ADMISSION_WAIT_S
+        while time.time()<deadline:
+            if folder is not None and self._finish_cancel_requested(folder):return False
+            if stage=='polish':
+                if not self.current and not self.image_current and not self.voice.current:return True
+            else:
+                free=free_vram_mib()
+                if free is None or free>=SWAP_FINISH_VRAM_MIB:return True
+                if not self.current and not self.image_current:return True
+            time.sleep(FINISH_POLL_S)
+        return True
+
+    def _finish_cancel_requested(self,folder):
+        try:
+            return bool(read_json(folder/'job.json').get('finish_cancel'))
+        except (OSError,ValueError):
+            return False
+
+    def _run_finish(self,folder,row):
+        finish=row.setdefault('finish',{'queued_at':time.time(),'stages':{}})
+        finish.setdefault('stages',{})
+        finish['started_at']=time.time()
+        seams={'polish':self._polish_completed_video,
+               'swap':self._swap_completed_video,
+               'match':self._match_completed_video}
+        settled=None
+        for stage in self._FINISH_STAGES:
+            if self._finish_cancel_requested(folder):
+                settled='cancelled'
+                break
+            success={'polish':'polished','swap':'swapped','match':'matched'}[stage]
+            stamp=row.get({'polish':'polish','swap':'face_swap','match':'skin_match'}[stage]) or {}
+            if stamp.get('status')==success:
+                # Boot recovery re-run: a stage that already
+                # landed its success is not re-applied (a
+                # second polish would upscale the polished
+                # file again; a second swap would swap a
+                # swapped face).
+                finish['stages'][stage]={'skipped':'already '+success}
+                continue
+            if not self._finish_admission(stage,folder):
+                settled='cancelled'
+                break
+            record={'started_at':time.time()}
+            finish['stages'][stage]=record
+            row['phase']={'polish':'Finishing · polish (2x upscale + interpolation)','swap':'Finishing · face swap (identity rescue)','match':'Finishing · skin match (palette correction)'}[stage]
+            try:write_json(folder/'job.json',row)
+            except OSError:pass
+            seams[stage](folder,row)
+            record['finished_at']=time.time()
+        if settled is None and self._finish_cancel_requested(folder):
+            settled='cancelled'
+        if settled=='cancelled':
+            row['status']='cancelled'
+            row['message']='Cancelled during finishing; stages already applied stand, the rest never ran.'
+        else:
+            if row.get('settings',{}).get('continue_from'):
+                try:
+                    join_continuation(folder,row['settings']['continue_from'])
+                    row['combined']=True
+                except (ValueError,OSError,subprocess.TimeoutExpired) as exc:
+                    row['message']='New segment is ready, but joining failed: '+str(exc)
+            from studio_media import attach_media;attach_media(row,folder)
+            row['status']='completed'
+        finish['completed_at']=time.time()
+        row.pop('phase',None)
+        row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']) if row.get('started') else row.get('elapsed',0)
+        try:
+            write_json(folder/'job.json',row)
+        except OSError as exc:
+            LOG.record('error','video','Could not save finished video-job status',row.get('settings',{}).get('workspace_id'),row.get('id'),str(exc))
+        LOG.record('info','video','Finish lane settled job (%s)'%row['status'],row.get('settings',{}).get('workspace_id'),row.get('id'))
+
+    def resume_finishing(self,row_id):
+        """Boot recovery (PR #130): re-submit a job whose
+        record still reads 'finishing' after a backend
+        restart. The lane's skip-success rule makes the
+        re-run safe on a partially finished row."""
+        folder=jobs_root()/row_id
+        try:
+            row=read_json(folder/'job.json')
+        except (OSError,ValueError):
+            return False
+        if row.get('status')!='finishing' or not (folder/'video.mp4').is_file():
+            return False
+        self.finish_lane.submit(folder,row)
+        return True
 
     def start_image(self, options):
         with self.lock:
@@ -1620,9 +1822,14 @@ class Studio:
                 # the H3 route's record: id, scale, and the
                 # catalog-pinned SHA the dispatch verified.
                 row['lora']=value.get('lora');row['lora_scale']=float(value.get('lora_scale',1.0));row['lora_sha256']=value.get('_lora_sha256')
-            self._polish_completed_video(folder,row)
-            self._swap_completed_video(folder,row)
-            self._match_completed_video(folder,row)
+            # Parallel finish lane (PR #130): the Wan finish
+            # hands its completed generation to the lane
+            # exactly as finish() does -- the finally below
+            # persists the 'finishing' record and submits;
+            # the lane runs polish -> swap -> match and
+            # writes the terminal record.
+            row['status']='finishing'
+            row['finish']={'queued_at':time.time(),'stages':{}}
         except Exception as exc:
             if getattr(adapter,'abort_event',None) is not None and adapter.abort_event.is_set():
                 # The throat (PR #88): Studio.cancel() reached
@@ -1658,7 +1865,9 @@ class Studio:
             LOG.record('error' if row.get('status')=='failed' else 'info','video','Wan video generation '+row.get('status','stopped'),row['settings'].get('workspace_id'),row['id'],row.get('message'))
             if row.get('status')=='completed':
                 from studio_media import attach_media;attach_media(row,folder)
-            row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started']);row.pop('phase',None)
+            row['elapsed']=row.get('elapsed_base',0)+round(time.time()-row['started'])
+            if row.get('status')=='finishing':row['phase']='Finishing (polish, face swap, skin match)'
+            else:row.pop('phase',None)
             try:write_json(folder/'job.json',row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','video','Could not save final video-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
@@ -1676,6 +1885,9 @@ class Studio:
                 # this thread, and its settle is this thread's
                 # to make.
                 if row.get('status') in ('failed','cancelled'):self._settle_queue_failure(row,row['status'])
+                # PR #130: a 'finishing' row's record is on
+                # disk (the write above); hand it to the lane.
+                if row.get('status')=='finishing':self.finish_lane.submit(folder,row)
                 with self.lock:self.current=None
 
     def start(self, options):
@@ -1746,28 +1958,29 @@ class Studio:
                 try:silent_video_output(folder/'video.mp4')
                 except (ValueError,OSError,subprocess.TimeoutExpired) as exc:row.update(status='failed',message='Video rendered, but silent output could not be finalized: '+str(exc))
             if row['status']=='completed':
-                # Polish the segment BEFORE any continuation join
-                # (PR #108): the join then combines polished
-                # segments, and combined.mp4 is never re-polished.
-                self._polish_completed_video(folder,row)
-                # Face swap after polish, before the join too
-                # (PR #120): segments are swapped once, the join
-                # combines swapped segments, combined.mp4 is
-                # never re-swapped.
-                self._swap_completed_video(folder,row)
-                # Skin match last (PR #123): it harmonizes
-                # the swapped pixels' skin palette; the join
-                # combines matched segments, combined.mp4 is
-                # never re-matched.
-                self._match_completed_video(folder,row)
-            if row['status']=='completed' and row.get('settings',{}).get('continue_from'):
-                try:
-                    join_continuation(folder,row['settings']['continue_from'])
-                    row['combined']=True
-                except (ValueError,OSError,subprocess.TimeoutExpired) as exc:
-                    row['message']='New segment is ready, but joining failed: '+str(exc)
-            if row['status']=='completed':
-                from studio_media import attach_media;attach_media(row,folder)
+                # Parallel finish lane (PR #130): generation
+                # settles its GENERATION here. The finish
+                # stages (polish -> face swap -> skin match),
+                # the continuation join and the media attach
+                # move to the lane (Studio._run_finish), which
+                # writes the terminal record when the tail is
+                # done; the queue's mirror treats 'finishing'
+                # as generation-settled and frees the dispatch
+                # slot, so the next generation starts while
+                # this job's tail drains. The stage ORDER and
+                # the join discipline are unchanged -- segments
+                # are polished/swapped/matched before any join,
+                # and combined.mp4 is never re-processed --
+                # they simply run on the lane's thread instead
+                # of this one.
+                row['status']='finishing'
+                row['finish']={'queued_at':time.time(),'stages':{}}
+                row['phase']='Finishing (polish, face swap, skin match)'
+                write_json(folder/'job.json',row)
+                self.current=None
+                self.process=None
+                self.finish_lane.submit(folder,row)
+                return
             write_json(folder/'job.json',row)
             self.current=None
             self.process=None
