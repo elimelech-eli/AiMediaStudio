@@ -209,6 +209,28 @@ def last_frame(source, target):
     if not target.is_file():
         raise ValueError('Could not extract the last frame')
 
+def first_frame(source, target):
+    run_media(['-y','-threads','2','-i',str(source),'-map','0:v:0','-an',
+               '-frames:v','1','-threads','2',str(target)])
+    if not target.is_file():
+        raise ValueError('Could not extract the first frame')
+
+def wait_for_job(job_id, timeout=1800, poll=2.0):
+    # Terminal-record wait for a queued job this process
+    # submitted (seam bridges, PR #127): the job's own
+    # job.json is the completion signal -- the same record
+    # completed_job() reads -- so no queue handle is needed
+    # to wait, only to submit. Returns the terminal row, or
+    # None when the bound expires.
+    deadline=time.time()+timeout
+    while True:
+        try:
+            row=read_json(jobs_root()/job_id/'job.json')
+            if row.get('status') in ('completed','failed','cancelled'):return row
+        except (OSError,ValueError):pass
+        if time.time()>=deadline:return None
+        time.sleep(poll)
+
 def silent_video_output(source):
     """Remove generated audio before publication, without re-encoding video."""
     target=source.with_name('silent-output.mp4')
@@ -362,12 +384,19 @@ def prepare(options, folder):
     previous={}
     if parent:
         source,previous=completed_job(parent)
-        if options.get('image') or options.get('video'):
+        if options.get('image') or options.get('video') or options.get('last_image'):
             raise ValueError('A continuation uses the source last frame; clear other references first')
         size=previous['settings']['size']
     audio_mode=options.get('audio_mode',previous.get('settings',{}).get('audio_mode','generated'))
     if audio_mode not in ('silent','generated'):raise ValueError('Choose Silent or Generated sound')
     image, video = asset(options.get('image'), 'image'), asset(options.get('video'), 'video')
+    # Last-frame anchor (PR #127, the seam bridge): the
+    # engine's media contract carries 'first'/'last'
+    # keyframes natively (task fl2va, l2va for last alone);
+    # until now no Studio payload could name one. Resolved
+    # here; the mixing refusal sits below, where the
+    # identity locals exist.
+    last_image = asset(options.get('last_image'), 'image')
     appearance=options.get('appearance',previous.get('settings',{}).get('appearance',''))
     if not isinstance(appearance,str) or len(appearance)>2000:raise ValueError('Appearance description limit is 2,000 characters')
     identity_id=options.get('identity_image') if 'identity_image' in options else previous.get('settings',{}).get('identity_image') or previous.get('settings',{}).get('image')
@@ -376,6 +405,13 @@ def prepare(options, folder):
     identity_mode=options.get('identity_mode',previous.get('settings',{}).get('identity_mode',False))
     if type(identity_mode) is not bool:raise ValueError('Invalid identity mode')
     if identity_mode and not identity:raise ValueError('Select an identity image before enabling reference guidance')
+    # Keyframe layouts and reference layouts cannot mix:
+    # the engine's media contract refuses them in one
+    # request ('Reference and keyframe layouts cannot be
+    # mixed'), and prepare refuses them here first, by
+    # name, at submit time instead of at engine read time.
+    if last_image and (options.get('character_guidance') or identity_mode or video):
+        raise ValueError('A last frame (first/last-frame job) cannot be combined with reference guidance; use separate jobs')
     folder.mkdir(parents=True,exist_ok=True)
     if parent:
         image=folder/'last-frame.png'
@@ -403,6 +439,16 @@ def prepare(options, folder):
     elif video:
         media['references'] = ([{'path': str(image), 'kind': 'image'}] if image else []) + [{'path': str(video), 'kind': 'video'}]
         task = 'ref2va'
+    elif last_image and image:
+        # Seam bridge (PR #127): a generated clip pinned
+        # between segment A's last frame and segment B's
+        # first frame. The engine infers fl2va from the
+        # media and requires --task to match the inference.
+        media['first'] = str(image);media['last'] = str(last_image)
+        task = 'fl2va'
+    elif last_image:
+        media['last'] = str(last_image)
+        task = 'l2va'
     elif image:
         media['first'] = str(image)
         task = 'i2va'
@@ -442,11 +488,11 @@ def prepare(options, folder):
                '--root', str(ROOT/'runtime'), 'generate', '--prompt-file', str(folder/'prompt.txt'),
                '--task', task, '--width', str(width), '--height', str(height), '--frames', str(frames),
                '--seed', str(seed), *QUALITY[quality], '--out', str(folder/'video.mp4')]
-    if image or video or identity_mode or character_guidance or media.get('loras'):
+    if image or video or last_image or identity_mode or character_guidance or media.get('loras'):
         command += ['--media', str(folder/'media.json')]
     return command, dict(prompt=prompt, quality=quality, size=size, seed=seed, frames=frames,
                          seconds=round(frames/24,2), resolution=[width,height], task=task,
-                         image=options.get('image'), video=options.get('video'),continue_from=parent,
+                         image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),continue_from=parent,
                          appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,character_guidance_unresolved=options.get('character_guidance_unresolved'),scene_snapshot=options.get('scene_snapshot'),
                          lora=lora_id if media.get('loras') else None,lora_scale=float(lora_scale) if media.get('loras') else None,lora_sha256=lora_sha256 if media.get('loras') else None)
 
@@ -646,36 +692,107 @@ class Studio:
             if deadline is not None and time.time()>=deadline:
                 with self.lock:return not any(t.is_alive() for t in self._thread_registry())
 
-    def attach(self,options):
+    def attach(self,options,bridge_submitter=None):
         with self.lock:
             if self.current or self.image_current or self.voice.current:raise ValueError('Wait for the current job before joining videos.')
             clips=options.get('clips')
             if not isinstance(clips,list) or not 2<=len(clips)<=32:raise ValueError('Choose between two and 32 videos in playback order.')
-            paths=[];settings=None
+            paths=[];settings=None;records=[]
             for clip in clips:
                 if not isinstance(clip,dict):raise ValueError('Invalid video selection')
                 if clip.get('kind')=='job':
                     source,row=completed_job(clip.get('id'))
                     paths.append(source/'combined.mp4' if clip.get('chain') and (source/'combined.mp4').is_file() else source/'video.mp4')
+                    records.append(row)
                     if settings is None:settings=dict(row.get('settings',{}))
                 elif clip.get('kind')=='upload':
                     path=asset(clip.get('id'),'video')
                     if not path:raise ValueError('Select a video file')
-                    paths.append(path)
+                    paths.append(path);records.append(None)
                 else:raise ValueError('Invalid video selection')
+            # Seam bridges (PR #127): with bridge_seams set,
+            # the join itself generates an FL2VA bridge for
+            # each seam -- an ordinary queued video job per
+            # seam, submitted HERE through the caller's
+            # submitter (the hub's queue), inheriting the
+            # destination segment's prompt/LoRA/size/audio
+            # and its character snapshot as a name. The join
+            # row's thread waits for the bridges WITHOUT
+            # holding the single-job slot (a held slot would
+            # deadlock the bridges' own dispatch), then
+            # splices and concatenates. A seam whose bridge
+            # fails falls back to the plain cut, recorded --
+            # a join is never lost over a bridge.
+            bridges=None
+            if options.get('bridge_seams'):
+                if bridge_submitter is None:raise ValueError('Seam bridging is not available on this route')
+                owner=options.get('owner')
+                if not isinstance(owner,str) or not owner.strip():raise ValueError("Seam bridging launches generation jobs; the join must name an owner ('user' for a manual launch, otherwise the launching girl's name)")
+                bridges=[]
+                for seam in range(len(paths)-1):
+                    source_settings=None
+                    for record in (records[seam+1],records[seam]):
+                        if record and record.get('settings',{}).get('prompt'):source_settings=record['settings'];break
+                    if source_settings is None:
+                        bridges.append(dict(seam=seam,status='skipped',reason='neither segment carries a generation record to inherit from'));continue
+                    try:
+                        first_name='seam-%s-a.png'%uuid.uuid4().hex;last_name='seam-%s-b.png'%uuid.uuid4().hex
+                        last_frame(paths[seam],uploads_root()/first_name)
+                        first_frame(paths[seam+1],uploads_root()/last_name)
+                        bridge_options=dict(prompt=source_settings['prompt'],image=first_name,last_image=last_name,seconds=3,size=source_settings.get('size','source'),audio_mode=source_settings.get('audio_mode','generated'),owner=owner)
+                        if source_settings.get('lora'):bridge_options.update(lora=source_settings['lora'],lora_scale=source_settings.get('lora_scale',1.0))
+                        if source_settings.get('character_snapshot'):bridge_options['character_snapshot']=source_settings['character_snapshot']
+                        submitted=bridge_submitter(bridge_options)
+                        bridges.append(dict(seam=seam,status='submitted',job=submitted['id']))
+                    except Exception as exc:
+                        bridges.append(dict(seam=seam,status='failed',reason=str(exc)))
             identifier=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=jobs_root()/identifier;folder.mkdir(parents=True)
             settings=dict(settings or {})
             settings.pop('imported_asset',None)
             settings.update(prompt='Manually joined video',quality='joined',seconds=0,resolution=[0,0],size=settings.get('size','source'),seed=settings.get('seed',0),joined_from=clips,continue_from=None)
             from studio_diagnostics import ensure_action
-            row=dict(id=identifier,action=ensure_action(),status='running',started=time.time(),settings=settings,phase='Joining clips locally')
-            write_json(folder/'job.json',row);self.current=identifier
-            self._start_job_thread(row['action'],self.finish_attach,folder,row,paths)
+            row=dict(id=identifier,action=ensure_action(),status='running',started=time.time(),settings=settings,phase='Generating seam bridges' if bridges else 'Joining clips locally')
+            if bridges is not None:row['seam_bridges']=bridges
+            write_json(folder/'job.json',row)
+            # A bridged join does NOT claim the single-job
+            # slot up front: its bridges are queued jobs and
+            # could never dispatch under a held slot. The
+            # finish thread claims the slot only for the
+            # final splice+concat.
+            if bridges is None:self.current=identifier
+            self._start_job_thread(row['action'],self.finish_attach,folder,row,paths,bridges)
             return row
 
-    def finish_attach(self,folder,row,paths):
+    def finish_attach(self,folder,row,paths,bridges=None):
+        claimed=False
         try:
+            if bridges is not None:
+                # Wait for the seam bridges (this thread does
+                # not hold the single-job slot -- see attach),
+                # splice the delivered bridge clips into the
+                # path list, then claim the slot for the
+                # concat itself.
+                spliced=[]
+                for index,path in enumerate(paths):
+                    spliced.append(path)
+                    if index<len(bridges):
+                        bridge=bridges[index]
+                        if bridge.get('status')=='submitted':
+                            terminal=wait_for_job(bridge['job'])
+                            if terminal is not None and terminal.get('status')=='completed' and (jobs_root()/bridge['job']/'video.mp4').is_file():
+                                spliced.append(jobs_root()/bridge['job']/'video.mp4');bridge['status']='bridged'
+                            else:
+                                bridge['status']='fallback';bridge['reason']='bridge job '+(terminal.get('status') if terminal else 'timed out')
+                        row['seam_bridges']=bridges
+                        write_json(folder/'job.json',row)
+                paths=spliced
+                row['phase']='Joining clips locally';write_json(folder/'job.json',row)
+                deadline=time.time()+600
+                while time.time()<deadline:
+                    with self.lock:
+                        if not self.current:self.current=row['id'];claimed=True;break
+                    time.sleep(2)
             row['settings']['resolution']=join_clips(paths,folder/'video.mp4')
             row['settings']['seconds']=video_seconds(folder/'video.mp4')
             try:os.link(folder/'video.mp4',folder/'combined.mp4')
@@ -694,7 +811,13 @@ class Studio:
             try:write_json(folder/'job.json',row)
             except OSError as exc:
                 row['persistence_error']=str(exc);LOG.record('error','video','Could not save final attach-job status',row['settings'].get('workspace_id'),row['id'],str(exc))
-            with self.lock:self.current=None
+            # Ownership-checked clear (PR #127): a bridged
+            # join claims the slot late or never, so this
+            # thread may only clear a claim that is its own.
+            # Plain joins claimed it in attach() under this
+            # same id, so their behavior is unchanged.
+            with self.lock:
+                if self.current==row['id']:self.current=None
 
     def image_info(self):
         # Never throw: /api/state aggregates this, and a fresh install may
@@ -2375,7 +2498,20 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/voice/cancel':self.studio.voice.cancel();return self.json({'ok':True})
             if path=='/api/generate':return self.json(self.studio.start(value),202)
             if path=='/api/frame':return self.json(self.studio.export_frame(value.get('id')))
-            if path=='/api/join':return self.json(self.studio.attach(value),202)
+            if path=='/api/join':
+                # Seam bridging (PR #127) submits its bridge
+                # jobs straight to the hub's queue -- the
+                # retry precedent -- not through capture:
+                # capture would mint reference guidance from
+                # the inherited prompt, and guidance+keyframes
+                # is a refused mix. Without a hub the join
+                # refuses bridging by name in attach().
+                hub=getattr(self.server,'hub',None)
+                submitter=None
+                if hub is not None and value.get('bridge_seams'):
+                    workspace_id=self.studio.workspace_id
+                    submitter=lambda options,hub=hub,w=workspace_id:hub.queue.enqueue(w,'video',options)
+                return self.json(self.studio.attach(value,bridge_submitter=submitter),202)
             if path=='/api/image/generate':return self.json(self.studio.start_image(value),202)
             if path=='/api/image/cancel':self.studio.cancel_image();return self.json({'ok':True})
             if path=='/api/cancel':self.studio.cancel();return self.json({'ok':True})
