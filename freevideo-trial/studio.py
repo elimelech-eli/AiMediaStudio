@@ -515,6 +515,7 @@ def prepare(options, folder):
         raise ValueError('Seed must be between 0 and 2147483647')
     parent=options.get('continue_from')
     previous={}
+    continue_anchor=None
     if parent:
         source,previous=completed_job(parent)
         if options.get('image') or options.get('video') or options.get('last_image'):
@@ -572,7 +573,27 @@ def prepare(options, folder):
     folder.mkdir(parents=True,exist_ok=True)
     if parent:
         image=folder/'last-frame.png'
-        last_frame(source/'video.mp4',image)
+        # Chain anchor (PR #137): a parent that carries
+        # one hands down its PRE-MATCH last frame, so
+        # the continuation is generated from the frame
+        # before the palette grading the parent was
+        # delivered with -- grading never stacks link
+        # over link. The anchor name is record data, so
+        # it must be a bare filename inside the parent's
+        # own folder; anything else, a stamp without an
+        # image, or a missing file falls back to
+        # extracting from the finished file, exactly as
+        # before (old jobs carry no anchor and are
+        # unchanged). The settings name which source
+        # fed the continuation.
+        anchor_name=(previous.get('chain_anchor') or {}).get('image')
+        anchor_file=source/anchor_name if isinstance(anchor_name,str) and Path(anchor_name).name==anchor_name else None
+        if anchor_file is not None and anchor_file.is_file():
+            shutil.copyfile(anchor_file,image)
+            continue_anchor='chain_anchor'
+        else:
+            last_frame(source/'video.mp4',image)
+            continue_anchor='finished_file'
     frames = max(39, 5 + 17 * ((seconds * 24 - 5 + 16) // 17))
     width, height = SIZES[size]
     media = {'version': 1}
@@ -649,7 +670,7 @@ def prepare(options, folder):
         command += ['--media', str(folder/'media.json')]
     return command, dict(prompt=prompt, quality=quality, size=size, seed=seed, frames=frames,
                          seconds=round(frames/24,2), resolution=[width,height], task=task,
-                         image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),character=character_name,finish_toggles=finish_toggles,continue_from=parent,
+                         image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),character=character_name,finish_toggles=finish_toggles,continue_from=parent,continue_anchor=continue_anchor,
                          appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,character_guidance_unresolved=options.get('character_guidance_unresolved'),scene_snapshot=options.get('scene_snapshot'),
                          lora=lora_id if media.get('loras') else None,lora_scale=float(lora_scale) if media.get('loras') else None,lora_sha256=lora_sha256 if media.get('loras') else None)
 
@@ -1134,6 +1155,27 @@ class Studio:
         except (OSError,ValueError):
             return False
 
+    def _snapshot_chain_anchor(self,folder,row):
+        # Chain anchor (PR #137): the last frame of the
+        # working file as it stands before the skin-match
+        # stage grades it -- post-polish, post-swap,
+        # whatever toggles ran. A continuation inherits
+        # THIS frame (prepare() reads the parent's
+        # stamp), so palette grading never stacks link
+        # over link; the delivered file still gets its
+        # match. Never raises, like the seams it sits
+        # beside: a failed snapshot stamps itself failed
+        # and continuations fall back to extracting from
+        # the finished file, exactly as before this
+        # existed.
+        try:
+            last_frame(folder/'video.mp4',folder/'chain-anchor.png')
+            row['chain_anchor']={'image':'chain-anchor.png','stage':'pre-match','created_at':time.time()}
+        except Exception as exc:
+            row['chain_anchor']={'status':'failed','reason':str(exc)}
+        try:write_json(folder/'job.json',row)
+        except OSError:pass
+
     def _run_finish(self,folder,row):
         finish=row.setdefault('finish',{'queued_at':time.time(),'stages':{}})
         finish.setdefault('stages',{})
@@ -1146,6 +1188,21 @@ class Studio:
             if self._finish_cancel_requested(folder):
                 settled='cancelled'
                 break
+            if stage=='match' and not (row.get('chain_anchor') or {}).get('image'):
+                # Chain anchor (PR #137): snapshot the
+                # working file's last frame BEFORE the
+                # match stage can grade it -- and before
+                # the toggle check below, so the stamp
+                # records the anchor even when the match
+                # itself is toggled off (anchor and
+                # finished file then coincide, and the
+                # record still says which frame the next
+                # link inherits). On a boot-recovery
+                # re-run the first run's stamp stands:
+                # re-snapshotting after the match landed
+                # would capture the graded frame, the
+                # exact thing the anchor exists to avoid.
+                self._snapshot_chain_anchor(folder,row)
             success={'polish':'polished','swap':'swapped','match':'matched'}[stage]
             stamp=row.get(self._FINISH_STAGE_FIELDS[stage]) or {}
             if stamp.get('status')==success:
