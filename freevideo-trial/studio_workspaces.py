@@ -218,6 +218,17 @@ class StudioHub:
    value=dict(value);value.pop('scene_snapshot',None)
    value=capture(self,w,value)
   doc=self.store.get(w);context=doc['context'];result=dict(value)
+  # A client may not forge a snapshot or pre-cook guidance
+  # past enrich's selection: both are popped here, and only
+  # server-minted values ride on. The client's guidance is
+  # kept aside, though (PR #126): hand-built guidance is a
+  # legitimate ref2va input (API scripts drive the Studio
+  # with it), and when enrich mints no guidance of its own
+  # the client's is restored before the naming bridge.
+  # PR #124's bridge read result AFTER this pop and was
+  # unreachable on this route -- its tests called the
+  # bridge directly, so CI never saw the dead seam.
+  client_guidance=value.get('character_guidance')
   result.pop('character_snapshot',None);result.pop('character_guidance',None)
   if engine=='video' and 'scene' not in value:result.pop('scene_snapshot',None)
   if engine in ('image','video'):result['user_prompt']=value.get('prompt','')
@@ -248,7 +259,14 @@ class StudioHub:
    elif engine=='voice' and not value.get('profile') and context.get('voice'):result['profile']=context['voice']
   from studio_characters import enrich,bridge_guidance_snapshot
   result=enrich(self,w,engine,result,value)
-  if engine=='video':result=bridge_guidance_snapshot(self,w,result)
+  if engine=='video':
+   # Enrich's minted guidance always wins; the client's
+   # hand-built guidance is admitted only when enrich had
+   # nothing to say, and the snapshot pop above still
+   # stands -- the only snapshot a guidance-only job can
+   # carry is the bridge's registry-resolved one.
+   if not result.get('character_guidance') and isinstance(client_guidance,list) and client_guidance:result['character_guidance']=client_guidance
+   result=bridge_guidance_snapshot(self,w,result)
   slot=('voice-design' if value.get('action')=='design' else 'voice-read') if engine=='voice' else 'writing' if engine=='chat' else engine
   if slot in self.models.state['selected']:result['model_spec']=self.models.selected(slot)
   if engine=='voice' and value.get('action')=='read':

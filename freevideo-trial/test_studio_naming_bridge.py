@@ -145,6 +145,85 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(stamped['asset_fingerprints'], {})
 
 
+class CaptureEndToEndTests(unittest.TestCase):
+    """Through the REAL hub capture (PR #126): #124's bridge
+    was unreachable on this route because capture popped
+    character_guidance before the bridge read it -- the
+    direct-call tests above never saw the dead seam. These
+    tests enter where submissions actually enter."""
+
+    def setUp(self):
+        from studio_characters import action
+        from studio_workspaces import StudioHub
+        from workspace_store import WorkspaceStore, atomic
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name) / 'hub-root'
+        root.mkdir(parents=True)
+        self.store = WorkspaceStore(root)
+        atomic(root / 'migration.json', {'state': 'complete'})
+        self.hub = StudioHub(root)
+        # Capture validates the selected video model; seed
+        # the install record the way the Wan capture test does.
+        self.hub.models.state['installed']['video-h3'] = dict(
+            path=str(root), verified=True)
+        self.w = self.store.create('Bridge e2e')['id']
+        self.store.context(self.w, dict(revision=0, references=[]))
+        face = Path(self.temp.name) / 'face.png'
+        face.write_bytes(b'identity fixture')
+        self.face = self.store.import_file(self.w, face)
+        self.character = action(self.hub, self.w, dict(
+            action='save', character=dict(
+                name='Vexia', aliases=[], appearance='Horned.',
+                body_language='', behavior='',
+                references=[dict(asset=self.face['id'],
+                                 role='face', approved=True)],
+                outfits=[], state={})))
+
+    def capture(self, value):
+        return self.hub.capture(self.w, 'video', value)
+
+    def test_hand_built_guidance_bridges_through_capture(self):
+        entries = [dict(image='upload-a.png', character='Vexia'),
+                   dict(image='upload-b.png', character='Vexia')]
+        captured = self.capture(dict(
+            owner='Nyxie', prompt='she turns to camera',
+            character_guidance=entries))
+        # The guidance itself survives the route now...
+        self.assertEqual(captured['character_guidance'], entries)
+        # ...and the bridge stamped the snapshot from it.
+        snapshot = captured['character_snapshot']
+        self.assertEqual(
+            snapshot['characters'][0]['name'], 'Vexia')
+        self.assertEqual(
+            job_character(dict(settings=captured)), 'Vexia')
+
+    def test_unresolvable_guidance_is_visible_through_capture(self):
+        captured = self.capture(dict(
+            owner='Nyxie', prompt='she turns to camera',
+            character_guidance=[dict(image='u.png',
+                                     character='Nobody')]))
+        self.assertNotIn('character_snapshot', captured)
+        self.assertEqual(
+            captured['character_guidance_unresolved'], ['Nobody'])
+        self.assertEqual(len(captured['character_guidance']), 1)
+
+    def test_enrich_guidance_wins_over_client_guidance(self):
+        captured = self.capture(dict(
+            owner='user', prompt='she turns to camera',
+            character_ids=[self.character['id']],
+            character_guidance=[dict(image='forged.png',
+                                     character='Nobody')]))
+        minted = captured['character_guidance']
+        self.assertTrue(minted)
+        self.assertTrue(all(
+            entry.get('character') == 'Vexia' for entry in minted))
+        self.assertEqual(
+            captured['character_snapshot']['characters'][0]['name'],
+            'Vexia')
+        self.assertNotIn('character_guidance_unresolved', captured)
+
+
 class PreparePassthroughTests(unittest.TestCase):
     def test_snapshot_and_unresolved_reach_the_record(self):
         snapshot = dict(version=1,
