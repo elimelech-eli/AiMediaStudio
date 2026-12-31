@@ -59,6 +59,24 @@ def main(argv=None):
     source_face = SimpleNamespace(embedding=embedding,
                                   normed_embedding=embedding)
     providers = _providers(ort)
+    # onnxruntime-gpu's pip CUDA/cuDNN runtimes reach the
+    # DLL search path only once preloaded; a session created
+    # without the preload can demote silently to CPU even
+    # while CUDA lists as available (the #129/#131 deploy
+    # proof: a 510s CPU swap, GPU flat, on a venv whose
+    # provider list read [Tensorrt, CUDA, CPU]). preload_dlls
+    # is ORT's own documented mechanism for exactly this;
+    # its outcome rides the report either way, and the
+    # fallback check below names any demotion that still
+    # happens -- a silent CPU swap never ships again.
+    preload_state = 'unavailable'
+    preload_dlls = getattr(ort, 'preload_dlls', None)
+    if preload_dlls is not None:
+        try:
+            preload_dlls()
+            preload_state = 'ok'
+        except Exception as exc:
+            preload_state = 'failed: %s' % exc
     app = FaceAnalysis(name='buffalo_l', root=args.auditor_root,
                        providers=providers)
     app.prepare(ctx_id=0 if providers[0] == 'CUDAExecutionProvider'
@@ -68,6 +86,12 @@ def main(argv=None):
     session = getattr(swapper, 'session', None)
     if session is not None and session.get_providers():
         provider = session.get_providers()[0]
+    fallback = None
+    if (providers[0] == 'CUDAExecutionProvider'
+            and provider != 'CUDAExecutionProvider'):
+        fallback = ('CUDA was requested first and listed as '
+                    'available, but the swapper session was '
+                    'created on %s' % provider)
     frames = sorted(Path(args.frames).glob('*.png'))
     out_dir = Path(args.out)
     swapped = 0
@@ -93,8 +117,9 @@ def main(argv=None):
             return 3
         swapped += 1
     Path(args.report).write_text(json.dumps(dict(
-        frames=len(frames), swapped=swapped, provider=provider)),
-        encoding='utf-8')
+        frames=len(frames), swapped=swapped, provider=provider,
+        providers_requested=providers, preload=preload_state,
+        fallback=fallback)), encoding='utf-8')
     return 0
 
 
