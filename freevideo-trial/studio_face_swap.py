@@ -285,6 +285,16 @@ def swap_video(source, character, vectors, tools=None,
             stamp['degraded'] = report['fallback']
             if report.get('preload') not in (None, 'ok'):
                 stamp['ort_preload'] = report['preload']
+        # PR #133: the worker's stage split and the
+        # detector's own provider ride the stamp, so the
+        # next speed fix is chosen from the record of a
+        # real swap, not from another assumption about
+        # where the seconds live.
+        if report.get('timings'):
+            stamp['timings'] = report['timings']
+        if report.get('detector_provider'):
+            stamp['detector_provider'] = \
+                report['detector_provider']
         return stamp
     finally:
         shutil.rmtree(work, ignore_errors=True)

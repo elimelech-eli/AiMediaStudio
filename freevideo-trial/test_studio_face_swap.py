@@ -89,6 +89,19 @@ class WorkerHonestyTests(unittest.TestCase):
         self.assertIn("providers[0] == 'CUDAExecutionProvider'",
                       source)
 
+    def test_worker_reports_the_stage_split(self):
+        # PR #133: the four timed stages and the detector's
+        # own provider are the report's -- pinned in source
+        # for the same reason as the preload (the worker's
+        # stack cannot execute here).
+        source = (Path(__file__).parent / 'face_swap_worker.py') \
+            .read_text(encoding='utf-8')
+        for stage in ('read', 'face_analysis', 'swap', 'write'):
+            self.assertIn("totals['%s']" % stage, source)
+        self.assertIn('timings=timings', source)
+        self.assertIn('detector_provider=detector_provider',
+                      source)
+
 
 class ManifestTests(unittest.TestCase):
     def test_inswapper_pin(self):
@@ -197,6 +210,26 @@ class SwapStampTests(unittest.TestCase):
         stamp = self.stamp(run=SwapFakeRun())
         self.assertNotIn('degraded', stamp)
         self.assertNotIn('ort_preload', stamp)
+
+    def test_timings_and_detector_provider_ride_the_stamp(self):
+        # PR #133: the split the worker measured is the
+        # stamp's, verbatim -- the record a real swap
+        # leaves is what the next fix gets chosen from.
+        timings = dict(read=12.5, face_analysis=300.0,
+                       swap=40.0, write=150.0, total=510.0,
+                       other=7.5)
+        run = SwapFakeRun(report_extra=dict(
+            timings=timings,
+            detector_provider='CPUExecutionProvider'))
+        stamp = self.stamp(run=run)
+        self.assertEqual(stamp['timings'], timings)
+        self.assertEqual(stamp['detector_provider'],
+                         'CPUExecutionProvider')
+
+    def test_report_without_timings_stamps_without_them(self):
+        stamp = self.stamp(run=SwapFakeRun())
+        self.assertNotIn('timings', stamp)
+        self.assertNotIn('detector_provider', stamp)
 
     def test_no_character_skips_without_running(self):
         run = SwapFakeRun()
