@@ -17,6 +17,7 @@ capture end to end (the #126 lesson), and the lane
 itself with stub stage seams (the #130 harness).
 """
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -221,6 +222,38 @@ class UiTogglePinTests(unittest.TestCase):
                     'face_swap:$(\'finishFaceSwap\').checked',
                     'skin_match:$(\'finishSkinMatch\').checked'):
             self.assertIn(key, html)
+
+
+class UiSizePinTests(unittest.TestCase):
+    """The video form's size selector must offer every size
+    the backend can resolve. PR #135 added 'large'
+    (1024x1024) to the backend SIZES dict; the form never
+    offered it, so the native size was unreachable from the
+    UI. This pin keeps the two from drifting apart again:
+    the selector's option values are read out of
+    studio.html and the backend keys are parsed out of
+    studio.py's SIZES literal, both as static text."""
+
+    def test_size_selector_covers_every_backend_size(self):
+        folder = Path(studio.__file__).parent
+        html = (folder / 'studio.html').read_text(encoding='utf-8')
+        select = re.search(r'<select id="size">(.*?)</select>',
+                           html, re.S)
+        self.assertIsNotNone(select,
+                             'video form size selector missing')
+        offered = re.findall(r'<option value="([^"]+)"',
+                             select.group(1))
+        source = (folder / 'studio.py').read_text(encoding='utf-8')
+        sizes = re.search(r'^SIZES = \{(.*?)\}', source,
+                          re.S | re.M)
+        self.assertIsNotNone(sizes, 'backend SIZES dict not found')
+        backend = re.findall(r"'([^']+)':", sizes.group(1))
+        self.assertTrue(backend, 'backend SIZES dict parsed empty')
+        for key in backend:
+            self.assertIn(
+                key, offered,
+                'size %r is resolvable by the backend but not '
+                'offered by the form' % key)
 
 
 if __name__ == '__main__':
