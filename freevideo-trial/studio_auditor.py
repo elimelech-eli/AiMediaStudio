@@ -242,6 +242,7 @@ def install_auditor(root, runner=subprocess.run, opener=None):
     runner([str(python), '-m', 'pip', 'install',
             '--disable-pip-version-check', '-r', str(REQUIREMENTS)],
            check=True)
+    _drop_cpu_onnxruntime(python, runner)
     verify_auditor_imports(python, runner)
     atomic(stamp_file, {'models': expected,
                         'requirements_sha256': req_sha,
@@ -249,8 +250,42 @@ def install_auditor(root, runner=subprocess.run, opener=None):
     return {'installed': True, 'state': 'installed', 'root': str(root)}
 
 
+def _drop_cpu_onnxruntime(python, runner=subprocess.run):
+    """Keep the two onnxruntime distributions from coexisting.
+
+    onnxruntime (CPU) and onnxruntime-gpu are two distributions
+    of the SAME package files; Microsoft's rule is they must
+    never be installed together -- whichever lands last wins
+    the files and the other distribution's metadata lies about
+    what is on disk. The requirements pin the GPU build (PR
+    #129), but insightface's own dependency can pull the CPU
+    distribution in beside it during the same resolve. When
+    both are present after the requirements install, remove
+    the CPU one so the GPU build owns the package. Returns
+    True when a removal happened.
+    """
+    probe = ('import importlib.metadata as m\n'
+             'names = {d.metadata["Name"].lower() '
+             'for d in m.distributions()}\n'
+             'print("both" if {"onnxruntime", "onnxruntime-gpu"} '
+             '<= names else "single")')
+    result = runner([str(python), '-c', probe], capture_output=True,
+                    text=True)
+    if result.returncode != 0 or 'both' not in (result.stdout or ''):
+        return False
+    runner([str(python), '-m', 'pip', 'uninstall', '-y',
+            'onnxruntime'], check=True)
+    return True
+
+
 def verify_auditor_imports(python, runner=subprocess.run):
+    # The GPU distribution assertion rides along (PR #129): if
+    # a future requirements edit regresses the pin to the CPU
+    # build, the install fails LOUD here instead of the face
+    # swap silently going back to ~9 minutes a clip on CPU.
     probe = ('import cv2, onnxruntime, insightface, mediapipe; '
+             'import importlib.metadata as m; '
+             'm.version("onnxruntime-gpu"); '
              'print("auditor imports ok")')
     result = runner([str(python), '-c', probe], capture_output=True,
                     text=True)
