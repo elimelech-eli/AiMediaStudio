@@ -270,11 +270,22 @@ def swap_video(source, character, vectors, tools=None,
         if reason:
             raise SwapError('verification failed: ' + reason)
         os.replace(out, source)
-        return dict(status='swapped', character=character,
-                    model=MODEL_NAME, sources=len(vectors),
-                    provider=report.get('provider'),
-                    frames=info['frames'],
-                    frames_swapped=report.get('swapped'))
+        stamp = dict(status='swapped', character=character,
+                     model=MODEL_NAME, sources=len(vectors),
+                     provider=report.get('provider'),
+                     frames=info['frames'],
+                     frames_swapped=report.get('swapped'))
+        # A degraded swap is a valid swap, but it is never a
+        # QUIET one (PR #132): when the worker reports its
+        # CUDA session fell back, the stamp names the
+        # degradation (and the seam logs it at error level),
+        # so a CPU-speed proof can never again pass as a
+        # GPU success by nobody noticing the provider field.
+        if report.get('fallback'):
+            stamp['degraded'] = report['fallback']
+            if report.get('preload') not in (None, 'ok'):
+                stamp['ort_preload'] = report['preload']
+        return stamp
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

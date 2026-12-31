@@ -1708,6 +1708,11 @@ class Studio:
             LOG.record('info','video','Face swapped toward %s (%s, %s refs, %s): %s of %s frames'%(
                 stamp['character'],stamp['model'],stamp['sources'],stamp['provider'],
                 stamp['frames_swapped'],stamp['frames']),workspace_id,row['id'])
+        if stamp.get('degraded'):
+            # PR #132: a CPU-fallback swap is named at error
+            # level the moment it lands -- the deploy proof
+            # that hid for two deploys was a quiet stamp.
+            LOG.record('error','video','Face swap DEGRADED: %s'%stamp['degraded'],workspace_id,row['id'])
         elif stamp.get('status')=='failed':
             LOG.record('error','video','Face swap failed; pre-swap video kept: '+str(stamp.get('reason')),workspace_id,row['id'])
         if old_phase is None:row.pop('phase',None)

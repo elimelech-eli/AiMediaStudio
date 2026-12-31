@@ -40,10 +40,12 @@ class SwapFakeRun:
     source's frame count, the worker writes the same count
     plus its report, assembly writes the swapped file."""
 
-    def __init__(self, fail_stage=None, drop_frames=0):
+    def __init__(self, fail_stage=None, drop_frames=0,
+                 report_extra=None):
         self.commands = []
         self.fail_stage = fail_stage
         self.drop_frames = drop_frames
+        self.report_extra = report_extra or {}
 
     def __call__(self, command, stage):
         command = [str(part) for part in command]
@@ -59,8 +61,8 @@ class SwapFakeRun:
             report = Path(command[command.index('--report') + 1])
             report.write_text(json.dumps(dict(
                 frames=len(names), swapped=100,
-                provider='CPUExecutionProvider')),
-                encoding='utf-8')
+                provider='CPUExecutionProvider',
+                **self.report_extra)), encoding='utf-8')
         elif '-framerate' in command:
             Path(command[-1]).write_bytes(b'swapped-video')
         else:
@@ -69,6 +71,23 @@ class SwapFakeRun:
                 (pattern.parent / ('%06d.png' % index)).write_bytes(
                     b'png')
         return None
+
+
+class WorkerHonestyTests(unittest.TestCase):
+    """The worker cannot execute here (its stack is the
+    auditor venv's), so its two honesty mechanisms are
+    pinned in source: the DLL preload runs BEFORE any
+    session is created, and the report carries the
+    fallback field the parent stamps from."""
+
+    def test_preload_precedes_session_creation(self):
+        source = (Path(__file__).parent / 'face_swap_worker.py') \
+            .read_text(encoding='utf-8')
+        self.assertLess(source.index('preload_dlls'),
+                        source.index('FaceAnalysis('))
+        self.assertIn('fallback=fallback', source)
+        self.assertIn("providers[0] == 'CUDAExecutionProvider'",
+                      source)
 
 
 class ManifestTests(unittest.TestCase):
@@ -154,6 +173,30 @@ class SwapStampTests(unittest.TestCase):
         self.assertTrue(any('face_swap_worker.py' in part
                             for part in worker))
         self.assertIn(str(self.tools['model']), worker)
+
+    def test_fallback_report_stamps_the_degradation(self):
+        # PR #132: a worker whose CUDA session fell back
+        # still delivers its swap -- but the stamp NAMES
+        # the degradation (and the preload failure that
+        # rode with it), so a CPU proof can never again
+        # pass as a GPU success unnoticed.
+        run = SwapFakeRun(report_extra=dict(
+            fallback='CUDA was requested first and listed as '
+                     'available, but the swapper session was '
+                     'created on CPUExecutionProvider',
+            preload='failed: cudnn not found'))
+        stamp = self.stamp(run=run)
+        self.assertEqual(stamp['status'], 'swapped')
+        self.assertEqual(stamp['provider'], 'CPUExecutionProvider')
+        self.assertIn('CUDA was requested first', stamp['degraded'])
+        self.assertIn('CPUExecutionProvider', stamp['degraded'])
+        self.assertEqual(stamp['ort_preload'],
+                         'failed: cudnn not found')
+
+    def test_clean_report_carries_no_degradation(self):
+        stamp = self.stamp(run=SwapFakeRun())
+        self.assertNotIn('degraded', stamp)
+        self.assertNotIn('ort_preload', stamp)
 
     def test_no_character_skips_without_running(self):
         run = SwapFakeRun()
