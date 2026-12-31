@@ -448,6 +448,56 @@ def asset_audio(value):
         raise ValueError('Uploaded recording not found')
     return path
 
+# The stage-toggle contract (PR #136; Eli: "Every step
+# in a pipeline (vid or otherwise) should be
+# toggleable"). A pipeline stage is toggleable BY
+# CONSTRUCTION when it plugs into this contract:
+#   1. the stage has a NAME and a payload key of the
+#      same name, carried per job as a boolean (absent
+#      means the stage runs -- every stage defaults ON);
+#   2. the submission path validates the payload's keys
+#      for the pipeline's stage list through
+#      stage_toggles_from and stamps the explicit set
+#      into the job's settings;
+#   3. the stage's runner checks the stamp before it
+#      runs or waits, and a stage toggled off writes its
+#      own stamp field {'status':'skipped','reason':
+#      'disabled by finish toggle'} -- skipped BY NAME,
+#      never silently absent (the #132 rule);
+#   4. the generate form carries one checkbox per
+#      stage, ticked by default, sending the keys.
+# The finish lane's stages are the contract's first
+# instances (FINISH_TOGGLE_KEYS below; the lane's
+# stage->stamp-field registry is Studio._FINISH_STAGE_
+# FIELDS). Other current pipeline steps fall under the
+# same contract as the standing rule and are converted
+# UNDER it, not beside it -- not in this PR: the image
+# finish's auto-audit and SDXL face-detailer stages,
+# the voice pipeline's sound-effects stage, and the
+# join pipeline's seam bridging (already opt-in by
+# flag) and continuation join. A stage that ships
+# without a toggle after this PR is review-blocking
+# at Kavya's gate.
+FINISH_TOGGLE_KEYS=('polish','face_swap','skin_match')
+
+def stage_toggles_from(options,stage_keys):
+    """The contract's validator (PR #136): reads the
+    payload's toggle keys for one pipeline's stage list
+    -- booleans, absent means the stage runs. Returns
+    the explicitly-set toggles as a dict, or None when
+    the payload set none, so an untoggled job's record
+    stays exactly what it was before the toggles
+    existed. A non-boolean value refuses by name: a
+    toggle that silently misread would be worse than
+    no toggle."""
+    toggles={}
+    for key in stage_keys:
+        value=options.get(key)
+        if value is None:continue
+        if type(value) is not bool:raise ValueError("Stage toggle '%s' must be true or false"%key)
+        toggles[key]=value
+    return toggles or None
+
 def prepare(options, folder):
     prompt = options.get('prompt', '').strip()
     if not prompt or len(prompt) > 16000:
@@ -518,6 +568,7 @@ def prepare(options, folder):
         snap_name=snap_characters[0].get('name') if snap_characters and isinstance(snap_characters[0],dict) else None
         if isinstance(snap_name,str) and snap_name.strip() and snap_name.strip().lower()!=character_name.lower():
             raise ValueError("The job's character snapshot names '%s' but the payload names '%s'; use one naming source"%(snap_name.strip(),character_name))
+    finish_toggles=stage_toggles_from(options,FINISH_TOGGLE_KEYS)
     folder.mkdir(parents=True,exist_ok=True)
     if parent:
         image=folder/'last-frame.png'
@@ -598,7 +649,7 @@ def prepare(options, folder):
         command += ['--media', str(folder/'media.json')]
     return command, dict(prompt=prompt, quality=quality, size=size, seed=seed, frames=frames,
                          seconds=round(frames/24,2), resolution=[width,height], task=task,
-                         image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),character=character_name,continue_from=parent,
+                         image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),character=character_name,finish_toggles=finish_toggles,continue_from=parent,
                          appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,character_guidance_unresolved=options.get('character_guidance_unresolved'),scene_snapshot=options.get('scene_snapshot'),
                          lora=lora_id if media.get('loras') else None,lora_scale=float(lora_scale) if media.get('loras') else None,lora_sha256=lora_sha256 if media.get('loras') else None)
 
@@ -891,6 +942,9 @@ class Studio:
                         first_frame(paths[seam+1],uploads_root()/last_name)
                         bridge_options=dict(prompt=source_settings['prompt'],image=first_name,last_image=last_name,seconds=3,size=source_settings.get('size','source'),audio_mode=source_settings.get('audio_mode','generated'),owner=owner)
                         if source_settings.get('lora'):bridge_options.update(lora=source_settings['lora'],lora_scale=source_settings.get('lora_scale',1.0))
+                        source_toggles=source_settings.get('finish_toggles') or {}
+                        for toggle_key in FINISH_TOGGLE_KEYS:
+                            if toggle_key in source_toggles:bridge_options[toggle_key]=source_toggles[toggle_key]
                         if source_settings.get('character_snapshot'):bridge_options['character_snapshot']=source_settings['character_snapshot']
                         submitted=bridge_submitter(bridge_options)
                         bridges.append(dict(seam=seam,status='submitted',job=submitted['id']))
@@ -1038,6 +1092,13 @@ class Studio:
     # carries the row's media metadata at THIS settle, not
     # at generation settle.
     _FINISH_STAGES=('polish','swap','match')
+    # The finish pipeline's registration in the
+    # stage-toggle contract (PR #136): stage name ->
+    # its stamp field, which is also its payload
+    # toggle key. A future finish stage registers
+    # here and in FINISH_TOGGLE_KEYS and is
+    # toggleable by construction.
+    _FINISH_STAGE_FIELDS={'polish':'polish','swap':'face_swap','match':'skin_match'}
 
     def _finish_admission(self,stage,folder=None):
         """Wait out a stage's headroom rule (bounded).
@@ -1086,7 +1147,7 @@ class Studio:
                 settled='cancelled'
                 break
             success={'polish':'polished','swap':'swapped','match':'matched'}[stage]
-            stamp=row.get({'polish':'polish','swap':'face_swap','match':'skin_match'}[stage]) or {}
+            stamp=row.get(self._FINISH_STAGE_FIELDS[stage]) or {}
             if stamp.get('status')==success:
                 # Boot recovery re-run: a stage that already
                 # landed its success is not re-applied (a
@@ -1094,6 +1155,21 @@ class Studio:
                 # file again; a second swap would swap a
                 # swapped face).
                 finish['stages'][stage]={'skipped':'already '+success}
+                continue
+            toggles=row.get('settings',{}).get('finish_toggles') or {}
+            if toggles.get(self._FINISH_STAGE_FIELDS[stage]) is False:
+                # Toggled off for this job (PR #136): the
+                # stage names its own skip on its own stamp
+                # field -- no silent absence (the #132 rule)
+                # -- and never waits for admission: a stage
+                # that will not run must not hold the lane.
+                # The stages left on compose on whatever the
+                # skipped stage would have left them; no
+                # stage requires another.
+                row[self._FINISH_STAGE_FIELDS[stage]]={'status':'skipped','reason':'disabled by finish toggle'}
+                finish['stages'][stage]={'skipped':'disabled by toggle'}
+                try:write_json(folder/'job.json',row)
+                except OSError:pass
                 continue
             if not self._finish_admission(stage,folder):
                 settled='cancelled'
@@ -1614,7 +1690,7 @@ class Studio:
         spec=dict(id=model_id,name=entry.get('name'),engine=entry.get('engine'),adapter=entry.get('adapter'),kind=entry.get('kind'))
         row=dict(id=identifier,action=action,status='running',checkpoint_capable=False,elapsed_base=0,started=time.time(),
                  task='ti2v',model_spec=spec,image=frame_ref,
-                 settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=spec,character_snapshot=options.get('character_snapshot')))
+                 settings=dict(value,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=spec,character_snapshot=options.get('character_snapshot'),finish_toggles=stage_toggles_from(options,FINISH_TOGGLE_KEYS)))
         # checkpoint_capable=False, honestly: the diffusers adapter
         # generates synchronously and cannot checkpoint-pause mid-
         # sampling the way the legacy worker can (same posture as
