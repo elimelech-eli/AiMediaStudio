@@ -295,6 +295,8 @@ def swap_video(source, character, vectors, tools=None,
         if report.get('detector_provider'):
             stamp['detector_provider'] = \
                 report['detector_provider']
+        if report.get('swap_modes'):
+            stamp['swap_modes'] = report['swap_modes']
         return stamp
     finally:
         shutil.rmtree(work, ignore_errors=True)

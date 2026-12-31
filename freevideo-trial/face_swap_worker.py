@@ -31,6 +31,83 @@ def _providers(ort):
     return providers or ['CPUExecutionProvider']
 
 
+def _frame_region(width, height, bbox):
+    """The padded canvas a face's swap runs on (PR #134):
+    the face's box grown by its own larger side in every
+    direction, clamped to the frame. inswapper's paste-back
+    blend is mask-weighted -- outside the warped mask's
+    support the output equals the input pixel for pixel --
+    and the support (the warped aligned square) sits well
+    inside this region, so every full-frame warp, erosion,
+    blur and blend the recipe performs at frame size runs
+    identically, on identical pixels, at region size."""
+    x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+    pad = max(x2 - x1, y2 - y1)
+    return (max(0, int(x1 - pad)), max(0, int(y1 - pad)),
+            min(width, int(x2 + pad)),
+            min(height, int(y2 + pad)))
+
+
+def _detect_faces(app, image, np):
+    """Detection only (PR #134). FaceAnalysis.get() runs
+    EVERY loaded model per frame -- in buffalo_l that is
+    detection + 2D landmarks + recognition -- while the
+    swap consumes exactly two things: the bounding box
+    (largest face wins) and the detector's own 5-point
+    landmarks (the alignment inswapper crops from). This
+    calls the detector the way app.get itself does and
+    shapes the same faces from its raw output; a detection
+    without landmarks cannot be swapped and is not a
+    candidate (the full app.get path would hand the swap a
+    landmark-less face and fail on it)."""
+    bboxes, kpss = app.det_model.detect(
+        image, max_num=0, metric='default')
+    faces = []
+    if bboxes is None or len(bboxes) == 0:
+        return faces
+    for index in range(len(bboxes)):
+        kps = None if kpss is None else kpss[index]
+        if kps is None:
+            continue
+        faces.append(SimpleNamespace(
+            bbox=bboxes[index, 0:4], kps=kps))
+    return faces
+
+
+def _swap_largest(image, faces, swapper, source_face, np):
+    """Swap the largest face, on its padded region canvas
+    when the region is materially smaller than the frame
+    (PR #134); a region attempt that fails falls back to
+    the full-frame call for that frame -- correctness over
+    speed, and the report counts which path each frame
+    took. Returns (image, mode)."""
+    target = max(
+        faces,
+        key=lambda face: (face.bbox[2] - face.bbox[0])
+        * (face.bbox[3] - face.bbox[1]))
+    height, width = image.shape[:2]
+    rx0, ry0, rx1, ry1 = _frame_region(width, height,
+                                       target.bbox)
+    if (rx1 - rx0) * (ry1 - ry0) >= 0.95 * width * height:
+        return swapper.get(image, target, source_face,
+                           paste_back=True), 'full'
+    try:
+        crop = image[ry0:ry1, rx0:rx1].copy()
+        local = SimpleNamespace(
+            bbox=target.bbox - np.array(
+                [rx0, ry0, rx0, ry0], dtype=target.bbox.dtype),
+            kps=target.kps - np.array(
+                [rx0, ry0], dtype=target.kps.dtype))
+        swapped = swapper.get(crop, local, source_face,
+                              paste_back=True)
+        out = image.copy()
+        out[ry0:ry1, rx0:rx1] = swapped
+        return out, 'region'
+    except Exception:
+        return swapper.get(image, target, source_face,
+                           paste_back=True), 'full-fallback'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True)
@@ -117,13 +194,15 @@ def main(argv=None):
     frames = sorted(Path(args.frames).glob('*.png'))
     out_dir = Path(args.out)
     swapped = 0
+    modes = dict(region=0, full=0)
     for frame_path in frames:
         target_path = out_dir / frame_path.name
         tick = _time.monotonic()
         image = cv2.imread(str(frame_path))
         totals['read'] += _time.monotonic() - tick
         tick = _time.monotonic()
-        faces = app.get(image) if image is not None else []
+        faces = _detect_faces(app, image, np) \
+            if image is not None else []
         totals['face_analysis'] += _time.monotonic() - tick
         if not faces:
             # No face to rescue in this frame: pass it through
@@ -131,14 +210,11 @@ def main(argv=None):
             # pass-through happened).
             shutil.copyfile(frame_path, target_path)
             continue
-        target = max(
-            faces,
-            key=lambda face: (face.bbox[2] - face.bbox[0])
-            * (face.bbox[3] - face.bbox[1]))
         tick = _time.monotonic()
-        image = swapper.get(image, target, source_face,
-                            paste_back=True)
+        image, mode = _swap_largest(
+            image, faces, swapper, source_face, np)
         totals['swap'] += _time.monotonic() - tick
+        modes['region' if mode == 'region' else 'full'] += 1
         tick = _time.monotonic()
         written = cv2.imwrite(str(target_path), image)
         totals['write'] += _time.monotonic() - tick
@@ -157,7 +233,7 @@ def main(argv=None):
         frames=len(frames), swapped=swapped, provider=provider,
         providers_requested=providers, preload=preload_state,
         fallback=fallback, detector_provider=detector_provider,
-        timings=timings)), encoding='utf-8')
+        timings=timings, swap_modes=modes)), encoding='utf-8')
     return 0
 
 
