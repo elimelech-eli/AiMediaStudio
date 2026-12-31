@@ -266,6 +266,12 @@ class JobQueue:
    was_thermal=self.thermal_job==row['id']
    if was_thermal:self.thermal_job=None;self.thermal_since=None;self.doc['paused']=False
    if row['status'] in ('queued','paused'):row.update(status='cancelled',finished=time.time());self.write_job(row);self.save()
+   elif row['status']=='finishing':
+    # Cancel reaches the finish worker (PR #130): the flag
+    # lands in the job file; the lane reads it between
+    # stages and settles the row 'cancelled' itself.
+    _actual=_read_job_file(self.file(row));_actual['finish_cancel']=True;atomic(self.file(row),_actual)
+    row.update(phase='Cancelling after the current finish stage');self.save()
    elif row['status'] in ('running','pausing'):
     if row['engine']=='training':self.training.cancel(row['id'])
     else:
@@ -705,14 +711,69 @@ class JobQueue:
    from studio_diagnostics import LOG,action_scope
    with action_scope(row.get('action')):
     LOG.record('error','queue','Job queued %ds with nothing active and no dispatch (stall watchdog: log-only, no action taken)'%age,workspace=row['workspace'],job=row['id'],details='engine=%s message=%r'%(row['engine'],row.get('message')))
+ def _mirror_finishing(self):
+  """Mirror 'finishing' rows (PR #130): generation has
+  settled, the finish lane owns the tail. A terminal job
+  file settles the queue row here -- including the media
+  carry that used to happen at generation settle -- and a
+  still-finishing file refreshes the displayed phase. Runs
+  every tick, beside whatever generation is running: that
+  beside-ness is the entire point of the lane."""
+  for j in list(self.doc['jobs']):
+   if j['status']!='finishing':continue
+   if not self.file(j).exists():
+    # Anti-stuck insurance (PR #130 race audit): a
+    # finishing row whose record vanished (folder purged
+    # mid-finish) would mirror nothing forever. Settle it
+    # interrupted, the boot reconciliation's honest word,
+    # instead of leaving the queue wedged on a ghost.
+    j.update(status='interrupted',finished=time.time(),message='Finish record vanished mid-finish; settled as interrupted rather than left finishing forever.')
+    self.save();continue
+   actual=_read_job_file(self.file(j))
+   if actual.get('status') in TERMINAL:
+    j.update(status=actual['status'],finished=time.time(),message=actual.get('message',''),phase=actual.get('phase',''),elapsed=actual.get('elapsed',0))
+    if actual['status']=='completed' and j['engine']!='training':
+     media=actual.get('media')
+     if not media:
+      from studio_media import media_for_job
+      media=media_for_job(self.file(j).parent,actual,self.hub.store.folder(j['workspace']))
+      if media:actual['media']=media;atomic(self.file(j),actual)
+     if media:j['media']=media
+    from studio_diagnostics import LOG,action_scope
+    with action_scope(j.get('action')):
+     LOG.record('info','queue','Queue row settled from the job file (%s)' % actual['status'],workspace=j['workspace'],job=j['id'],details=actual.get('message') or None)
+    self.save()
+   elif actual.get('status')=='finishing' and actual.get('phase')!=j.get('phase'):
+    j['phase']=actual.get('phase');self.save()
  def tick(self):
   with self.hub.gate,self.lock:
    thermal=self.thermal.refresh()
    self._watch_stalled(thermal)
    if self._thermal_tick(thermal):return
+   if not getattr(self,'_finish_recovered',False):
+    # Boot recovery for the finish lane (PR #130), once:
+    # rows left 'finishing' by a backend stop are resumed
+    # by their workspace's Studio (the lane's skip-success
+    # rule makes the re-run safe). A broken resume must
+    # never brick the tick.
+    self._finish_recovered=True
+    _studio=getattr(self.hub,'studio',None)
+    if _studio is not None:
+     for j in self.doc['jobs']:
+      if j['status']=='finishing':
+       try:_studio(j['workspace']).resume_finishing(j['id'])
+       except Exception:pass
+   self._mirror_finishing()
    running=next((j for j in self.doc['jobs'] if j['status'] in ('running','cancelling','pausing')),None)
    if running:
     actual=_read_job_file(self.file(running))
+    if actual.get('status')=='finishing':
+     # Generation settled its generation (PR #130): the
+     # row leaves the running set, dispatch frees, and
+     # _mirror_finishing owns the row from here.
+     running.update(status='finishing',phase=actual.get('phase') or 'Finishing',message=actual.get('message',''))
+     self.save()
+     return
     if actual['status'] not in TERMINAL:
      actual=self._drain_finished_image(running,actual)
     if actual['status'] in TERMINAL:
@@ -756,6 +817,18 @@ class JobQueue:
    if self.doc.get('paused'):return
    if self.hub.reserved or self.hub.busy(include_queue=False) or not self.pending():return
    row=self.pending()[0]
+   _parent_id=row['settings'].get('continue_from')
+   if _parent_id:
+    # A continuation anchors on its parent's finished
+    # pixels; while the parent is still in the finish lane
+    # (PR #130) its video.mp4 is not final, so dispatch
+    # holds -- the same wait the serial queue always
+    # imposed, minus the parent's generation time.
+    try:_parent_status=_read_job_file(self.hub.store.folder(row['workspace'])/PATHS['video']/_parent_id/'job.json').get('status')
+    except (OSError,ValueError):_parent_status=None
+    if _parent_status=='finishing':
+     if row.get('phase')!='Waiting for the previous segment to finish':row.update(phase='Waiting for the previous segment to finish');self.save()
+     return
    if thermal['cooling']:
     phase=self._cooling_phase(thermal)
     if row.get('message')!=phase:row.update(phase=phase,message=phase);self.save()
