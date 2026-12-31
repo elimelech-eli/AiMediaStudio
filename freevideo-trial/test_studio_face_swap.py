@@ -73,6 +73,123 @@ class SwapFakeRun:
         return None
 
 
+class WorkerLoopTests(unittest.TestCase):
+    """PR #134: the worker module's top level is stdlib
+    only (its heavy stack loads inside main()), so the new
+    per-frame logic is exercised for real, with fakes at
+    the model seams and real numpy arrays."""
+
+    def setUp(self):
+        import importlib.util
+        import numpy as np
+        self.np = np
+        spec = importlib.util.spec_from_file_location(
+            'face_swap_worker',
+            Path(__file__).parent / 'face_swap_worker.py')
+        self.worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.worker)
+
+    def _face(self, bbox):
+        np = self.np
+        return self.worker.SimpleNamespace(
+            bbox=np.array(bbox, dtype=np.float32),
+            kps=np.zeros((5, 2), dtype=np.float32))
+
+    def test_region_pads_by_the_larger_side_and_clamps(self):
+        region = self.worker._frame_region(
+            1280, 1152, [600, 500, 700, 620])
+        self.assertEqual(region, (480, 380, 820, 740))
+        edge = self.worker._frame_region(
+            1280, 1152, [0, 0, 100, 80])
+        self.assertEqual(edge, (0, 0, 200, 180))
+
+    def test_detect_faces_shapes_detector_output(self):
+        np = self.np
+
+        class Det:
+            def detect(self, image, max_num=0, metric='default'):
+                return (np.array([[10, 10, 50, 50, 0.9],
+                                  [100, 100, 300, 300, 0.8]],
+                                 dtype=np.float32),
+                        np.zeros((2, 5, 2), dtype=np.float32))
+
+        class App:
+            det_model = Det()
+
+        faces = self.worker._detect_faces(
+            App(), np.zeros((10, 10, 3)), np)
+        self.assertEqual(len(faces), 2)
+        self.assertEqual(list(faces[1].bbox),
+                         [100, 100, 300, 300])
+
+    def test_detect_faces_without_landmarks_yields_nothing(self):
+        np = self.np
+
+        class Det:
+            def detect(self, image, max_num=0, metric='default'):
+                return (np.array([[10, 10, 50, 50, 0.9]],
+                                 dtype=np.float32), None)
+
+        class App:
+            det_model = Det()
+
+        self.assertEqual(self.worker._detect_faces(
+            App(), np.zeros((10, 10, 3)), np), [])
+
+    def test_swap_runs_on_the_region_canvas(self):
+        np = self.np
+        seen = []
+
+        class Swapper:
+            def get(self, img, target, source, paste_back=True):
+                seen.append(img.shape)
+                return np.full_like(img, 7)
+
+        image = np.zeros((1152, 1280, 3), dtype=np.uint8)
+        out, mode = self.worker._swap_largest(
+            image, [self._face([600, 500, 700, 620])],
+            Swapper(), object(), np)
+        self.assertEqual(mode, 'region')
+        self.assertEqual(seen, [(360, 340, 3)])
+        self.assertEqual(out[500, 600].tolist(), [7, 7, 7])
+        self.assertEqual(out[0, 0].tolist(), [0, 0, 0])
+
+    def test_frame_filling_face_goes_full_frame(self):
+        np = self.np
+        seen = []
+
+        class Swapper:
+            def get(self, img, target, source, paste_back=True):
+                seen.append(img.shape)
+                return img
+
+        image = np.zeros((200, 200, 3), dtype=np.uint8)
+        out, mode = self.worker._swap_largest(
+            image, [self._face([10, 10, 190, 190])],
+            Swapper(), object(), np)
+        self.assertEqual(mode, 'full')
+        self.assertEqual(seen, [(200, 200, 3)])
+
+    def test_region_failure_falls_back_to_full_frame(self):
+        np = self.np
+        calls = []
+
+        class Swapper:
+            def get(self, img, target, source, paste_back=True):
+                calls.append(img.shape)
+                if img.shape[0] < 1152:
+                    raise RuntimeError('region blew up')
+                return np.full_like(img, 3)
+
+        image = np.zeros((1152, 1280, 3), dtype=np.uint8)
+        out, mode = self.worker._swap_largest(
+            image, [self._face([600, 500, 700, 620])],
+            Swapper(), object(), np)
+        self.assertEqual(mode, 'full-fallback')
+        self.assertEqual(calls, [(360, 340, 3), (1152, 1280, 3)])
+        self.assertEqual(out[0, 0].tolist(), [3, 3, 3])
+
+
 class WorkerHonestyTests(unittest.TestCase):
     """The worker cannot execute here (its stack is the
     auditor venv's), so its two honesty mechanisms are
