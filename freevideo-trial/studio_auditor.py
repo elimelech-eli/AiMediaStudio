@@ -239,10 +239,7 @@ def install_auditor(root, runner=subprocess.run, opener=None):
     if not venv.exists():
         runner([sys.executable, '-m', 'venv', str(venv)], check=True)
     python = venv_python(root)
-    runner([str(python), '-m', 'pip', 'install',
-            '--disable-pip-version-check', '-r', str(REQUIREMENTS)],
-           check=True)
-    _drop_cpu_onnxruntime(python, runner)
+    _install_requirements(python, runner)
     verify_auditor_imports(python, runner)
     atomic(stamp_file, {'models': expected,
                         'requirements_sha256': req_sha,
@@ -250,32 +247,98 @@ def install_auditor(root, runner=subprocess.run, opener=None):
     return {'installed': True, 'state': 'installed', 'root': str(root)}
 
 
-def _drop_cpu_onnxruntime(python, runner=subprocess.run):
-    """Keep the two onnxruntime distributions from coexisting.
-
-    onnxruntime (CPU) and onnxruntime-gpu are two distributions
-    of the SAME package files; Microsoft's rule is they must
-    never be installed together -- whichever lands last wins
-    the files and the other distribution's metadata lies about
-    what is on disk. The requirements pin the GPU build (PR
-    #129), but insightface's own dependency can pull the CPU
-    distribution in beside it during the same resolve. When
-    both are present after the requirements install, remove
-    the CPU one so the GPU build owns the package. Returns
-    True when a removal happened.
-    """
+def _onnxruntime_distributions(python, runner=subprocess.run):
+    """The onnxruntime-family distribution names installed in
+    the venv, lowercased ({'onnxruntime', 'onnxruntime-gpu'}
+    in the worst case, one of them in any healthy one)."""
     probe = ('import importlib.metadata as m\n'
-             'names = {d.metadata["Name"].lower() '
-             'for d in m.distributions()}\n'
-             'print("both" if {"onnxruntime", "onnxruntime-gpu"} '
-             '<= names else "single")')
+             'print("\\n".join(sorted({d.metadata["Name"].lower() '
+             'for d in m.distributions()})))')
     result = runner([str(python), '-c', probe], capture_output=True,
                     text=True)
-    if result.returncode != 0 or 'both' not in (result.stdout or ''):
+    if result.returncode != 0:
+        return set()
+    return {line.strip() for line in (result.stdout or '').splitlines()
+            if line.strip().startswith('onnxruntime')}
+
+
+def _drop_cpu_onnxruntime(python, runner=subprocess.run):
+    """Uninstall the CPU onnxruntime distribution when present.
+
+    The two distributions share the same package files, and
+    pip's uninstall removes the files listed in the dropped
+    distribution's RECORD -- which are those same shared
+    paths. Dropping the CPU distribution AFTER the GPU one
+    is installed therefore decapitates the GPU package (the
+    PR #129 deploy failure: onnxruntime left with no
+    __init__.py, verify failing on InferenceSession). The
+    only safe order is: drop BEFORE the GPU install, and
+    after any later drop, restore the GPU files (see
+    _settle_onnxruntime). Returns True when a removal
+    happened.
+    """
+    if 'onnxruntime' not in _onnxruntime_distributions(python, runner):
         return False
     runner([str(python), '-m', 'pip', 'uninstall', '-y',
             'onnxruntime'], check=True)
     return True
+
+
+def _gpu_onnxruntime_pin():
+    """The onnxruntime-gpu requirement line, read from the
+    requirements file itself so the repair install below
+    can never drift from the pin."""
+    try:
+        for line in REQUIREMENTS.read_text(encoding='utf-8').splitlines():
+            line = line.strip()
+            if line.startswith('onnxruntime-gpu'):
+                return line
+    except OSError:
+        pass
+    return None
+
+
+def _settle_onnxruntime(python, runner=subprocess.run):
+    """Leave the venv's onnxruntime whole, GPU-owned.
+
+    Runs after the requirements install. If a dependency
+    dragged the CPU distribution in beside the GPU pin
+    during the resolve, drop it -- and because that drop
+    removes shared files (the #129 decapitation), follow it
+    with a force-reinstall of the GPU pin so the package
+    files on disk end as the GPU wheel's own. The same
+    force-reinstall heals a venv a PREVIOUS bad drop
+    already damaged: the InferenceSession probe below is
+    the exact failure signature that damage leaves
+    (metadata satisfied, files gone), and pip's
+    already-satisfied check would otherwise skip the
+    repair forever.
+    """
+    dropped = _drop_cpu_onnxruntime(python, runner)
+    probe = runner([str(python), '-c',
+                    'import onnxruntime as o; o.InferenceSession'],
+                   capture_output=True, text=True)
+    if not dropped and probe.returncode == 0:
+        return
+    pin = _gpu_onnxruntime_pin()
+    if pin:
+        runner([str(python), '-m', 'pip', 'install',
+                '--disable-pip-version-check', '--force-reinstall',
+                '--no-deps', pin], check=True)
+
+
+def _install_requirements(python, runner=subprocess.run):
+    """The auditor venv's pip phase, in the only safe order
+    (PR #131): the CPU onnxruntime distribution comes out
+    BEFORE the GPU pin goes in; the settle step after the
+    install repairs any shared-file damage a same-resolve
+    coexistence caused, or that a previous install left
+    behind."""
+    _drop_cpu_onnxruntime(python, runner)
+    runner([str(python), '-m', 'pip', 'install',
+            '--disable-pip-version-check', '-r', str(REQUIREMENTS)],
+           check=True)
+    _settle_onnxruntime(python, runner)
 
 
 def verify_auditor_imports(python, runner=subprocess.run):
