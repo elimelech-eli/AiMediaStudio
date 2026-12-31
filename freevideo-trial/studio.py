@@ -154,7 +154,7 @@ REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/',
 # here AND covered by test_studio_remote_parity.py -- a route that
 # only works on the local listener is a locked door, not a feature.
 ENGINE_SUBMIT_PATHS={'/api/generate','/api/image/generate','/api/voice/start'}
-REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voice/import','/api/voices/action','/api/join','/api/frame','/api/jobs/face-swap','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/library/ingest','/api/library/rescan','/api/library/update','/api/library/move','/api/library/trash','/api/library/restore','/api/library/purge','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}|ENGINE_SUBMIT_PATHS
+REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voice/import','/api/voices/action','/api/join','/api/frame','/api/jobs/face-swap','/api/jobs/skin-match','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/library/ingest','/api/library/rescan','/api/library/update','/api/library/move','/api/library/trash','/api/library/restore','/api/library/purge','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}|ENGINE_SUBMIT_PATHS
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
 _remote_failures={}
 _remote_failures_lock=threading.Lock()
@@ -824,6 +824,56 @@ class Studio:
             self.current=row['id']
             self._start_job_thread(ensure_action(),self.finish_face_swap_job,folder,row)
             return row
+
+    def skin_match_job(self,identifier):
+        # Post-hoc skin match (PR #138): apply the
+        # pipeline's own match stage to an already-
+        # completed job -- INCLUDING a chain-joined film,
+        # which is precisely the artifact this exists
+        # for: tonight's chains run their links ungraded
+        # (the #137 discipline) and take ONE match at the
+        # end, on the joined film. Runs the SAME seam the
+        # finish path runs (_match_completed_video), on
+        # the job's delivered file -- combined.mp4 for a
+        # joined chain row, video.mp4 otherwise (a manual
+        # join's film IS its video.mp4) -- under the
+        # single-job slot; the seam's contract applies
+        # unchanged (verified replace only, pre-match
+        # file kept on failure, row['skin_match']
+        # stamped). An already-matched job refuses. Like
+        # the post-hoc swap (#128), an explicit request
+        # here is the operator's direct order and stands
+        # outside the pipeline's per-job toggles (#136).
+        with self.lock:
+            if self.current or self.image_current or self.voice.current:raise ValueError('Wait for the current job before re-running a skin match.')
+            folder,row=completed_job(identifier)
+            if (row.get('skin_match') or {}).get('status')=='matched':raise ValueError('This job is already skin-matched; refusing to match it twice')
+            target=folder/'video.mp4'
+            if row.get('combined'):
+                target=folder/'combined.mp4'
+                if not target.is_file():raise ValueError('This job has no joined film (combined.mp4) to match')
+            from studio_diagnostics import ensure_action
+            self.current=row['id']
+            self._start_job_thread(ensure_action(),self.finish_skin_match_job,folder,row,target)
+            return row
+
+    def finish_skin_match_job(self,folder,row,target):
+        try:
+            self._match_completed_video(folder,row,target)
+        finally:
+            # PR #96 discipline, as the post-hoc swap:
+            # the stamp merges into the record as it
+            # stands on disk, never over it; the
+            # transient phase the seam wrote is cleared.
+            try:
+                current=read_json(folder/'job.json')
+                current.pop('phase',None)
+                if row.get('skin_match') is not None:current['skin_match']=row['skin_match']
+                write_json(folder/'job.json',current)
+            except (OSError,ValueError) as exc:
+                LOG.record('error','video','Could not save skin-match re-run status',row.get('settings',{}).get('workspace_id'),row.get('id'),str(exc))
+            with self.lock:
+                if self.current==row['id']:self.current=None
 
     def finish_face_swap_job(self,folder,row):
         try:
@@ -1850,7 +1900,7 @@ class Studio:
             LOG.record('error','video','Face swap failed; pre-swap video kept: '+str(stamp.get('reason')),workspace_id,row['id'])
         if old_phase is None:row.pop('phase',None)
         else:row['phase']=old_phase
-    def _match_completed_video(self,folder,row):
+    def _match_completed_video(self,folder,row,target=None):
         # Automatic skin color-match (PR #123,
         # studio_skin_match): step 5 of Eli's anti-drift
         # spec, after the face swap -- the swap repaints
@@ -1877,7 +1927,11 @@ class Studio:
             pass
         from studio_skin_match import match_stamp_for
         from studio_video_polish import thermal_guard
-        stamp=match_stamp_for(folder/'video.mp4',character=character,guard=thermal_guard())
+        # target defaults to the job's own video.mp4 (the
+        # finish lane's call); the post-hoc route (PR
+        # #138) passes a joined film's combined.mp4, so
+        # the one stage serves both files unchanged.
+        stamp=match_stamp_for(target or folder/'video.mp4',character=character,guard=thermal_guard())
         row['skin_match']=stamp
         workspace_id=row['settings'].get('workspace_id')
         if stamp.get('status')=='matched':
@@ -2916,6 +2970,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/generate':return self.json(self.studio.start(value),202)
             if path=='/api/frame':return self.json(self.studio.export_frame(value.get('id')))
             if path=='/api/jobs/face-swap':return self.json(self.studio.face_swap_job(value.get('id')),202)
+            if path=='/api/jobs/skin-match':return self.json(self.studio.skin_match_job(value.get('id')),202)
             if path=='/api/join':
                 # Seam bridging (PR #127) submits its bridge
                 # jobs straight to the hub's queue -- the
