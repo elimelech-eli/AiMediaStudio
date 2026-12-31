@@ -154,7 +154,7 @@ REMOTE_GET_PREFIXES=('/image/','/video/','/combined/','/audio/','/audio-chain/',
 # here AND covered by test_studio_remote_parity.py -- a route that
 # only works on the local listener is a locked door, not a feature.
 ENGINE_SUBMIT_PATHS={'/api/generate','/api/image/generate','/api/voice/start'}
-REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voice/import','/api/voices/action','/api/join','/api/frame','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/library/ingest','/api/library/rescan','/api/library/update','/api/library/move','/api/library/trash','/api/library/restore','/api/library/purge','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}|ENGINE_SUBMIT_PATHS
+REMOTE_POST_PATHS={'/api/upload','/api/assets/upload','/api/chat/upload','/api/voice/plan','/api/voice/join','/api/voice/save','/api/voice/import','/api/voices/action','/api/join','/api/frame','/api/jobs/face-swap','/api/characters/action','/api/delete','/api/jobs/hide','/api/assets/plan','/api/assets/action','/api/assets/import','/api/queue/action','/api/operations/cancel','/api/operations/recover','/api/logs/client','/api/chat/send','/api/chat/stop','/api/chat/clear','/api/chat/unload','/api/chat/preload','/api/chats/action','/api/settings/instructions','/api/settings/models/plan','/api/settings/models/select','/api/settings/models/download','/api/settings/models/import','/api/settings/models/remove','/api/settings/models/clear-partial','/api/settings/models/cancel','/api/settings/models/optional-download','/api/settings/image-te','/api/settings/image-dit','/api/settings/thermal','/api/training/start','/api/training/install','/api/training/promote','/api/library/ingest','/api/library/rescan','/api/library/update','/api/library/move','/api/library/trash','/api/library/restore','/api/library/purge','/api/workspace/archive','/api/workspace/reclaim','/api/workspace/preview','/api/workspace/portable-plan','/api/workspace/snapshot','/api/workspace/snapshot/delete','/api/workspace/branch','/api/workspace/export','/api/workspace/update','/api/workspace/context','/api/workspaces/create','/api/workspaces/import','/api/workspaces/purge','/api/workspaces/restore'}|ENGINE_SUBMIT_PATHS
 if REMOTE_ALLOW_CANCEL:REMOTE_POST_PATHS|={'/api/cancel','/api/image/cancel','/api/voice/cancel'}
 _remote_failures={}
 _remote_failures_lock=threading.Lock()
@@ -412,6 +412,29 @@ def prepare(options, folder):
     # name, at submit time instead of at engine read time.
     if last_image and (options.get('character_guidance') or identity_mode or video):
         raise ValueError('A last frame (first/last-frame job) cannot be combined with reference guidance; use separate jobs')
+    # Finish-stage character name (PR #128): an explicit
+    # name for the post-generation stages (face swap, skin
+    # match, audit) that builds NO continuity guidance --
+    # the door a pure i2va job needs, since every naming
+    # route before this one also routed ref2va. Carried
+    # into the record settings unchanged, where
+    # job_character's existing precedence reads it
+    # (settings['character'], before the snapshot). When
+    # the job also carries a character snapshot, the
+    # snapshot names the character for continuity AND the
+    # finish stages alike; an explicit name that DIVERGES
+    # from the snapshot's refuses by name rather than
+    # letting two stages name two different girls.
+    character_name=options.get('character')
+    if character_name is not None:
+        if not isinstance(character_name,str) or len(character_name.strip())>80:raise ValueError('Character name must be text of up to 80 characters')
+        character_name=character_name.strip() or None
+    if character_name:
+        snapshot=options.get('character_snapshot') or {}
+        snap_characters=snapshot.get('characters') or []
+        snap_name=snap_characters[0].get('name') if snap_characters and isinstance(snap_characters[0],dict) else None
+        if isinstance(snap_name,str) and snap_name.strip() and snap_name.strip().lower()!=character_name.lower():
+            raise ValueError("The job's character snapshot names '%s' but the payload names '%s'; use one naming source"%(snap_name.strip(),character_name))
     folder.mkdir(parents=True,exist_ok=True)
     if parent:
         image=folder/'last-frame.png'
@@ -492,7 +515,7 @@ def prepare(options, folder):
         command += ['--media', str(folder/'media.json')]
     return command, dict(prompt=prompt, quality=quality, size=size, seed=seed, frames=frames,
                          seconds=round(frames/24,2), resolution=[width,height], task=task,
-                         image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),continue_from=parent,
+                         image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),character=character_name,continue_from=parent,
                          appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,character_guidance_unresolved=options.get('character_guidance_unresolved'),scene_snapshot=options.get('scene_snapshot'),
                          lora=lora_id if media.get('loras') else None,lora_scale=float(lora_scale) if media.get('loras') else None,lora_sha256=lora_sha256 if media.get('loras') else None)
 
@@ -620,6 +643,49 @@ class Studio:
             folder,_=completed_job(identifier)
             name=uuid.uuid4().hex+'.png';last_frame(folder/'video.mp4',uploads_root()/name)
             return dict(image=name)
+
+    def face_swap_job(self,identifier):
+        # Post-hoc face swap (PR #128): apply the pipeline's
+        # own swap stage to an already-completed video job --
+        # the rescue for jobs generated before they could
+        # name a character (or before the 'character'
+        # settings key existed). Runs the SAME seam the
+        # finish path runs (_swap_completed_video), on the
+        # job's current video.mp4, under the single-job slot;
+        # the seam's contract applies unchanged (verified
+        # replace only, pre-swap file kept on failure,
+        # row['face_swap'] stamped). An already-swapped job
+        # refuses, and so does a chain-joined job: its
+        # delivered film is combined.mp4, and swapping one
+        # segment's video.mp4 would leave the film stale --
+        # swap the segment jobs instead.
+        with self.lock:
+            if self.current or self.image_current or self.voice.current:raise ValueError('Wait for the current job before re-running a face swap.')
+            folder,row=completed_job(identifier)
+            if (row.get('face_swap') or {}).get('status')=='swapped':raise ValueError('This job is already face-swapped; refusing to swap it twice')
+            if row.get('combined'):raise ValueError("This job's delivered film is a joined chain (combined.mp4); re-run the swap on its segment jobs instead")
+            from studio_diagnostics import ensure_action
+            self.current=row['id']
+            self._start_job_thread(ensure_action(),self.finish_face_swap_job,folder,row)
+            return row
+
+    def finish_face_swap_job(self,folder,row):
+        try:
+            self._swap_completed_video(folder,row)
+        finally:
+            # PR #96 discipline: the stamp merges into the
+            # record as it stands on disk (the seam's own
+            # phase write included), never over it; the
+            # transient phase the seam wrote is cleared.
+            try:
+                current=read_json(folder/'job.json')
+                current.pop('phase',None)
+                if row.get('face_swap') is not None:current['face_swap']=row['face_swap']
+                write_json(folder/'job.json',current)
+            except (OSError,ValueError) as exc:
+                LOG.record('error','video','Could not save face-swap re-run status',row.get('settings',{}).get('workspace_id'),row.get('id'),str(exc))
+            with self.lock:
+                if self.current==row['id']:self.current=None
 
     def _start_job_thread(self,action,fn,*args):
         # Tracked spawn (PR #89): every background thread that
@@ -2498,6 +2564,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/voice/cancel':self.studio.voice.cancel();return self.json({'ok':True})
             if path=='/api/generate':return self.json(self.studio.start(value),202)
             if path=='/api/frame':return self.json(self.studio.export_frame(value.get('id')))
+            if path=='/api/jobs/face-swap':return self.json(self.studio.face_swap_job(value.get('id')),202)
             if path=='/api/join':
                 # Seam bridging (PR #127) submits its bridge
                 # jobs straight to the hub's queue -- the
