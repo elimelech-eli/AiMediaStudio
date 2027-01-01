@@ -254,13 +254,20 @@ class VideoQueueLoraTests(unittest.TestCase):
             self.assertIn('lora_scale', row['message'])
         self.assertEqual(self.starts, [])
 
-    def test_stack_on_video_still_refuses(self):
+    def test_stack_on_video_resolves_since_pr140(self):
+        # PR #140 superseded this pin: the stack surface
+        # opened on the H3 video route (the movement LoRA
+        # and an audio LoRA on one job). The refusal
+        # vocabulary and the stack's full discipline live
+        # in test_studio_video_loras.py; this pin records
+        # the seam where the old refusal stood.
         row = self.dispatch(dict(
             prompt='a clip', seed=1,
             loras=[{'id': 'hmnsfw-v4-h3', 'scale': 0.7}]))
-        self.assertEqual(row['status'], 'failed')
-        self.assertIn('settings.loras applies to image jobs', row['message'])
-        self.assertEqual(self.starts, [])
+        self.assertEqual(row['status'], 'running')
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.starts[0]['_loras'][0]['id'],
+                         'hmnsfw-v4-h3')
 
     def test_image_route_untouched_by_h3_entry(self):
         # The mirror: an H3-arch LoRA named on an image job still

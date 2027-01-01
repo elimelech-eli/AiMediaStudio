@@ -437,10 +437,12 @@ class JobQueue:
   two-LoRA stack) when the job names it, else the legacy
   settings.lora path, byte-for-byte the pre-stack dispatch.
   A video row's singular LoRA routes to the video resolver
-  (the H3 media surface); the stack stays image-only and its
-  resolver refuses a video row by name. A job naming neither
-  resolves nothing, exactly as before."""
+  (the H3 media surface); the stack has its own video
+  resolver (PR #140). A job naming neither resolves
+  nothing, exactly as before."""
   if row['settings'].get('loras') is not None:
+   if row.get('engine')=='video':
+    return self._resolve_job_video_loras(row)
    return self._resolve_job_loras(row,route)
   if row.get('engine')=='video':
    return self._resolve_job_video_lora(row)
@@ -467,9 +469,9 @@ class JobQueue:
   residue into the next job. Each route's arch refuses the
   other route's LoRAs by name at this resolver.
 
-  Scope, stated: the singular surface only (a video job
-  naming settings.loras is refused by the stack resolver,
-  unchanged). The scale contract is (0, 2]: the engines
+  Scope, stated: the singular surface (a video job naming
+  settings.loras routes to the video stack resolver, PR
+  #140). The scale contract is (0, 2]: the engines
   discard a zero-strength adapter without a word, so a zero
   here is a named refusal instead of a generation that
   quietly runs without the LoRA the job asked for."""
@@ -491,6 +493,69 @@ class JobQueue:
   try:resolved=resolve_catalog_lora(self.training.root,lora_id,arch=arch)
   except ValueError as exc:return 'Video LoRA failed: %s' % exc
   settings['_lora_path']=resolved['path'];settings['_lora_sha256']=resolved['sha256'];settings['lora_scale']=float(scale)
+  return None
+ def _resolve_job_video_loras(self,row):
+  """Resolve a VIDEO job's settings.loras: the stack surface
+  on the H3 route (PR #140) -- the movement LoRA and a
+  dedicated audio LoRA on one job, unnameable together
+  under the singular surface. The image stack's discipline
+  carried over whole: every entry is {id, scale} (scale
+  optional, default 1.0), composed in the order named;
+  every entry resolves through the same training catalog
+  under the H3 arch ('minimax_h3') with its file's bytes
+  SHA-verified at dispatch by the same resolver; the
+  verified specs ride the row settings as '_loras' and
+  settings.loras itself is normalized to the {id, scale}
+  pairs, so the job record names every LoRA dispatched.
+  prepare() writes every spec into media.json's 'loras',
+  the engine's own surface, which prepares the adapter
+  cache for each.
+
+  The surfaces are exclusive: a job naming BOTH
+  settings.lora and settings.loras refuses by name. A
+  Wan-model job refuses by name too -- its resident
+  adapter loads ONE LoRA per job (PR #118), so the
+  stack is H3-only and says so. The scale contract is
+  the video route's own (0, 2], as the singular surface:
+  the engines discard a zero-strength adapter without a
+  word, so a zero is a named refusal. Duplicate ids
+  refuse by name. The bound is the image stack's
+  payload-sanity bound of eight, for the same reason:
+  dispatch SHA-verifies every named file's full bytes
+  before any generation. An entry is read for its id
+  and scale alone; resolution is by catalog id only,
+  exactly the singular surface's trust posture."""
+  settings=row['settings']
+  if settings.get('lora'):
+   return "Video LoRA failed: settings.lora and settings.loras name two different LoRA surfaces in one job; name the single 'lora' or the 'loras' stack, never both"
+  model_id=settings.get('model_id')
+  if model_id:
+   from studio_models import CATALOG
+   entry=CATALOG.get(model_id)
+   if entry is not None and entry.get('adapter')=='wan-diffusers':
+    return "Video LoRA failed: settings.loras applies to H3 video jobs; a Wan-model job takes the singular 'lora' surface (its adapter loads one LoRA per job)"
+  stack=settings.get('loras')
+  if not isinstance(stack,list) or not 1<=len(stack)<=8:
+   return 'Video LoRA failed: settings.loras must be a list of one to eight {id, scale} entries (the eight is a payload-sanity bound, not a design limit), got %r' % (stack if not isinstance(stack,list) or len(stack)<=8 else '<%d entries>' % len(stack))
+  from studio_training import resolve_catalog_lora
+  seen=set();specs=[];normalized=[]
+  for position,entry in enumerate(stack):
+   if not isinstance(entry,dict) or not isinstance(entry.get('id'),str) or not entry.get('id'):
+    return 'Video LoRA failed: settings.loras entry %d must be a dict naming a training-catalog LoRA id, got %r' % (position+1,entry)
+   lora_id=entry['id']
+   if lora_id in seen:
+    return 'Video LoRA failed: settings.loras names %r twice; a stack composes different LoRAs' % (lora_id,)
+   seen.add(lora_id)
+   scale=entry.get('scale')
+   if scale is None:scale=1.0
+   if isinstance(scale,bool) or not isinstance(scale,(int,float)) or not 0<float(scale)<=2:
+    return 'Video LoRA failed: the scale for %r must be a number greater than 0 and at most 2, got %r (a zero-strength adapter is discarded by the engine without a word; omit the entry to generate without it)' % (lora_id,scale)
+   try:resolved=resolve_catalog_lora(self.training.root,lora_id,arch='minimax_h3')
+   except ValueError as exc:return 'Video LoRA failed: %s' % exc
+   specs.append(dict(id=lora_id,path=resolved['path'],sha256=resolved['sha256'],scale=float(scale)))
+   normalized.append(dict(id=lora_id,scale=float(scale)))
+  settings['_loras']=specs
+  settings['loras']=normalized
   return None
  def _resolve_job_loras(self,row,route='sdxl'):
   """Resolve a job's settings.loras: a stack of trained
