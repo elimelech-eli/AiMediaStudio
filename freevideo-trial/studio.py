@@ -658,7 +658,18 @@ def prepare(options, folder):
     # and an unverified path is never honored.
     lora_id=options.get('lora');lora_path=options.get('_lora_path');lora_sha256=options.get('_lora_sha256')
     lora_scale=options.get('lora_scale',1.0)
-    if lora_id and lora_path and lora_sha256:
+    lora_specs=options.get('_loras')
+    if lora_specs:
+        # The stack (PR #140): every queue-verified spec
+        # rides media.json's 'loras', in the order named
+        # -- the movement LoRA and an audio LoRA on one
+        # job. The stamp is the queue's stack resolver's
+        # (_loras, same forge posture as the singular
+        # pair: enqueue strips it, so its presence means
+        # every entry was catalog-resolved and
+        # SHA-verified at dispatch).
+        media['loras']=[{'path':spec['path'],'strength':float(spec['scale'])} for spec in lora_specs]
+    elif lora_id and lora_path and lora_sha256:
         media['loras']=[{'path':lora_path,'strength':float(lora_scale)}]
     (folder/'prompt.txt').write_text(wrapped, encoding='utf-8')
     write_json(folder/'media.json', media)
@@ -672,7 +683,7 @@ def prepare(options, folder):
                          seconds=round(frames/24,2), resolution=[width,height], task=task,
                          image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),character=character_name,finish_toggles=finish_toggles,continue_from=parent,continue_anchor=continue_anchor,
                          appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,character_guidance_unresolved=options.get('character_guidance_unresolved'),scene_snapshot=options.get('scene_snapshot'),
-                         lora=lora_id if media.get('loras') else None,lora_scale=float(lora_scale) if media.get('loras') else None,lora_sha256=lora_sha256 if media.get('loras') else None)
+                         lora=lora_id if media.get('loras') and not lora_specs else None,lora_scale=float(lora_scale) if media.get('loras') and not lora_specs else None,lora_sha256=lora_sha256 if media.get('loras') and not lora_specs else None,loras=[dict(id=spec['id'],scale=float(spec['scale'])) for spec in lora_specs] if lora_specs else None)
 
 def tail(path, limit=120000):
     if not path.is_file():
@@ -1013,6 +1024,7 @@ class Studio:
                         first_frame(paths[seam+1],uploads_root()/last_name)
                         bridge_options=dict(prompt=source_settings['prompt'],image=first_name,last_image=last_name,seconds=3,size=source_settings.get('size','source'),audio_mode=source_settings.get('audio_mode','generated'),owner=owner)
                         if source_settings.get('lora'):bridge_options.update(lora=source_settings['lora'],lora_scale=source_settings.get('lora_scale',1.0))
+                        if source_settings.get('loras'):bridge_options.update(loras=source_settings['loras'])
                         source_toggles=source_settings.get('finish_toggles') or {}
                         for toggle_key in FINISH_TOGGLE_KEYS:
                             if toggle_key in source_toggles:bridge_options[toggle_key]=source_toggles[toggle_key]
