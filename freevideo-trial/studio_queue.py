@@ -209,7 +209,7 @@ class JobQueue:
    # of dispatch: a payload carrying any of the four emerges from
    # enqueue with none of them, and whatever a job later carries
    # under these keys was minted by the queue itself.
-   for _internal in ('_lora_path','_lora_sha256','_trained_lora','_dit_mode','_loras','_trained_loras'):settings.pop(_internal,None)
+   for _internal in ('_lora_path','_lora_sha256','_trained_lora','_dit_mode','_loras','_trained_loras','_act'):settings.pop(_internal,None)
    settings['_queued_id']=id
    # Action origin (PR #79): one GUID per submission, adopted from
    # the submitting request's context when it minted one (the
@@ -302,7 +302,7 @@ class JobQueue:
    # clean with the reason instead of being silently dropped the
    # way the pre-#81 Qwen route dropped it. Jobs naming no LoRA
    # keep the pre-swap-protocol behavior exactly.
-   if row['settings'].get('lora') or row['settings'].get('loras') is not None:
+   if row['settings'].get('lora') or row['settings'].get('loras') is not None or row['settings'].get('act') is not None:
     return self._resolve_job_lora_any(row,'qwen')
    return None
   from studio_models import CATALOG,registry_entry
@@ -338,7 +338,7 @@ class JobQueue:
    # is byte-for-byte theirs).
    lora_error=self._resolve_job_lora_any(row)
    if lora_error:return lora_error
-  elif row['settings'].get('lora') or row['settings'].get('loras') is not None:
+  elif row['settings'].get('lora') or row['settings'].get('loras') is not None or row['settings'].get('act') is not None:
    # A model_id whose entry is not sdxl-diffusers routes to Qwen
    # in start_image, so its LoRA resolves under the Qwen profile
    # (PR #81), in the same dispatch position: verified or refused
@@ -438,8 +438,18 @@ class JobQueue:
   settings.lora path, byte-for-byte the pre-stack dispatch.
   A video row's singular LoRA routes to the video resolver
   (the H3 media surface); the stack has its own video
-  resolver (PR #140). A job naming neither resolves
-  nothing, exactly as before."""
+  resolver (PR #140). A video row naming an act (PR #141)
+  and no explicit LoRA surface expands the act here
+  first, into the very list the stack resolver then
+  verifies -- one machinery, however the set was named.
+  An act on a non-video row refuses by name. A job
+  naming nothing resolves nothing, exactly as before."""
+  if row['settings'].get('act') is not None:
+   if row.get('engine')!='video':
+    return 'Video act failed: settings.act applies to video jobs, not %r jobs' % (row.get('engine'),)
+   if row['settings'].get('loras') is None and not row['settings'].get('lora'):
+    act_error=self._expand_job_act(row)
+    if act_error:return act_error
   if row['settings'].get('loras') is not None:
    if row.get('engine')=='video':
     return self._resolve_job_video_loras(row)
@@ -493,6 +503,45 @@ class JobQueue:
   try:resolved=resolve_catalog_lora(self.training.root,lora_id,arch=arch)
   except ValueError as exc:return 'Video LoRA failed: %s' % exc
   settings['_lora_path']=resolved['path'];settings['_lora_sha256']=resolved['sha256'];settings['lora_scale']=float(scale)
+  return None
+ def _expand_job_act(self,row):
+  """Expand a video job's settings.act into settings.loras
+  (PR #141): the act registry (acts.json beside the LoRA
+  catalog, studio_training.resolve_act) maps the act name
+  to an ordered {id, scale} list, and that list becomes
+  the job's stack, verified by the stack resolver exactly
+  as if the payload had named it -- same catalog
+  resolution, same SHA verification, same record stamps,
+  so a segment's record names what actually dispatched
+  however the set was chosen. The expansion stamps
+  '_act' (server-side, enqueue-stripped like the other
+  internal keys) so prepare() can name the act on the
+  record; an explicit surface (settings.lora or
+  settings.loras) wins over the act and the caller never
+  expands in that case, so '_act' on a record always
+  means the act is what fed the job.
+
+  The registry is DATA: this resolver vouches only that
+  the act exists and its value is a non-empty list of
+  id-naming dicts; entry scales, duplicates and catalog
+  membership are the stack resolver's named refusals,
+  downstream. A registry that cannot be read refuses
+  with the registry's own stated reason -- never as a
+  false 'unknown act'."""
+  settings=row['settings']
+  act=settings.get('act')
+  if not isinstance(act,str) or not act:
+   return 'Video act failed: settings.act must be an act name (a string), got %r' % (act,)
+  from studio_training import resolve_act
+  try:entries=resolve_act(self.training.root,act)
+  except ValueError as exc:return 'Video act failed: %s' % exc
+  if not isinstance(entries,list) or not entries:
+   return 'Video act failed: act %r names no LoRAs in the registry (an act is a non-empty ordered list of {id, scale} entries)' % (act,)
+  for position,entry in enumerate(entries):
+   if not isinstance(entry,dict) or not isinstance(entry.get('id'),str) or not entry.get('id'):
+    return 'Video act failed: act %r entry %d must be a dict naming a training-catalog LoRA id, got %r' % (act,position+1,entry)
+  settings['loras']=[dict((key,entry[key]) for key in ('id','scale') if key in entry) for entry in entries]
+  settings['_act']=act
   return None
  def _resolve_job_video_loras(self,row):
   """Resolve a VIDEO job's settings.loras: the stack surface

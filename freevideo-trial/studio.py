@@ -683,7 +683,7 @@ def prepare(options, folder):
                          seconds=round(frames/24,2), resolution=[width,height], task=task,
                          image=options.get('image'), video=options.get('video'),last_image=options.get('last_image'),character=character_name,finish_toggles=finish_toggles,continue_from=parent,continue_anchor=continue_anchor,
                          appearance=appearance,identity_image=identity_id,identity_mode=identity_mode,audio_mode=audio_mode,context_snapshot=options.get('context_snapshot'),workspace_id=options.get('workspace_id'),user_prompt=options.get('user_prompt'),model_spec=options.get('model_spec'),character_snapshot=options.get('character_snapshot'),character_guidance=character_guidance,character_guidance_unresolved=options.get('character_guidance_unresolved'),scene_snapshot=options.get('scene_snapshot'),
-                         lora=lora_id if media.get('loras') and not lora_specs else None,lora_scale=float(lora_scale) if media.get('loras') and not lora_specs else None,lora_sha256=lora_sha256 if media.get('loras') and not lora_specs else None,loras=[dict(id=spec['id'],scale=float(spec['scale'])) for spec in lora_specs] if lora_specs else None)
+                         lora=lora_id if media.get('loras') and not lora_specs else None,lora_scale=float(lora_scale) if media.get('loras') and not lora_specs else None,lora_sha256=lora_sha256 if media.get('loras') and not lora_specs else None,loras=[dict(id=spec['id'],scale=float(spec['scale'])) for spec in lora_specs] if lora_specs else None,act=options.get('_act'))
 
 def tail(path, limit=120000):
     if not path.is_file():

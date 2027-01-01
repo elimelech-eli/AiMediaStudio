@@ -590,6 +590,43 @@ def catalog(root):
     except (OSError, ValueError): return []
 
 
+def act_registry(root):
+    """The act registry (PR #141): act name -> an ordered
+    list of {id, scale} LoRA entries, held as DATA in
+    acts.json beside the LoRA catalog in the same
+    training root -- a new act is a registry edit, never
+    a code change. A missing file is an empty registry
+    (no acts named yet). A file that exists but cannot
+    be read, or is not a JSON object, is a stated
+    ValueError: a broken registry must not masquerade
+    as 'every act is unknown'."""
+    path = Path(root) / 'acts.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError('the act registry (%s) could not be read: %s' % (path, exc))
+    if not isinstance(data, dict):
+        raise ValueError('the act registry (%s) must be a JSON object mapping act names to ordered {id, scale} lists' % (path))
+    return data
+
+
+def resolve_act(root, name):
+    """The ordered {id, scale} entries a registered act
+    names, or a stated ValueError naming the act and the
+    registry's own names. Entry-level validation (shape,
+    scales, catalog resolution, SHA) is the queue's
+    stack resolver's job, downstream of the expansion
+    this feeds -- the registry is data, the resolver
+    here only vouches that the act exists."""
+    registry = act_registry(root)
+    if name not in registry:
+        names = ', '.join(sorted(registry))
+        raise ValueError('unknown act %r (the act registry names: %s)' % (name, names if names else 'none yet'))
+    return registry[name]
+
+
 def _job_folder_for(checkpoint):
     """The training job folder a checkpoint belongs to: checkpoints
     live in <job>/output/, so the job folder is the parent of an
