@@ -12,10 +12,11 @@ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 // So this shim needs a *capable* Python: it probes the ambient
 // interpreters for one that can import PIL, and if none qualify
 // it provisions a throwaway venv with the pinned Pillow and
-// runs the pin classes there. It runs exactly the suite's two
-// UI pin classes -- #136's UiTogglePinTests and the
+// runs the pin classes there. It runs exactly the suite's
+// three UI pin classes -- #136's UiTogglePinTests, the
 // size-selector pin added with the video form's 'large'
-// option -- which are static text assertions over studio.html
+// option, and the multi-LoRA/act picker pins -- which are
+// static text assertions over studio.html
 // and studio.py. Locally, skip if no Python is present at all;
 // in CI a missing or unprovisionable Python is a failure, not
 // a silent pass.
@@ -23,7 +24,8 @@ const PILLOW='pillow==12.3.0';
 function runSuite(exe){
  return spawnSync(exe,['-m','unittest',
   'test_studio_finish_toggles.UiTogglePinTests',
-  'test_studio_finish_toggles.UiSizePinTests','-v'],
+  'test_studio_finish_toggles.UiSizePinTests',
+  'test_studio_finish_toggles.UiLoraPinTests','-v'],
   {cwd:__dirname,encoding:'utf8',timeout:300000,
    env:{...process.env,PYTHONPATH:[__dirname,path.join(__dirname,'FreeVideo')].join(path.delimiter)}});
 }
