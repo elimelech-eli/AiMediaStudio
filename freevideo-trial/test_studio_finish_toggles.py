@@ -256,5 +256,108 @@ class UiSizePinTests(unittest.TestCase):
                 'offered by the form' % key)
 
 
+class UiLoraPinTests(unittest.TestCase):
+    """The video form's LoRA surfaces, bound to the three
+    merged contracts they serve (PRs #140/#141/#142).
+
+    #140: a video job's payload may carry 'loras' -- an
+    ordered list of {id, scale} entries, 1..8 of them,
+    scale in (0, 2], no duplicate ids -- and the singular
+    'lora' surface must never ride alongside it (the
+    backend refuses both by name). #141: a job may carry
+    'act' instead, and an explicit surface wins over the
+    act, so the form emits one surface or the other,
+    never both. #142: the picker reads the catalog, the
+    act registry and its fault marker from the SAME
+    /api/training status payload dispatch reads -- never
+    a page-local copy of the act definitions, which would
+    drift. These pins are static text assertions over
+    studio.html, in the UiTogglePinTests pattern."""
+
+    def html(self):
+        return (Path(studio.__file__).parent / 'studio.html'
+                ).read_text(encoding='utf-8')
+
+    def surface_body(self, html):
+        match = re.search(r'function loraSurface\(\)\{(.*?)\n\}',
+                          html, re.S)
+        self.assertIsNotNone(match,
+                             'form payload builder loraSurface() '
+                             'missing')
+        return match.group(1)
+
+    def test_list_emission_matches_the_stack_contract(self):
+        html = self.html()
+        body = self.surface_body(html)
+        # The list is built from the picks in their arranged
+        # order, each entry exactly {id, scale}.
+        self.assertIn(
+            'return {loras:loraPicks.map('
+            'p=>({id:p.id,scale:p.scale}))}', body)
+        # The submit body spreads the builder's one surface
+        # into the /api/generate payload.
+        self.assertIn('...loraSurface()', html)
+        self.assertIn("request('/api/generate'", html)
+        # The singular surface is never emitted by the page:
+        # no bare 'lora:' or 'lora_scale' key anywhere.
+        self.assertEqual(
+            re.findall(r'(?<![\w])lora:', html), [],
+            'the form must not emit the singular lora surface')
+        self.assertNotIn('lora_scale', html)
+
+    def test_act_and_list_are_mutually_exclusive(self):
+        body = self.surface_body(self.html())
+        # Act-only emission exists and is a separate return:
+        # the list branch returns first, so an explicit list
+        # wins over the act exactly as dispatch rules it.
+        self.assertIn('return {act}', body)
+        self.assertLess(body.index('return {loras:'),
+                        body.index('return {act}'))
+        # No single return statement names both surfaces.
+        for statement in re.findall(r'return\s*\{[^}]*\}', body):
+            self.assertFalse(
+                'loras' in statement and 'act' in statement,
+                'one payload surface per job: %s' % statement)
+
+    def test_picker_binds_to_the_training_status_payload(self):
+        html = self.html()
+        # One read path: the status payload #142 extended.
+        self.assertIn("fetch('/api/training')", html)
+        for key in ('training.catalog', 'training.acts',
+                    'training.acts_error'):
+            self.assertIn(key, html,
+                          'picker must read %s from the status '
+                          'payload' % key)
+        # Act options are the registry's own keys, iterated
+        # from the payload -- not a copied list of names.
+        self.assertIn('for(const name of '
+                      'Object.keys(actRegistry))', html)
+        # A broken registry is shown BY NAME, never as a
+        # silent empty list: the marker's text reaches the
+        # page's alert element verbatim.
+        self.assertIn('id="actError"', html)
+        self.assertIn("'Act registry problem: '"
+                      '+actRegistryError', html)
+        # The picker controls themselves.
+        for element_id in ('actSelect', 'actResolved',
+                           'actOverridden', 'loraRows',
+                           'loraAddSelect', 'loraAdd', 'loraNote'):
+            self.assertIn('id="%s"' % element_id, html)
+
+    def test_form_enforces_the_named_refusals_itself(self):
+        html = self.html()
+        # Scale bounds (0, 2], checked in the payload
+        # builder before anything is sent.
+        self.assertIn('pick.scale>0&&pick.scale<=2', html)
+        # The eight-entry payload-sanity cap, at add time.
+        self.assertIn('loraPicks.length>=8', html)
+        # Duplicate ids are refused by the form, mirroring
+        # the backend's named refusal.
+        self.assertIn('loraPicks.some(p=>p.id===id)', html)
+        # Picked ids leave the add menu, so a duplicate
+        # cannot be picked twice in the first place.
+        self.assertIn('loraPicks.some(p=>p.id===entry.id)', html)
+
+
 if __name__ == '__main__':
     unittest.main()
