@@ -811,12 +811,30 @@ class TrainingService:
         self.jobs = {}; self.lock = threading.RLock()
 
     def status(self):
-        return dict(defaults=dict(DEFAULTS), smoke_steps=SMOKE_STEPS,
+        # Act registry (PR #142): the client read path --
+        # the same data dispatch resolves (PR #141), in
+        # the registry's own shape, so the act picker
+        # binds to the live definitions instead of a
+        # page-local copy that would drift. Status is
+        # fail-soft everywhere, so a broken registry
+        # degrades HERE to an empty map plus a stated
+        # marker naming the fault; dispatch keeps the
+        # hard edge (resolve_act raises there, as built)
+        # -- refusal belongs at dispatch, the status read
+        # names the fault and serves the rest.
+        try:
+            acts = act_registry(self.root); acts_error = None
+        except ValueError as exc:
+            acts = {}; acts_error = str(exc)
+        result = dict(defaults=dict(DEFAULTS), smoke_steps=SMOKE_STEPS,
                     gate='Smoke test (20 steps) is the go/no-go gate for a full run: 8GB VRAM is marginal and no full run should start without a clean smoke report.',
                     datasets=list_datasets(self.root), toolkit=toolkit_status(self.root),
-                    catalog=catalog(self.root),
+                    catalog=catalog(self.root), acts=acts,
                     active={id: dict(status=j['row'].get('status'), step=j['step'], total=j['total'])
                             for id, j in self.jobs.items()})
+        if acts_error is not None:
+            result['acts_error'] = acts_error
+        return result
 
     def _sensor_temp(self, force=False):
         if self.thermal is None: return None
